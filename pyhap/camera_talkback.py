@@ -225,6 +225,14 @@ class TalkbackReceiver:
                 )
                 continue
             try:
+                if 192 <= data[1] <= 223:  # RTCP packet
+                    decrypted = self._session.unprotect_rtcp(data)
+                    logger.debug(
+                        "Received SRTCP: type=%d, length=%d",
+                        decrypted[1],
+                        len(decrypted),
+                    )
+                    continue
                 rtp_plain = self._session.unprotect(data)
                 packet = parse_rtp_packet(rtp_plain)
             except Exception:
