@@ -238,10 +238,10 @@ def parse_transition_update(
     :param update: The TLV8 payload carried under the update tag.
     :param now_millis: The current time in unix millis; defaults to the wall clock.
     """
-    outer = tlv.decode_ordered(update)
-    if not outer:
+    configuration_raw = first_tlv_value(tlv.decode_ordered(update), TAG_CFG_IID)
+    if configuration_raw is None:
         return None
-    configuration = tlv.decode_ordered(outer[0][1])
+    configuration = tlv.decode_ordered(configuration_raw)
     parameters_raw = first_tlv_value(configuration, TAG_CFG_PARAMETERS)
     curve_raw = first_tlv_value(configuration, TAG_CFG_CURVE)
     if not parameters_raw or not curve_raw:

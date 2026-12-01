@@ -118,6 +118,15 @@ def decode_ordered(data: bytes) -> list[tuple[int, bytes]]:
     longer than 255 bytes are split into chunks by :func:`encode`; chunks
     of the same tag are joined back together here.
 
+    The join is a heuristic, not a protocol feature: TLV8 has no
+    continuation marker, so a record is treated as the next chunk of the
+    previous one only when both share a tag, the previous value is
+    non-empty and its length is a multiple of 255. Two legitimate
+    consecutive records that happen to share a tag, the first with a
+    value length that is a multiple of 255, are merged into one — the
+    ambiguity is inherent to the format and callers must not rely on
+    same-tag adjacency surviving a decode/encode round trip.
+
     :param data: The TLV-encoded bytes to decode.
     :type data: ``bytes``
 

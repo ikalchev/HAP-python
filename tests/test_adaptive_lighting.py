@@ -130,6 +130,22 @@ def test_decode_ordered_rejects_a_truncated_value() -> None:
         tlv.decode_ordered(b"\x01\x05\x00")
 
 
+def test_decode_ordered_chunk_join_boundary() -> None:
+    """A same-tag record after a 255-byte value is always merged.
+
+    TLV8 carries no continuation marker, so the decoder cannot tell a
+    chunk boundary from two real records: the previous value's length
+    being a multiple of 255 is the only signal. One byte shorter and the
+    records stay separate.
+    """
+    value = bytes(range(256))[:255]
+    data = bytes([7, 255]) + value + bytes([7, 1, 0xAB])
+    assert tlv.decode_ordered(data) == [(7, value + b"\xab")]
+
+    data = bytes([7, 254]) + value[:-1] + bytes([7, 1, 0xAB])
+    assert tlv.decode_ordered(data) == [(7, value[:-1]), (7, b"\xab")]
+
+
 def test_supported_transition_configuration() -> None:
     """Brightness and colour temperature are advertised with their iids."""
     encoded = base64.b64decode(supported_transition_configuration(2, 4))
@@ -148,6 +164,30 @@ def test_parse_real_transition_control_write() -> None:
     assert transition.notify_threshold == 600000
     assert (transition.min_multiplier, transition.max_multiplier) == (10, 100)
     assert len(transition.transition_id) == 16
+
+
+def test_parse_transition_update_skips_unexpected_records() -> None:
+    """Records ahead of the configuration one are ignored, not parsed."""
+    configuration = encode_tlv(
+        TAG_CFG_PARAMETERS,
+        encode_tlv(
+            TAG_PARAM_TRANSITION_ID,
+            b"\x00" * 16,
+            TAG_PARAM_START_TIME,
+            (1_700_000_000_000).to_bytes(8, "little"),
+        ),
+        TAG_CFG_CURVE,
+        encode_tlv_list(
+            TAG_CURVE_ENTRY,
+            [_curve_point(300.0, 0.0), _curve_point(400.0, 0.0, 60_000)],
+        ),
+    )
+    update = encode_tlv(0x7F, b"\x01\x02\xaa\xbb", TAG_CFG_IID, configuration)
+
+    transition = parse_transition_update(update, now_millis=NOW_MILLIS)
+
+    assert transition is not None
+    assert len(transition.curve) == 2
 
 
 def test_interpolate_covers_a_full_day() -> None:
