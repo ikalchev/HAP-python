@@ -464,13 +464,20 @@ def _controller(
     mock_driver: Any,
     clock: Any = None,
     extra_chars: list[str] | None = None,
+    loop: Any = None,
+    on_apply_temperature: Any = None,
 ) -> tuple[Accessory, AdaptiveLightingController]:
     """Build a lightbulb accessory and its adaptive lighting controller."""
     acc = Accessory(mock_driver, "Test Light", aid=1)
     service = acc.add_preload_service(
         "Lightbulb", ["Brightness", "ColorTemperature", *(extra_chars or [])]
     )
-    return acc, AdaptiveLightingController(service, clock=clock or (lambda: NOW_MILLIS))
+    return acc, AdaptiveLightingController(
+        service,
+        clock=clock or (lambda: NOW_MILLIS),
+        loop=loop,
+        on_apply_temperature=on_apply_temperature,
+    )
 
 
 def _iid(controller: AdaptiveLightingController, char: Any) -> int:
@@ -645,3 +652,262 @@ def test_controller_survives_a_malformed_write(mock_driver: Any) -> None:
 
     assert controller.char_control.client_update_value("not base64!!") is None
     assert controller.transition is not None
+
+
+# --- AdaptiveLightingController update loop ----------------------------------
+
+
+class _FakeTimer:
+    """Minimal stand-in for an asyncio timer handle."""
+
+    def __init__(self, callback: Any) -> None:
+        self.callback = callback
+        self.delay: float | None = None
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def cancelled(self) -> bool:
+        return self._cancelled
+
+
+class _FakeLoop:
+    """Captures call_later timers so tests fire ticks manually."""
+
+    def __init__(self) -> None:
+        self.pending: list[_FakeTimer] = []
+
+    def call_later(self, delay: float, callback: Any, *args: Any) -> _FakeTimer:
+        timer = _FakeTimer(lambda: callback(*args))
+        timer.delay = delay
+        self.pending.append(timer)
+        return timer
+
+    def run_next(self) -> None:
+        """Fire the oldest pending timer."""
+        timer = self.pending.pop(0)
+        assert not timer.cancelled()  # noqa: S101
+        timer.callback()
+
+
+def _looped_controller(
+    mock_driver: Any,
+    applied: list[int],
+    now: list[int],
+) -> tuple[_FakeLoop, AdaptiveLightingController]:
+    """Build a controller with a fake loop and a recording apply callback."""
+    loop = _FakeLoop()
+    _, controller = _controller(
+        mock_driver,
+        clock=lambda: now[0],
+        loop=loop,
+        on_apply_temperature=applied.append,
+    )
+    return loop, controller
+
+
+def _ramp_write() -> str:
+    """A two point curve ramping 300 to 400 mireds over 60 seconds."""
+    return _curve_write(
+        [
+            _curve_point(300.0, 0.0),
+            _curve_point(400.0, 0.0, 60_000),
+        ],
+        [TAG_CFG_UPDATE_INTERVAL, encode_variable_uint(1000)],
+    )
+
+
+def test_controller_applies_the_curve_once_on_arm(mock_driver: Any) -> None:
+    """Arming evaluates the curve immediately and schedules the next tick."""
+    now = [NOW_MILLIS]
+    applied: list[int] = []
+    loop, controller = _looped_controller(mock_driver, applied, now)
+
+    controller.char_control.client_update_value(_ramp_write())
+
+    assert applied == [300]
+    timer = controller._update_timer
+    assert isinstance(timer, _FakeTimer)  # noqa: S101
+    assert timer.delay == 1.0
+    assert len(loop.pending) == 1
+
+
+def test_controller_ticks_apply_new_points_and_reschedule(mock_driver: Any) -> None:
+    """Each tick evaluates the curve at the current time and re-arms."""
+    now = [NOW_MILLIS]
+    applied: list[int] = []
+    loop, controller = _looped_controller(mock_driver, applied, now)
+    controller.char_control.client_update_value(_ramp_write())
+
+    now[0] += 30_000
+    loop.run_next()
+
+    assert applied == [300, 350]
+    assert controller._update_timer is not None
+    assert len(loop.pending) == 1
+
+
+def test_controller_does_not_reapply_the_same_point(mock_driver: Any) -> None:
+    """A tick that lands on the same mireds does not write again."""
+    now = [NOW_MILLIS]
+    applied: list[int] = []
+    loop, controller = _looped_controller(mock_driver, applied, now)
+    controller.char_control.client_update_value(_ramp_write())
+
+    loop.run_next()
+    loop.run_next()
+
+    assert applied == [300]
+
+
+def test_controller_disables_at_the_end_of_the_curve(mock_driver: Any) -> None:
+    """Running past the last curve point disables adaptive lighting."""
+    now = [NOW_MILLIS]
+    applied: list[int] = []
+    loop, controller = _looped_controller(mock_driver, applied, now)
+    controller.char_control.client_update_value(_ramp_write())
+
+    now[0] += 60_001
+    loop.run_next()
+
+    assert controller.transition is None
+    assert controller.char_active_count.value == 0
+    assert controller._update_timer is None
+    assert len(loop.pending) == 0
+
+
+def test_controller_disable_cancels_the_timer(mock_driver: Any) -> None:
+    """Disabling stops the schedule instead of leaving a dangling timer."""
+    now = [NOW_MILLIS]
+    applied: list[int] = []
+    loop, controller = _looped_controller(mock_driver, applied, now)
+    controller.char_control.client_update_value(_ramp_write())
+    assert controller._update_timer is not None
+
+    controller.char_control.client_update_value("")
+
+    assert controller.transition is None
+    assert controller._update_timer is None
+    assert loop.pending[0].cancelled()
+
+
+def test_controller_stop_cancels_the_timer_but_keeps_the_transition(
+    mock_driver: Any,
+) -> None:
+    """Tearing down pauses updates without dropping the reported status."""
+    now = [NOW_MILLIS]
+    applied: list[int] = []
+    loop, controller = _looped_controller(mock_driver, applied, now)
+    controller.char_control.client_update_value(_ramp_write())
+
+    controller.stop()
+
+    assert controller.transition is not None
+    assert controller._update_timer is None
+    assert controller.char_control.get_value() != ""
+
+    now[0] += 30_000
+    assert applied == [300]
+
+
+def test_controller_clamps_mireds_to_the_characteristic_range(
+    mock_driver: Any,
+) -> None:
+    """Values outside 140-500 are clamped to the characteristic range."""
+    now = [NOW_MILLIS]
+    applied: list[int] = []
+    loop, controller = _looped_controller(mock_driver, applied, now)
+    controller.char_control.client_update_value(
+        _curve_write(
+            [
+                _curve_point(600.0, 0.0),
+                _curve_point(600.0, 0.0, 60_000),
+            ]
+        )
+    )
+    assert applied == [500]
+
+    controller.disable("test")
+    applied.clear()
+    controller.char_control.client_update_value(
+        _curve_write(
+            [
+                _curve_point(100.0, 0.0),
+                _curve_point(100.0, 0.0, 60_000),
+            ]
+        )
+    )
+    assert applied == [140]
+
+
+def test_controller_applies_the_brightness_adjustment_factor(
+    mock_driver: Any,
+) -> None:
+    """The curve factor shifts the temperature by the current brightness."""
+    now = [NOW_MILLIS]
+    applied: list[int] = []
+    loop, controller = _looped_controller(mock_driver, applied, now)
+    controller.char_brightness.set_value(50, should_notify=False)
+
+    controller.char_control.client_update_value(
+        _curve_write(
+            [
+                _curve_point(300.0, 1.0),
+                _curve_point(300.0, 1.0, 60_000),
+            ]
+        )
+    )
+
+    # multiplier = clamp(50, 10, 100) = 50 -> 300 + 1.0 * 50 = 350
+    assert applied == [350]
+
+
+def test_controller_client_colour_write_disarms_and_forwards(
+    mock_driver: Any,
+) -> None:
+    """A client write to ColorTemperature disables and reaches the old setter."""
+    acc = Accessory(mock_driver, "Test Light", aid=1)
+    service = acc.add_preload_service("Lightbulb", ["Brightness", "ColorTemperature"])
+    received: list[int] = []
+    service.configure_char("ColorTemperature", setter_callback=received.append)
+    now = [NOW_MILLIS]
+    loop = _FakeLoop()
+    applied: list[int] = []
+    controller = AdaptiveLightingController(
+        service, clock=lambda: now[0], loop=loop, on_apply_temperature=applied.append
+    )
+    controller.char_control.client_update_value(_ramp_write())
+    assert controller.transition is not None
+
+    controller.char_color_temp.client_update_value(400)
+
+    assert controller.transition is None
+    assert controller.char_active_count.value == 0
+    assert controller._update_timer is None
+    assert received == [400]
+
+
+def test_controller_own_apply_does_not_disarm(mock_driver: Any) -> None:
+    """The controller's own colour writes keep the schedule running."""
+    acc = Accessory(mock_driver, "Test Light", aid=1)
+    service = acc.add_preload_service("Lightbulb", ["Brightness", "ColorTemperature"])
+    received: list[int] = []
+    service.configure_char("ColorTemperature", setter_callback=received.append)
+    now = [NOW_MILLIS]
+    applied: list[int] = []
+
+    def apply(mireds: int) -> None:
+        applied.append(mireds)
+        controller.char_color_temp.set_value(mireds, should_notify=False)
+
+    controller = AdaptiveLightingController(
+        service,
+        clock=lambda: now[0],
+        loop=_FakeLoop(),
+        on_apply_temperature=apply,
+    )
+    controller.char_control.client_update_value(_ramp_write())
+
+    assert controller.transition is not None
+    assert received == []
