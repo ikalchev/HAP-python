@@ -98,6 +98,9 @@ MIN_UPDATE_INTERVAL = 1000
 # Key of the saved transition inside ``driver.accessory_state(aid)``.
 STATE_KEY = "adaptive_lighting"
 
+# asyncio timers overflow past this delay; the curve never asks for more.
+MAX_UPDATE_INTERVAL_MS = (2**31) - 1
+
 
 class _UpdateTimer(Protocol):
     """The part of an ``asyncio`` timer handle the controller uses."""
@@ -540,9 +543,17 @@ class AdaptiveLightingController:
     def _iid(self, char: Characteristic) -> int:
         """Return the iid the accessory assigned to a characteristic."""
         accessory = self.service.broker
-        assert accessory is not None  # noqa: S101 - constructor requires it
+        if accessory is None:
+            raise ValueError(
+                f"{char.display_name} has no iid: the service is not "
+                "attached to an accessory"
+            )
         iid = accessory.iid_manager.get_iid(char)
-        assert iid is not None  # noqa: S101
+        if iid is None:
+            raise ValueError(
+                f"{char.display_name} has no iid: add it to the service "
+                "before the accessory assigns iids"
+            )
         return iid
 
     def _handle_transition_control_write(self, value: str) -> str | None:
@@ -579,13 +590,19 @@ class AdaptiveLightingController:
         return base64.b64encode(b"".join(responses)).decode()
 
     def _handle_update_write(self, update: bytes) -> bytes | None:
-        """Arm, renew or disable the schedule carried by an update write."""
+        """Arm, renew or disable the schedule carried by an update write.
+
+        Raises ``ValueError`` when the payload is not a valid schedule, so
+        the driver fails the write instead of acknowledging it; the
+        running transition is left untouched. Like HAP-NodeJS, which
+        answers INVALID_VALUE_IN_REQUEST, pyhap reports a setter exception
+        as a failed write.
+        """
         try:
             outer = tlv.decode_ordered(update)
             configuration = tlv.decode_ordered(outer[0][1]) if outer else []
-        except (IndexError, ValueError):
-            _LOGGER.exception("Malformed transition update")
-            return None
+        except (IndexError, ValueError) as err:
+            raise ValueError("malformed transition update") from err
 
         unknown_3 = first_tlv_value(configuration, TAG_CFG_UNKNOWN_3)
         if not unknown_3 or unknown_3[0] == 0:
@@ -597,15 +614,11 @@ class AdaptiveLightingController:
 
         try:
             transition = parse_transition_update(update, now_millis=self._now())
-        except (IndexError, ValueError, struct.error):
-            _LOGGER.exception("Could not parse the transition schedule")
-            return None
+        except (IndexError, ValueError, struct.error) as err:
+            raise ValueError("could not parse the transition schedule") from err
 
         if transition is None:
-            _LOGGER.warning(
-                "Transition schedule is incomplete, keeping the current one"
-            )
-            return None
+            raise ValueError("incomplete transition schedule")
 
         self._arm(transition)
         return encode_tlv(TAG_UPDATE_TRANSITION, self._status_tlv())
@@ -616,7 +629,11 @@ class AdaptiveLightingController:
         if transition is None:
             return None
 
-        read_entries = tlv.decode_ordered(read_request)
+        try:
+            read_entries = tlv.decode_ordered(read_request)
+        except ValueError:
+            _LOGGER.exception("Malformed read-current-transition request")
+            return None
         if not read_entries:
             return None
         if (
@@ -699,7 +716,13 @@ class AdaptiveLightingController:
             or self._update_timer is not None
         ):
             return
-        interval = max(self.transition.update_interval, MIN_UPDATE_INTERVAL) / 1000
+        interval = (
+            min(
+                max(self.transition.update_interval, MIN_UPDATE_INTERVAL),
+                MAX_UPDATE_INTERVAL_MS,
+            )
+            / 1000
+        )
         self._update_timer = self._loop.call_later(interval, self._tick)
 
     def _cancel_update_timer(self) -> None:
