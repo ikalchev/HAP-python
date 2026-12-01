@@ -290,7 +290,9 @@ def _control_write(configuration: bytes) -> str:
 
 
 def _curve_write(
-    entries: list[bytes], extra_config: list[int | bytes] | None = None
+    entries: list[bytes],
+    extra_config: list[int | bytes] | None = None,
+    start_time: int = 1_700_000_000_000,
 ) -> str:
     """Build a minimal update write around the given curve entries."""
     config: list[int | bytes] = [
@@ -299,7 +301,7 @@ def _curve_write(
             TAG_PARAM_TRANSITION_ID,
             b"\x00" * 16,
             TAG_PARAM_START_TIME,
-            (1_700_000_000_000).to_bytes(8, "little"),
+            start_time.to_bytes(8, "little"),
         ),
         TAG_CFG_UNKNOWN_3,
         b"\x01",
@@ -1157,3 +1159,67 @@ def test_example_applies_temperature_with_one_notification(
     events = [call.args[0] for call in publish.call_args_list]
     assert len(events) == 1
     assert events[0][HAP_REPR_VALUE] == 300
+
+
+# --- AdaptiveLightingController review fixes (B3) -----------------------------
+
+
+def test_controller_treats_zero_brightness_as_a_real_value(
+    mock_driver: Any,
+) -> None:
+    """Brightness 0 clamps to min_multiplier instead of reading as missing."""
+    now = [NOW_MILLIS]
+    applied: list[int] = []
+    _, controller = _looped_controller(mock_driver, applied, now)
+    controller.char_brightness.set_value(0, should_notify=False)
+
+    controller.char_control.client_update_value(
+        _curve_write(
+            [_curve_point(300.0, -10.0), _curve_point(400.0, -10.0, 60_000)],
+            [TAG_CFG_UPDATE_INTERVAL, encode_variable_uint(1000)],
+        )
+    )
+
+    # multiplier = min_multiplier (10): 300 + (-10 * 10) = 200 mireds.
+    # Treating 0 as absent would use max_multiplier (100) and clamp to 140.
+    assert applied == [200]
+
+
+def test_future_start_time_does_not_disarm_the_transition(
+    mock_driver: Any,
+) -> None:
+    """Interpolation is relative to the parse time, not to start_time.
+
+    ``parse_transition_update`` stores ``time_millis_offset = now -
+    start_millis`` and ``interpolate_point`` evaluates ``now - offset -
+    start_millis``, so the start time cancels out: a schedule whose start
+    lies in the future still applies from the moment it was written.
+    """
+    now = [NOW_MILLIS]
+    applied: list[int] = []
+    _, controller = _looped_controller(mock_driver, applied, now)
+
+    controller.char_control.client_update_value(
+        _curve_write(
+            [_curve_point(300.0, 0.0), _curve_point(400.0, 0.0, 60_000)],
+            start_time=(NOW_MILLIS + 3_600_000 - adaptive_lighting.EPOCH_MILLIS_2001),
+        )
+    )
+
+    assert controller.transition is not None
+    assert applied == [300]
+
+
+def test_controller_restore_is_a_noop_after_stop(mock_driver: Any) -> None:
+    """After teardown the controller stays disarmed and keeps the state."""
+    mock_driver.accessory_states.clear()
+    now = [NOW_MILLIS]
+    _, first = _controller(mock_driver, clock=lambda: now[0])
+    first.char_control.client_update_value(_ramp_write())
+
+    _, second = _controller(mock_driver, clock=lambda: now[0])
+    second.stop()
+    second.restore()
+
+    assert second.transition is None
+    assert adaptive_lighting.STATE_KEY in mock_driver.accessory_states[1]
