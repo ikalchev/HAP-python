@@ -433,6 +433,13 @@ class AdaptiveLightingController:
     applied point and leaves the notification pacing to the consumer,
     which owns the characteristic writes and their notifications.
 
+    Everything the controller does runs on the driver's event loop:
+    characteristic setter callbacks are invoked there, so ``loop`` must
+    be ``driver.loop`` and :meth:`restore` — which also reaches
+    ``driver.async_persist`` — must be called from accessory code that
+    already runs on that loop. ``loop.call_later`` is not thread-safe,
+    so the controller cannot be armed or ticked from another thread.
+
     Create the controller after the service characteristics are
     configured: the ``ColorTemperature`` setter callback is wrapped so a
     colour temperature written by a paired controller disarms adaptive
@@ -457,8 +464,8 @@ class AdaptiveLightingController:
             defaults to the wall clock. Pass one to make the controller
             deterministic in tests.
         :param loop: Event loop used to schedule the periodic curve
-            evaluation. Without it the transition is still decoded and
-            reported but never applied.
+            evaluation; pass ``driver.loop``. Without it the transition
+            is still decoded and reported but never applied.
         :param on_apply_temperature: Called with the mireds value the
             curve asks for, once when the schedule arms and then on every
             update interval until it is disabled or ends. It fires on
@@ -760,7 +767,9 @@ class AdaptiveLightingController:
         temperature, adjustment_factor = point
 
         # Apple sends a factor that shifts the colour with the brightness level.
-        brightness = self.char_brightness.value or transition.max_multiplier
+        brightness = self.char_brightness.value
+        if brightness is None:
+            brightness = transition.max_multiplier
         multiplier = min(
             transition.max_multiplier, max(transition.min_multiplier, brightness)
         )
@@ -841,8 +850,10 @@ class AdaptiveLightingController:
         """Re-arm the transition persisted before the last restart.
 
         The consumer calls this once the accessory state is loaded, e.g.
-        from ``Accessory.restore_accessory_state``. A schedule whose curve
-        already ended is discarded instead of restored.
+        from ``Accessory.restore_accessory_state``, on the driver's event
+        loop. A schedule whose curve already ended is discarded instead
+        of restored. After :meth:`stop` — accessory teardown — the
+        controller stays disarmed and this is a no-op.
         """
         accessory = self.service.broker
         if accessory is None or accessory.aid is None:
