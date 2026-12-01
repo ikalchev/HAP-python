@@ -834,6 +834,28 @@ class AdaptiveLightingController:
         self._stopped = True
         self._cancel_update_timer()
 
+    def update_now(self) -> None:
+        """Re-evaluate the curve and apply the current point immediately.
+
+        Runs the same logic as a scheduled tick — interpolation at the
+        current time, the brightness adjustment, the characteristic
+        range clamp and the applied-value deduplication — without waiting
+        for the next ``update_interval``. Call it when the consumer knows
+        the light's state changed outside the curve, e.g. it was switched
+        on. Does nothing while stopped or without an active transition.
+        """
+        self._update()
+
+    def discard_applied(self) -> None:
+        """Forget the last applied mireds value.
+
+        The next evaluation applies the curve point again even when it
+        computes the same mireds, rewriting the colour temperature on the
+        accessory. Useful when the consumer knows the physical state
+        drifted, e.g. the bulb was power-cycled.
+        """
+        self._last_applied = None
+
     def _persist_transition(self) -> None:
         """Save the active transition, or clear it, in the accessory state."""
         accessory = self.service.broker
