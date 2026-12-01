@@ -5,6 +5,7 @@ import json
 import math
 import struct
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
@@ -42,6 +43,8 @@ from pyhap.adaptive_lighting import (
     parse_transition_update,
     supported_transition_configuration,
 )
+from pyhap.loader import get_loader
+from pyhap.service import Service
 
 # A real schedule written by the Home app to a colour temperature light. The
 # curve covers 24 hours in 42 points and asks for an update every 60 seconds.
@@ -1040,3 +1043,69 @@ def test_controller_restore_does_nothing_without_a_stored_transition(
     controller.restore()
 
     assert controller.transition is None
+
+
+# --- AdaptiveLightingController review fixes (B1) ------------------------------
+
+
+def test_controller_rejects_a_schedule_with_too_few_points(
+    mock_driver: Any,
+) -> None:
+    """A curve under two points fails the write and keeps the old schedule."""
+    _, controller = _controller(mock_driver)
+    controller.char_control.client_update_value(_ramp_write())
+    armed = controller.transition
+    assert armed is not None
+
+    short = _curve_write([_curve_point(300.0, 0.0)])
+    with pytest.raises(ValueError, match="incomplete"):
+        controller.char_control.client_update_value(short)
+
+    assert controller.transition is armed
+    assert controller.char_active_count.value == 1
+
+
+def test_controller_ignores_an_undecodable_read_request(mock_driver: Any) -> None:
+    """A malformed read request is skipped without failing the whole write."""
+    _, controller = _controller(mock_driver)
+    controller.char_control.client_update_value(_ramp_write())
+
+    request = base64.b64encode(
+        encode_tlv(TAG_READ_CURRENT_TRANSITION, b"\xff\x01")
+    ).decode()
+    assert controller.char_control.client_update_value(request) is None
+    assert controller.transition is not None
+
+
+def test_iid_requires_an_attached_accessory() -> None:
+    """Advertising iids is impossible while the service has no accessory."""
+    service = Service(uuid4(), "Lightbulb")
+    loader = get_loader()
+    for name in (
+        "On",
+        "Brightness",
+        "ColorTemperature",
+        *adaptive_lighting.ADAPTIVE_LIGHTING_CHARS,
+    ):
+        service.add_characteristic(loader.get_char(name))
+
+    with pytest.raises(ValueError, match="not attached"):
+        AdaptiveLightingController(service)
+
+
+def test_update_interval_is_clamped_to_the_timer_limit(mock_driver: Any) -> None:
+    """An absurd update interval cannot overflow the asyncio timer."""
+    now = [NOW_MILLIS]
+    applied: list[int] = []
+    loop, controller = _looped_controller(mock_driver, applied, now)
+
+    controller.char_control.client_update_value(
+        _curve_write(
+            [_curve_point(300.0, 0.0), _curve_point(400.0, 0.0, 60_000)],
+            [TAG_CFG_UPDATE_INTERVAL, encode_variable_uint(0xFFFFFFFF)],
+        )
+    )
+
+    timer = controller._update_timer
+    assert isinstance(timer, _FakeTimer)  # noqa: S101
+    assert timer.delay == (2**31 - 1) / 1000
