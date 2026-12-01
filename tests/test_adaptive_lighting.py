@@ -1223,3 +1223,46 @@ def test_controller_restore_is_a_noop_after_stop(mock_driver: Any) -> None:
 
     assert second.transition is None
     assert adaptive_lighting.STATE_KEY in mock_driver.accessory_states[1]
+
+
+# --- AdaptiveLightingController consumer hooks (P0) -----------------------------
+
+
+def test_controller_update_now_applies_the_current_point(
+    mock_driver: Any,
+) -> None:
+    """update_now evaluates the curve immediately, outside the tick schedule."""
+    now = [NOW_MILLIS]
+    applied: list[int] = []
+    _, controller = _looped_controller(mock_driver, applied, now)
+    controller.char_control.client_update_value(_ramp_write())
+    assert applied == [300]
+
+    now[0] += 30_000
+    controller.update_now()
+    assert applied == [300, 350]
+
+    # A repeated call at the same instant is deduplicated.
+    controller.update_now()
+    assert applied == [300, 350]
+
+    # A stopped controller ignores it entirely.
+    controller.stop()
+    now[0] += 30_000
+    controller.update_now()
+    assert applied == [300, 350]
+
+
+def test_controller_discard_applied_forces_a_rewrite(mock_driver: Any) -> None:
+    """discard_applied makes the next evaluation rewrite the same mireds."""
+    now = [NOW_MILLIS]
+    applied: list[int] = []
+    loop, controller = _looped_controller(mock_driver, applied, now)
+    controller.char_control.client_update_value(_ramp_write())
+
+    loop.run_next()
+    assert applied == [300]
+
+    controller.discard_applied()
+    loop.run_next()
+    assert applied == [300, 300]
