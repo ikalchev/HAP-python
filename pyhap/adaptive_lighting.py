@@ -421,6 +421,13 @@ class AdaptiveLightingController:
     for notifying subscribers; persisting the transition across restarts
     is also left to the consumer.
 
+    ``ActiveTransitionCount`` notifies subscribers when a schedule arms
+    (1) and when it is disabled (0). The curve's ``notify_threshold`` is
+    the minimum interval, in milliseconds, at which the Home app wants
+    event notifications about the colour. The controller reports every
+    applied point and leaves the notification pacing to the consumer,
+    which owns the characteristic writes and their notifications.
+
     Create the controller after the service characteristics are
     configured: the ``ColorTemperature`` setter callback is wrapped so a
     colour temperature written by a paired controller disarms adaptive
@@ -449,7 +456,11 @@ class AdaptiveLightingController:
             reported but never applied.
         :param on_apply_temperature: Called with the mireds value the
             curve asks for, once when the schedule arms and then on every
-            update interval until it is disabled or ends.
+            update interval until it is disabled or ends. It fires on
+            every interval regardless of the transition's
+            ``notify_threshold``: that threshold paces event
+            notifications to HomeKit subscribers, which the consumer
+            sends itself when it writes the characteristic.
         """
         self.service = service
         self._now = clock or (lambda: int(time.time() * 1000))
@@ -686,7 +697,7 @@ class AdaptiveLightingController:
         """Start applying a schedule, whether it just arrived or was renewed."""
         self._stopped = False
         self.transition = transition
-        self.char_active_count.set_value(1, should_notify=False)
+        self.char_active_count.set_value(1)
         self.char_control.value = self._build_control_response()
         _LOGGER.debug(
             "Adaptive lighting armed with %d curve points, updating every %dms",
@@ -797,7 +808,7 @@ class AdaptiveLightingController:
         self._last_applied = None
         self._persist_transition()
         self.stop()
-        self.char_active_count.set_value(0, should_notify=False)
+        self.char_active_count.set_value(0)
         self.char_control.value = ""
 
     def stop(self) -> None:

@@ -6,6 +6,7 @@ Home app sends the 24 hour colour curve and the controller applies it.
 
 import logging
 import signal
+import time
 from typing import Any
 
 from pyhap.accessory import Accessory
@@ -23,6 +24,7 @@ class LightBulb(Accessory):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+        self._last_notification = 0
 
         serv_light = self.add_preload_service(
             "Lightbulb", ["On", "Brightness", "ColorTemperature"]
@@ -46,10 +48,20 @@ class LightBulb(Accessory):
         )
 
     def _apply_temperature(self, mireds: int) -> None:
-        """Write the colour temperature the curve asks for."""
+        """Write the colour temperature the curve asks for.
+
+        The characteristic is updated on every interval, but subscribers
+        are only notified at the ``notify_threshold`` pace the Home app
+        asked for in the schedule.
+        """
         logging.info("Adaptive lighting applies %d mireds", mireds)
-        self.char_ct.set_value(mireds)
-        self.char_ct.notify()
+        self.char_ct.set_value(mireds, should_notify=False)
+        transition = self.adaptive_lighting.transition
+        threshold = transition.notify_threshold if transition else 0
+        now = int(time.time() * 1000)
+        if now - self._last_notification >= threshold:
+            self._last_notification = now
+            self.char_ct.notify()
 
     def set_on(self, value: Any) -> None:
         logging.info("Write On State: %s", value)
@@ -65,7 +77,12 @@ class LightBulb(Accessory):
         self.adaptive_lighting.restore()
 
 
-driver = AccessoryDriver(port=51826, persist_file="adaptive_lightbulb.state")
-driver.add_accessory(accessory=LightBulb(driver, "Lightbulb"))
-signal.signal(signal.SIGTERM, driver.signal_handler)
-driver.start()
+def main() -> None:
+    driver = AccessoryDriver(port=51826, persist_file="adaptive_lightbulb.state")
+    driver.add_accessory(accessory=LightBulb(driver, "Lightbulb"))
+    signal.signal(signal.SIGTERM, driver.signal_handler)
+    driver.start()
+
+
+if __name__ == "__main__":
+    main()
