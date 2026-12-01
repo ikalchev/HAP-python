@@ -911,3 +911,101 @@ def test_controller_own_apply_does_not_disarm(mock_driver: Any) -> None:
 
     assert controller.transition is not None
     assert received == []
+
+
+# --- AdaptiveLightingController persistence -----------------------------------
+
+
+def test_controller_persists_the_transition_on_arm(mock_driver: Any) -> None:
+    """Arming writes the transition dict into the accessory state."""
+    mock_driver.accessory_states.clear()
+    persist_before = mock_driver.persist_calls
+    _, controller = _controller(mock_driver)
+
+    controller.char_control.client_update_value(_ramp_write())
+
+    stored = mock_driver.accessory_states[1][adaptive_lighting.STATE_KEY]
+    assert stored["update_interval"] == 1000
+    assert stored["curve"]
+    assert mock_driver.persist_calls > persist_before
+
+
+def test_controller_clears_the_stored_transition_on_disable(
+    mock_driver: Any,
+) -> None:
+    """Disabling removes the saved transition so a restart stays off."""
+    mock_driver.accessory_states.clear()
+    _, controller = _controller(mock_driver)
+    controller.char_control.client_update_value(_ramp_write())
+    assert adaptive_lighting.STATE_KEY in mock_driver.accessory_states[1]
+
+    controller.char_control.client_update_value("")
+
+    assert adaptive_lighting.STATE_KEY not in mock_driver.accessory_states[1]
+
+
+def test_controller_restore_rearms_a_still_valid_transition(
+    mock_driver: Any,
+) -> None:
+    """A restart restores the schedule and resumes applying it."""
+    mock_driver.accessory_states.clear()
+    now = [NOW_MILLIS]
+    _, first = _controller(mock_driver, clock=lambda: now[0])
+    first.char_control.client_update_value(_ramp_write())
+
+    applied: list[int] = []
+    loop = _FakeLoop()
+    _, second = _controller(
+        mock_driver,
+        clock=lambda: now[0],
+        loop=loop,
+        on_apply_temperature=applied.append,
+    )
+    second.restore()
+
+    assert second.transition is not None
+    assert applied == [300]
+    assert second._update_timer is not None
+
+
+def test_controller_restore_discards_an_expired_transition(
+    mock_driver: Any,
+) -> None:
+    """A curve that already ended is dropped instead of restored."""
+    mock_driver.accessory_states.clear()
+    now = [NOW_MILLIS]
+    _, first = _controller(mock_driver, clock=lambda: now[0])
+    first.char_control.client_update_value(_ramp_write())
+
+    now[0] += 120_000
+    _, second = _controller(mock_driver, clock=lambda: now[0])
+    second.restore()
+
+    assert second.transition is None
+    assert adaptive_lighting.STATE_KEY not in mock_driver.accessory_states[1]
+
+
+def test_controller_restore_discards_an_unreadable_transition(
+    mock_driver: Any,
+) -> None:
+    """A corrupt stored value is cleared without breaking the accessory."""
+    mock_driver.accessory_states.clear()
+    mock_driver.accessory_states[1] = {adaptive_lighting.STATE_KEY: {"bogus": 1}}
+    _, controller = _controller(mock_driver)
+
+    controller.restore()
+
+    assert controller.transition is None
+    assert adaptive_lighting.STATE_KEY not in mock_driver.accessory_states[1]
+
+
+def test_controller_restore_does_nothing_without_a_stored_transition(
+    mock_driver: Any,
+) -> None:
+    """A fresh accessory has nothing to restore."""
+    mock_driver.accessory_states.clear()
+    _, controller = _controller(mock_driver)
+
+    controller.restore()
+
+    assert controller.transition is None
