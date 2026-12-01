@@ -19,11 +19,12 @@ values to accessories and persisting state are left to the consumer.
 import base64
 from collections.abc import Callable
 from dataclasses import dataclass
+import inspect
 import logging
 import math
 import struct
 import time
-from typing import Any
+from typing import Any, Protocol
 
 from pyhap import tlv
 from pyhap.characteristic import Characteristic
@@ -90,6 +91,20 @@ EPOCH_MILLIS_2001 = 978307200000
 
 # An update interval of zero would reschedule the timer immediately forever.
 MIN_UPDATE_INTERVAL = 1000
+
+
+class _UpdateTimer(Protocol):
+    """The part of an ``asyncio`` timer handle the controller uses."""
+
+    def cancel(self) -> None: ...
+
+
+class _UpdateLoop(Protocol):
+    """The part of an event loop the controller uses to schedule updates."""
+
+    def call_later(
+        self, delay: float, callback: Callable[..., Any], *args: Any
+    ) -> _UpdateTimer: ...
 
 
 def encode_variable_uint(value: int) -> bytes:
@@ -382,17 +397,26 @@ def interpolate(transition: ActiveTransition, now_millis: int) -> float | None:
 
 
 class AdaptiveLightingController:
-    """Wire a Lightbulb service to the Adaptive Lighting protocol.
+    """Drive a Lightbulb service from the schedule the Home app sends.
 
     Obtains (or creates) the ``ActiveTransitionCount``,
     ``TransitionControl`` and ``SupportedTransitionConfiguration``
     characteristics on the service, decodes the schedules the Home app
     writes to ``TransitionControl`` and keeps the active transition on
-    :attr:`transition` for the consumer to evaluate and apply.
+    :attr:`transition`.
 
-    Scheduling evaluations, writing values to the accessory and
-    persisting the transition are intentionally left out; a follow-up
-    will add them on top of this wiring.
+    While a transition is armed the controller evaluates the curve every
+    ``update_interval`` on the given event loop and reports the resulting
+    colour temperature, in mireds, through ``on_apply_temperature``. The
+    consumer is responsible for writing the value to the accessory and
+    for notifying subscribers; persisting the transition across restarts
+    is also left to the consumer.
+
+    Create the controller after the service characteristics are
+    configured: the ``ColorTemperature`` setter callback is wrapped so a
+    colour temperature written by a paired controller disarms adaptive
+    lighting, like Apple expects. Local ``set_value`` calls do not run
+    setter callbacks, so the controller's own applies never disarm it.
     """
 
     def __init__(
@@ -400,6 +424,8 @@ class AdaptiveLightingController:
         service: Service,
         *,
         clock: Callable[[], int] | None = None,
+        loop: _UpdateLoop | None = None,
+        on_apply_temperature: Callable[[int], None] | None = None,
     ) -> None:
         """Attach the adaptive lighting characteristics to ``service``.
 
@@ -409,10 +435,22 @@ class AdaptiveLightingController:
         :param clock: Callable returning the current unix time in millis;
             defaults to the wall clock. Pass one to make the controller
             deterministic in tests.
+        :param loop: Event loop used to schedule the periodic curve
+            evaluation. Without it the transition is still decoded and
+            reported but never applied.
+        :param on_apply_temperature: Called with the mireds value the
+            curve asks for, once when the schedule arms and then on every
+            update interval until it is disabled or ends.
         """
         self.service = service
         self._now = clock or (lambda: int(time.time() * 1000))
+        self._loop = loop
+        self._on_apply_temperature = on_apply_temperature
         self.transition: ActiveTransition | None = None
+        self.applying = False
+        self._stopped = False
+        self._last_applied: int | None = None
+        self._update_timer: _UpdateTimer | None = None
 
         self.char_brightness = self._required_characteristic("Brightness")
         self.char_color_temp = self._required_characteristic("ColorTemperature")
@@ -434,6 +472,32 @@ class AdaptiveLightingController:
         self.char_control.setter_callback = self._handle_transition_control_write
         self.char_control.getter_callback = self._build_control_response
         self.char_control.set_value("", should_notify=False)
+        self._wrap_color_temp_setter()
+
+    def _wrap_color_temp_setter(self) -> None:
+        """Disarm adaptive lighting when the client writes the colour itself.
+
+        The wrapper forwards the write to the setter the consumer had
+        configured, preserving a ``sender_client_addr`` parameter when the
+        original setter declares one.
+        """
+        previous = self.char_color_temp.setter_callback
+        try:
+            parameters = inspect.signature(previous).parameters if previous else {}
+        except (TypeError, ValueError):
+            parameters = {}
+        wants_addr = "sender_client_addr" in parameters
+
+        def setter(value: Any, sender_client_addr: Any = None) -> Any:
+            if not self.applying:
+                self.disable("manual colour change")
+            if previous is None:
+                return None
+            if wants_addr:
+                return previous(value, sender_client_addr)
+            return previous(value)
+
+        self.char_color_temp.setter_callback = setter
 
     def _required_characteristic(self, name: str) -> Characteristic:
         """Return a characteristic the adaptive lighting protocol needs."""
@@ -596,14 +660,81 @@ class AdaptiveLightingController:
         )
 
     def _arm(self, transition: ActiveTransition) -> None:
-        """Mark a schedule as the active transition."""
+        """Start applying a schedule, whether it just arrived or was renewed."""
+        self._stopped = False
         self.transition = transition
         self.char_active_count.set_value(1, should_notify=False)
         self.char_control.value = self._build_control_response()
         _LOGGER.debug(
-            "Adaptive lighting armed with %d curve points",
+            "Adaptive lighting armed with %d curve points, updating every %dms",
             len(transition.curve),
+            transition.update_interval,
         )
+
+        self._cancel_update_timer()
+        if self._loop is None:
+            return
+        self._update()
+        self._schedule_next_update()
+
+    def _schedule_next_update(self) -> None:
+        """Arm the timer for the next curve evaluation, if still running."""
+        if (
+            self._loop is None
+            or self._stopped
+            or self.transition is None
+            or self._update_timer is not None
+        ):
+            return
+        interval = max(self.transition.update_interval, MIN_UPDATE_INTERVAL) / 1000
+        self._update_timer = self._loop.call_later(interval, self._tick)
+
+    def _cancel_update_timer(self) -> None:
+        """Cancel a pending curve evaluation, if any."""
+        if self._update_timer is not None:
+            self._update_timer.cancel()
+            self._update_timer = None
+
+    def _tick(self) -> None:
+        """Evaluate the curve and reschedule while the transition runs."""
+        self._update_timer = None
+        self._update()
+        self._schedule_next_update()
+
+    def _update(self) -> None:
+        """Apply the point of the curve that belongs to this moment."""
+        if self._stopped or (transition := self.transition) is None:
+            return
+
+        point = interpolate_point(transition, self._now())
+        if point is None:
+            self.disable("reached the end of the curve")
+            return
+        temperature, adjustment_factor = point
+
+        # Apple sends a factor that shifts the colour with the brightness level.
+        brightness = self.char_brightness.value or transition.max_multiplier
+        multiplier = min(
+            transition.max_multiplier, max(transition.min_multiplier, brightness)
+        )
+        temperature += adjustment_factor * multiplier
+
+        mireds = round(temperature)
+        properties = self.char_color_temp.properties
+        mireds = min(
+            properties.get("maxValue", 500),
+            max(properties.get("minValue", 140), mireds),
+        )
+
+        if self._on_apply_temperature is None or self._last_applied == mireds:
+            return
+        self._last_applied = mireds
+        _LOGGER.debug("Adaptive lighting applying %d mireds", mireds)
+        self.applying = True
+        try:
+            self._on_apply_temperature(mireds)
+        finally:
+            self.applying = False
 
     def _status_tlv(self) -> bytes:
         """The ValueTransitionConfigurationResponse TLV of the running transition."""
@@ -632,5 +763,16 @@ class AdaptiveLightingController:
             return
         _LOGGER.debug("Adaptive lighting disabled (%s)", reason)
         self.transition = None
+        self._last_applied = None
+        self.stop()
         self.char_active_count.set_value(0, should_notify=False)
         self.char_control.value = ""
+
+    def stop(self) -> None:
+        """Cancel the update timer but keep the transition for status reads.
+
+        Called when the accessory is torn down. A later schedule write arms
+        the controller again.
+        """
+        self._stopped = True
+        self._cancel_update_timer()
