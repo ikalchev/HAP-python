@@ -1,10 +1,13 @@
 """Tests for pyhap.adaptive_lighting."""
 
 import base64
+import importlib.util
 import json
 import math
+import pathlib
 import struct
 from typing import Any
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -43,6 +46,7 @@ from pyhap.adaptive_lighting import (
     parse_transition_update,
     supported_transition_configuration,
 )
+from pyhap.const import HAP_REPR_IID, HAP_REPR_VALUE
 from pyhap.loader import get_loader
 from pyhap.service import Service
 
@@ -1078,3 +1082,47 @@ def test_update_interval_is_clamped_to_the_timer_limit(mock_driver: Any) -> None
     timer = controller._update_timer
     assert isinstance(timer, _FakeTimer)  # noqa: S101
     assert timer.delay == (2**31 - 1) / 1000
+
+
+# --- AdaptiveLightingController notifications (B2) -----------------------------
+
+
+def test_controller_notifies_active_transition_count(mock_driver: Any) -> None:
+    """Arming and disabling push ActiveTransitionCount events."""
+    _, controller = _controller(mock_driver)
+    count_iid = _iid(controller, controller.char_active_count)
+
+    with patch.object(mock_driver, "publish") as publish:
+        controller.char_control.client_update_value(_ramp_write())
+        # Re-arming while the count is already 1 does not re-notify.
+        controller.char_control.client_update_value(_ramp_write())
+        controller.disable("test")
+
+    events = [
+        call.args[0]
+        for call in publish.call_args_list
+        if call.args[0].get(HAP_REPR_IID) == count_iid
+    ]
+    assert [event[HAP_REPR_VALUE] for event in events] == [1, 0]
+
+
+def test_example_applies_temperature_with_one_notification(
+    mock_driver: Any,
+) -> None:
+    """The example notifies subscribers once per applied point."""
+    example = (
+        pathlib.Path(__file__).parents[1] / "accessories" / "adaptive_lightbulb.py"
+    )
+    spec = importlib.util.spec_from_file_location("adaptive_lightbulb_example", example)
+    assert spec is not None and spec.loader is not None  # noqa: S101
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    bulb = module.LightBulb(mock_driver, "Lightbulb")
+    with patch.object(mock_driver, "publish") as publish:
+        bulb._apply_temperature(300)
+
+    assert bulb.char_ct.value == 300
+    events = [call.args[0] for call in publish.call_args_list]
+    assert len(events) == 1
+    assert events[0][HAP_REPR_VALUE] == 300
