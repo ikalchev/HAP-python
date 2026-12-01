@@ -24,11 +24,14 @@ import logging
 import math
 import struct
 import time
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from pyhap import tlv
 from pyhap.characteristic import Characteristic
 from pyhap.service import Service
+
+if TYPE_CHECKING:
+    from pyhap.accessory import Accessory
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -91,6 +94,9 @@ EPOCH_MILLIS_2001 = 978307200000
 
 # An update interval of zero would reschedule the timer immediately forever.
 MIN_UPDATE_INTERVAL = 1000
+
+# Key of the saved transition inside ``driver.accessory_state(aid)``.
+STATE_KEY = "adaptive_lighting"
 
 
 class _UpdateTimer(Protocol):
@@ -659,7 +665,7 @@ class AdaptiveLightingController:
             encode_variable_uint(transition.notify_threshold),
         )
 
-    def _arm(self, transition: ActiveTransition) -> None:
+    def _arm(self, transition: ActiveTransition, *, persist: bool = True) -> None:
         """Start applying a schedule, whether it just arrived or was renewed."""
         self._stopped = False
         self.transition = transition
@@ -670,6 +676,8 @@ class AdaptiveLightingController:
             len(transition.curve),
             transition.update_interval,
         )
+        if persist:
+            self._persist_transition()
 
         self._cancel_update_timer()
         if self._loop is None:
@@ -764,6 +772,7 @@ class AdaptiveLightingController:
         _LOGGER.debug("Adaptive lighting disabled (%s)", reason)
         self.transition = None
         self._last_applied = None
+        self._persist_transition()
         self.stop()
         self.char_active_count.set_value(0, should_notify=False)
         self.char_control.value = ""
@@ -776,3 +785,56 @@ class AdaptiveLightingController:
         """
         self._stopped = True
         self._cancel_update_timer()
+
+    def _persist_transition(self) -> None:
+        """Save the active transition, or clear it, in the accessory state."""
+        accessory = self.service.broker
+        if accessory is None or accessory.aid is None:
+            return
+        state = accessory.driver.accessory_state(accessory.aid)
+        if self.transition is None:
+            state.pop(STATE_KEY, None)
+        else:
+            state[STATE_KEY] = self.transition.to_dict()
+        accessory.driver.async_persist()
+
+    def restore(self) -> None:
+        """Re-arm the transition persisted before the last restart.
+
+        The consumer calls this once the accessory state is loaded, e.g.
+        from ``Accessory.restore_accessory_state``. A schedule whose curve
+        already ended is discarded instead of restored.
+        """
+        accessory = self.service.broker
+        if accessory is None or accessory.aid is None:
+            return
+        if self._stopped or self.transition is not None:
+            return
+        stored = accessory.driver.accessory_state(accessory.aid).get(STATE_KEY)
+        if stored is None:
+            return
+
+        try:
+            transition = ActiveTransition.from_dict(stored)
+        except (KeyError, TypeError, ValueError):
+            _LOGGER.warning("Stored adaptive lighting transition is unreadable")
+            self._clear_stored_transition(accessory)
+            return
+
+        if interpolate(transition, self._now()) is None:
+            # The schedule only covers about 24 hours; the Home app sends a
+            # new one.
+            _LOGGER.debug("Stored adaptive lighting transition expired")
+            self._clear_stored_transition(accessory)
+            return
+
+        _LOGGER.debug("Restoring adaptive lighting after restart")
+        self._arm(transition, persist=False)
+
+    def _clear_stored_transition(self, accessory: "Accessory") -> None:
+        """Drop an unusable stored transition from the accessory state."""
+        if accessory.aid is None:
+            return
+        state = accessory.driver.accessory_state(accessory.aid)
+        if state.pop(STATE_KEY, None) is not None:
+            accessory.driver.async_persist()

@@ -106,6 +106,14 @@ class MockDriver:
     def __init__(self) -> None:
         self.loader = Loader()
         self.loop = None
+        self.accessory_states: dict[int, dict[str, Any]] = {}
+        self.persist_calls = 0
+
+    def accessory_state(self, aid: int) -> dict[str, Any]:
+        return self.accessory_states.setdefault(aid, {})
+
+    def async_persist(self) -> None:
+        self.persist_calls += 1
 
     def publish(
         self, data: Any, client_addr: Any = None, immediate: bool = False
