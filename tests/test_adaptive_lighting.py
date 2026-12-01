@@ -8,13 +8,15 @@ from typing import Any
 
 import pytest
 
-from pyhap import adaptive_lighting
+from pyhap import adaptive_lighting, tlv
+from pyhap.accessory import Accessory
 from pyhap.adaptive_lighting import (
     TAG_CFG_CURVE,
     TAG_CFG_IID,
     TAG_CFG_PARAMETERS,
     TAG_CFG_UNKNOWN_3,
     TAG_CFG_UPDATE_INTERVAL,
+    TAG_CHARACTERISTIC_IID,
     TAG_CURVE_ENTRY,
     TAG_ENTRY_ADJUSTMENT_FACTOR,
     TAG_ENTRY_DURATION,
@@ -22,8 +24,13 @@ from pyhap.adaptive_lighting import (
     TAG_ENTRY_VALUE,
     TAG_PARAM_START_TIME,
     TAG_PARAM_TRANSITION_ID,
+    TAG_READ_CURRENT_TRANSITION,
+    TAG_RESPONSE_STATUS,
+    TAG_STATUS_IID,
+    TAG_STATUS_TIME_SINCE_START,
     TAG_UPDATE_TRANSITION,
     ActiveTransition,
+    AdaptiveLightingController,
     decode_variable_uint,
     encode_tlv,
     encode_tlv_list,
@@ -448,3 +455,193 @@ def test_module_constants() -> None:
         "TransitionControl",
         "SupportedTransitionConfiguration",
     )
+
+
+# --- AdaptiveLightingController ---------------------------------------------
+
+
+def _controller(
+    mock_driver: Any,
+    clock: Any = None,
+    extra_chars: list[str] | None = None,
+) -> tuple[Accessory, AdaptiveLightingController]:
+    """Build a lightbulb accessory and its adaptive lighting controller."""
+    acc = Accessory(mock_driver, "Test Light", aid=1)
+    service = acc.add_preload_service(
+        "Lightbulb", ["Brightness", "ColorTemperature", *(extra_chars or [])]
+    )
+    return acc, AdaptiveLightingController(service, clock=clock or (lambda: NOW_MILLIS))
+
+
+def _iid(controller: AdaptiveLightingController, char: Any) -> int:
+    """Return the iid the accessory assigned to a characteristic."""
+    accessory = controller.service.broker
+    assert accessory is not None  # noqa: S101
+    iid = accessory.iid_manager.get_iid(char)
+    assert iid is not None  # noqa: S101
+    return iid
+
+
+def _status_response(value: str) -> dict[int, bytes]:
+    """Decode a base64 TransitionControl read response into its status tags."""
+    outer = tlv.decode_ordered(base64.b64decode(value))
+    status_tlv = first_tlv_value(outer, TAG_RESPONSE_STATUS)
+    assert status_tlv is not None
+    status = tlv.decode_ordered(status_tlv)
+    return dict(status)
+
+
+def test_controller_creates_the_adaptive_characteristics(mock_driver: Any) -> None:
+    """The three characteristics are created when the service lacks them."""
+    _, controller = _controller(mock_driver)
+    for name in adaptive_lighting.ADAPTIVE_LIGHTING_CHARS:
+        assert controller.service.get_characteristic(name) is not None
+    assert controller.char_supported.value == supported_transition_configuration(
+        _iid(controller, controller.char_brightness),
+        _iid(controller, controller.char_color_temp),
+    )
+    assert controller.char_active_count.value == 0
+    assert controller.char_control.value == ""
+
+
+def test_controller_reuses_existing_characteristics(mock_driver: Any) -> None:
+    """Characteristics the service already has are wired, not duplicated."""
+    _, controller = _controller(
+        mock_driver, extra_chars=list(adaptive_lighting.ADAPTIVE_LIGHTING_CHARS)
+    )
+    names = [char.display_name for char in controller.service.characteristics]
+    for name in adaptive_lighting.ADAPTIVE_LIGHTING_CHARS:
+        assert names.count(name) == 1
+
+
+def test_controller_requires_colour_temperature(mock_driver: Any) -> None:
+    """The configuration advertises iids that must already exist."""
+    acc = Accessory(mock_driver, "Bare Light", aid=1)
+    service = acc.add_preload_service("Lightbulb")
+    with pytest.raises(ValueError, match="required for adaptive lighting"):
+        AdaptiveLightingController(service)
+
+
+def test_controller_arms_a_transition_on_update_write(mock_driver: Any) -> None:
+    """A real Home app write arms the transition and returns an ack."""
+    _, controller = _controller(mock_driver)
+    response = controller.char_control.client_update_value(TRANSITION_CONTROL_WRITE)
+
+    assert controller.transition is not None
+    assert controller.transition.curve
+    assert controller.char_active_count.value == 1
+    assert response is not None
+
+    outer = tlv.decode_ordered(base64.b64decode(response))
+    assert [tag for tag, _ in outer] == [TAG_UPDATE_TRANSITION]
+    status = _status_response(base64.b64encode(outer[0][1]).decode())
+    assert first_tlv_value(
+        [(TAG_STATUS_IID, status[TAG_STATUS_IID])], TAG_STATUS_IID
+    ) == encode_variable_uint(_iid(controller, controller.char_color_temp))
+    assert decode_variable_uint(status[TAG_STATUS_TIME_SINCE_START]) == 0
+
+
+def test_controller_counts_elapsed_time_with_the_injected_clock(
+    mock_driver: Any,
+) -> None:
+    """Reads report the time since the schedule started, not a frozen value."""
+    now = [NOW_MILLIS]
+    _, controller = _controller(mock_driver, clock=lambda: now[0])
+    controller.char_control.client_update_value(TRANSITION_CONTROL_WRITE)
+
+    now[0] += 5000
+    status = _status_response(controller.char_control.get_value())
+    assert decode_variable_uint(status[TAG_STATUS_TIME_SINCE_START]) == 5000
+
+
+def test_controller_answers_a_read_current_transition_request(
+    mock_driver: Any,
+) -> None:
+    """A read request rebuilds the stored schedule for the Home app."""
+    _, controller = _controller(mock_driver)
+    controller.char_control.client_update_value(TRANSITION_CONTROL_WRITE)
+
+    color_temp_iid = _iid(controller, controller.char_color_temp)
+    request = base64.b64encode(
+        encode_tlv(
+            TAG_READ_CURRENT_TRANSITION,
+            encode_tlv(TAG_CHARACTERISTIC_IID, encode_variable_uint(color_temp_iid)),
+        )
+    ).decode()
+    response = controller.char_control.client_update_value(request)
+
+    assert response is not None
+    outer = tlv.decode_ordered(base64.b64decode(response))
+    assert [tag for tag, _ in outer] == [TAG_READ_CURRENT_TRANSITION]
+    rebuilt = tlv.decode_ordered(outer[0][1])
+    assert first_tlv_value(rebuilt, TAG_CFG_PARAMETERS) is not None
+    assert first_tlv_value(rebuilt, TAG_CFG_CURVE) is not None
+    assert first_tlv_value(rebuilt, TAG_CFG_UPDATE_INTERVAL) is not None
+
+
+def test_controller_ignores_a_read_for_another_iid(mock_driver: Any) -> None:
+    """A read request for an unknown characteristic gets no response."""
+    _, controller = _controller(mock_driver)
+    controller.char_control.client_update_value(TRANSITION_CONTROL_WRITE)
+
+    request = base64.b64encode(
+        encode_tlv(
+            TAG_READ_CURRENT_TRANSITION,
+            encode_tlv(TAG_CHARACTERISTIC_IID, encode_variable_uint(4000)),
+        )
+    ).decode()
+    assert controller.char_control.client_update_value(request) is None
+
+
+def test_controller_disables_when_the_marker_is_missing(mock_driver: Any) -> None:
+    """An update without the always-one marker disables adaptive lighting."""
+    _, controller = _controller(mock_driver)
+    controller.char_control.client_update_value(TRANSITION_CONTROL_WRITE)
+    assert controller.transition is not None
+
+    start = 1_700_000_000_000
+    config = encode_tlv(
+        TAG_CFG_PARAMETERS,
+        encode_tlv(
+            TAG_PARAM_TRANSITION_ID,
+            b"\x00" * 16,
+            TAG_PARAM_START_TIME,
+            start.to_bytes(8, "little"),
+        ),
+        TAG_CFG_CURVE,
+        encode_tlv_list(
+            TAG_CURVE_ENTRY,
+            [
+                _curve_point(300.0, 1.0),
+                _curve_point(400.0, 1.0, duration=60),
+            ],
+        ),
+    )
+    write = base64.b64encode(
+        encode_tlv(TAG_UPDATE_TRANSITION, encode_tlv(TAG_CFG_IID, config))
+    ).decode()
+    response = controller.char_control.client_update_value(write)
+
+    assert controller.transition is None
+    assert controller.char_active_count.value == 0
+    assert response == base64.b64encode(encode_tlv(TAG_UPDATE_TRANSITION, b"")).decode()
+
+
+def test_controller_disables_on_an_empty_write(mock_driver: Any) -> None:
+    """Clearing the characteristic stops the transition."""
+    _, controller = _controller(mock_driver)
+    controller.char_control.client_update_value(TRANSITION_CONTROL_WRITE)
+
+    assert controller.char_control.client_update_value("") is None
+    assert controller.transition is None
+    assert controller.char_active_count.value == 0
+    assert controller.char_control.get_value() == ""
+
+
+def test_controller_survives_a_malformed_write(mock_driver: Any) -> None:
+    """Garbage in the characteristic does not kill the controller."""
+    _, controller = _controller(mock_driver)
+    controller.char_control.client_update_value(TRANSITION_CONTROL_WRITE)
+
+    assert controller.char_control.client_update_value("not base64!!") is None
+    assert controller.transition is not None

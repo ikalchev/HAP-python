@@ -10,11 +10,14 @@ The wire format is not documented by Apple; the implementation follows
 the reference behaviour of HAP-NodeJS:
 https://github.com/homebridge/HAP-NodeJS/blob/latest/src/lib/controller/AdaptiveLightingController.ts
 
-This is protocol code only: scheduling evaluations, writing values to
-accessories and persisting state are left to the consumer.
+This is protocol code only: evaluating the schedule at a moment and
+wiring it to the Lightbulb service is provided by
+:class:`AdaptiveLightingController`; scheduling evaluations, writing
+values to accessories and persisting state are left to the consumer.
 """
 
 import base64
+from collections.abc import Callable
 from dataclasses import dataclass
 import logging
 import math
@@ -23,6 +26,8 @@ import time
 from typing import Any
 
 from pyhap import tlv
+from pyhap.characteristic import Characteristic
+from pyhap.service import Service
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -73,6 +78,12 @@ TAG_ENTRY_ADJUSTMENT_FACTOR = 0x01
 TAG_ENTRY_VALUE = 0x02
 TAG_ENTRY_TRANSITION_OFFSET = 0x03
 TAG_ENTRY_DURATION = 0x04
+
+# ValueTransitionConfigurationResponse
+TAG_RESPONSE_STATUS = 0x01
+TAG_STATUS_IID = 0x01
+TAG_STATUS_PARAMETERS = 0x02
+TAG_STATUS_TIME_SINCE_START = 0x03
 
 # HAP timestamps count from 2001-01-01, the Unix epoch counts from 1970-01-01.
 EPOCH_MILLIS_2001 = 978307200000
@@ -373,3 +384,258 @@ def interpolate(transition: ActiveTransition, now_millis: int) -> float | None:
     """Return the mired value for this moment, or None past the end of the curve."""
     point = interpolate_point(transition, now_millis)
     return None if point is None else point[0]
+
+
+class AdaptiveLightingController:
+    """Wire a Lightbulb service to the Adaptive Lighting protocol.
+
+    Obtains (or creates) the ``ActiveTransitionCount``,
+    ``TransitionControl`` and ``SupportedTransitionConfiguration``
+    characteristics on the service, decodes the schedules the Home app
+    writes to ``TransitionControl`` and keeps the active transition on
+    :attr:`transition` for the consumer to evaluate and apply.
+
+    Scheduling evaluations, writing values to the accessory and
+    persisting the transition are intentionally left out; a follow-up
+    will add them on top of this wiring.
+    """
+
+    def __init__(
+        self,
+        service: Service,
+        *,
+        clock: Callable[[], int] | None = None,
+    ) -> None:
+        """Attach the adaptive lighting characteristics to ``service``.
+
+        :param service: A Lightbulb ``Service`` already added to an
+            ``Accessory``; ``Brightness`` and ``ColorTemperature`` must be
+            present as their iids are advertised in the configuration.
+        :param clock: Callable returning the current unix time in millis;
+            defaults to the wall clock. Pass one to make the controller
+            deterministic in tests.
+        """
+        self.service = service
+        self._now = clock or (lambda: int(time.time() * 1000))
+        self.transition: ActiveTransition | None = None
+
+        self.char_brightness = self._required_characteristic("Brightness")
+        self.char_color_temp = self._required_characteristic("ColorTemperature")
+        self.char_active_count = self._get_or_create_characteristic(
+            CHAR_ACTIVE_TRANSITION_COUNT
+        )
+        self.char_control = self._get_or_create_characteristic(CHAR_TRANSITION_CONTROL)
+        self.char_supported = self._get_or_create_characteristic(
+            CHAR_SUPPORTED_TRANSITION_CONFIGURATION
+        )
+
+        self.char_supported.set_value(
+            supported_transition_configuration(
+                self._iid(self.char_brightness), self._iid(self.char_color_temp)
+            ),
+            should_notify=False,
+        )
+        self.char_active_count.set_value(0, should_notify=False)
+        self.char_control.setter_callback = self._handle_transition_control_write
+        self.char_control.getter_callback = self._build_control_response
+        self.char_control.set_value("", should_notify=False)
+
+    def _required_characteristic(self, name: str) -> Characteristic:
+        """Return a characteristic the adaptive lighting protocol needs."""
+        try:
+            return self.service.get_characteristic(name)
+        except ValueError:
+            raise ValueError(
+                f"{name} is required for adaptive lighting; add it to the "
+                "Lightbulb service before creating the controller"
+            ) from None
+
+    def _get_or_create_characteristic(self, name: str) -> Characteristic:
+        """Return the characteristic, creating it from the loader if absent."""
+        try:
+            return self.service.get_characteristic(name)
+        except ValueError:
+            pass
+        accessory = self.service.broker
+        if accessory is None:
+            raise ValueError(
+                f"{name} is missing and the service is not attached to an accessory"
+            )
+        char: Characteristic = accessory.driver.loader.get_char(name)
+        self.service.add_characteristic(char)
+        char.broker = accessory
+        accessory.iid_manager.assign(char)
+        return char
+
+    def _iid(self, char: Characteristic) -> int:
+        """Return the iid the accessory assigned to a characteristic."""
+        accessory = self.service.broker
+        assert accessory is not None  # noqa: S101 - constructor requires it
+        iid = accessory.iid_manager.get_iid(char)
+        assert iid is not None  # noqa: S101
+        return iid
+
+    def _handle_transition_control_write(self, value: str) -> str | None:
+        """Start, renew or stop the schedule the Home app just wrote.
+
+        Returns the base64 TLV8 acknowledgement the controller expects back.
+        """
+        if not value:
+            self.disable("TransitionControl was cleared")
+            return None
+
+        try:
+            request = tlv.decode_ordered(base64.b64decode(value))
+        except ValueError:
+            _LOGGER.exception("Could not decode the transition request")
+            return None
+
+        responses: list[bytes] = []
+        for tag, raw in request:
+            if tag == TAG_READ_CURRENT_TRANSITION:
+                if response := self._build_read_response(raw):
+                    responses.append(encode_tlv(TAG_READ_CURRENT_TRANSITION, response))
+            elif (
+                tag == TAG_UPDATE_TRANSITION
+                and (response := self._handle_update_write(raw)) is not None
+            ):
+                responses.append(response)
+
+        # client_update_value stored the raw request as the characteristic
+        # value; put the status of the running transition back.
+        self.char_control.value = self._build_control_response()
+        if not responses:
+            return None
+        return base64.b64encode(b"".join(responses)).decode()
+
+    def _handle_update_write(self, update: bytes) -> bytes | None:
+        """Arm, renew or disable the schedule carried by an update write."""
+        try:
+            outer = tlv.decode_ordered(update)
+            configuration = tlv.decode_ordered(outer[0][1]) if outer else []
+        except (IndexError, ValueError):
+            _LOGGER.exception("Malformed transition update")
+            return None
+
+        unknown_3 = first_tlv_value(configuration, TAG_CFG_UNKNOWN_3)
+        if not unknown_3 or unknown_3[0] == 0:
+            # Like the reference implementation, an update without the
+            # always-one marker is how the Home app disables adaptive
+            # lighting.
+            self.disable("Home app sent no transition configuration")
+            return encode_tlv(TAG_UPDATE_TRANSITION, b"")
+
+        try:
+            transition = parse_transition_update(update, now_millis=self._now())
+        except (IndexError, ValueError, struct.error):
+            _LOGGER.exception("Could not parse the transition schedule")
+            return None
+
+        if transition is None:
+            _LOGGER.warning(
+                "Transition schedule is incomplete, keeping the current one"
+            )
+            return None
+
+        self._arm(transition)
+        return encode_tlv(TAG_UPDATE_TRANSITION, self._status_tlv())
+
+    def _build_read_response(self, read_request: bytes) -> bytes | None:
+        """Rebuild the stored schedule for a read-current-transition request."""
+        transition = self.transition
+        if transition is None:
+            return None
+
+        read_entries = tlv.decode_ordered(read_request)
+        if not read_entries:
+            return None
+        if (
+            requested_iid := first_tlv_value(read_entries, TAG_CHARACTERISTIC_IID)
+        ) is not None and decode_variable_uint(requested_iid) != self._iid(
+            self.char_color_temp
+        ):
+            _LOGGER.warning("Read request for an unknown characteristic iid")
+            return None
+
+        curve_entries = []
+        previous_duration = 0
+        for entry in transition.curve:
+            curve_entries.append(
+                encode_tlv(
+                    TAG_ENTRY_ADJUSTMENT_FACTOR,
+                    struct.pack("<f", entry.brightness_adjustment_factor),
+                    TAG_ENTRY_VALUE,
+                    struct.pack("<f", entry.temperature),
+                    TAG_ENTRY_TRANSITION_OFFSET,
+                    encode_variable_uint(entry.transition_time),
+                    TAG_ENTRY_DURATION,
+                    encode_variable_uint(previous_duration),
+                )
+            )
+            previous_duration = entry.duration
+
+        return encode_tlv(
+            TAG_CFG_IID,
+            encode_variable_uint(self._iid(self.char_color_temp)),
+            TAG_CFG_PARAMETERS,
+            transition.parameters,
+            TAG_CFG_UNKNOWN_3,
+            b"\x01",
+            TAG_CFG_CURVE,
+            encode_tlv_list(TAG_CURVE_ENTRY, curve_entries)
+            + encode_tlv(
+                TAG_CURVE_ADJUSTMENT_IID,
+                encode_variable_uint(self._iid(self.char_brightness)),
+                TAG_CURVE_MULTIPLIER_RANGE,
+                encode_tlv(
+                    TAG_RANGE_MIN,
+                    encode_variable_uint(transition.min_multiplier),
+                    TAG_RANGE_MAX,
+                    encode_variable_uint(transition.max_multiplier),
+                ),
+            ),
+            TAG_CFG_UPDATE_INTERVAL,
+            encode_variable_uint(transition.update_interval),
+            TAG_CFG_NOTIFY_THRESHOLD,
+            encode_variable_uint(transition.notify_threshold),
+        )
+
+    def _arm(self, transition: ActiveTransition) -> None:
+        """Mark a schedule as the active transition."""
+        self.transition = transition
+        self.char_active_count.set_value(1, should_notify=False)
+        self.char_control.value = self._build_control_response()
+        _LOGGER.debug(
+            "Adaptive lighting armed with %d curve points",
+            len(transition.curve),
+        )
+
+    def _status_tlv(self) -> bytes:
+        """The ValueTransitionConfigurationResponse TLV of the running transition."""
+        if not (transition := self.transition):
+            return b""
+        elapsed = self._now() - transition.time_millis_offset - transition.start_millis
+        return encode_tlv(
+            TAG_RESPONSE_STATUS,
+            encode_tlv(
+                TAG_STATUS_IID,
+                encode_variable_uint(self._iid(self.char_color_temp)),
+                TAG_STATUS_PARAMETERS,
+                transition.parameters,
+                TAG_STATUS_TIME_SINCE_START,
+                encode_variable_uint(max(0, elapsed)),
+            ),
+        )
+
+    def _build_control_response(self) -> str:
+        """Answer a control read with the status of the running transition."""
+        return base64.b64encode(self._status_tlv()).decode()
+
+    def disable(self, reason: str) -> None:
+        """Drop the active transition, as Apple expects on disable writes."""
+        if self.transition is None:
+            return
+        _LOGGER.debug("Adaptive lighting disabled (%s)", reason)
+        self.transition = None
+        self.char_active_count.set_value(0, should_notify=False)
+        self.char_control.value = ""
