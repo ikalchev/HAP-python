@@ -106,3 +106,50 @@ def decode(data: bytes | str, from_base64: bool = False) -> dict[bytes, Any]:
     if chunked:
         return {tag: b"".join(chunks) for tag, chunks in objects.items()}
     return objects
+
+
+def decode_ordered(data: bytes) -> list[tuple[int, bytes]]:
+    """Decode TLV8 preserving record order, duplicates and empty records.
+
+    Unlike :func:`decode`, which collapses records into a ``dict``, this
+    returns every record as ``(tag, value)`` with the tag as an ``int``.
+    Records with a zero length are kept: protocols such as Adaptive Lighting
+    use a ``0x00`` record as a delimiter between repeated entries. Values
+    longer than 255 bytes are split into chunks by :func:`encode`; chunks
+    of the same tag are joined back together here.
+
+    The join is a heuristic, not a protocol feature: TLV8 has no
+    continuation marker, so a record is treated as the next chunk of the
+    previous one only when both share a tag, the previous value is
+    non-empty and its length is a multiple of 255. Two legitimate
+    consecutive records that happen to share a tag, the first with a
+    value length that is a multiple of 255, are merged into one — the
+    ambiguity is inherent to the format and callers must not rely on
+    same-tag adjacency surviving a decode/encode round trip.
+
+    :param data: The TLV-encoded bytes to decode.
+    :type data: ``bytes``
+
+    :return: The records in wire order.
+    :rtype: ``list`` of ``(int, bytes)`` tuples
+    """
+    entries: list[tuple[int, bytes]] = []
+    current = 0
+    while current + 1 < len(data):
+        tag = data[current]
+        length = data[current + 1]
+        end = current + 2 + length
+        if end > len(data):
+            raise ValueError(f"TLV value truncated at offset {current}")
+        value = data[current + 2 : end]
+        current = end
+        if (
+            entries
+            and entries[-1][0] == tag
+            and entries[-1][1]
+            and len(entries[-1][1]) % 255 == 0
+        ):
+            entries[-1] = (tag, entries[-1][1] + value)
+        else:
+            entries.append((tag, value))
+    return entries
