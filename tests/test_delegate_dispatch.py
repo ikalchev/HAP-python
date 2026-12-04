@@ -1129,3 +1129,111 @@ async def test_direct_get_accessories_answers_stored_and_schedules(
     await _run_scheduled_jobs()
 
     assert char.value == 11
+
+
+class _WaitThenFail(CharacteristicDelegate):
+    """An on_set that waits for its release, then fails."""
+
+    def __init__(self) -> None:
+        self.release = asyncio.Event()
+        self.calls: list[Any] = []
+
+    async def on_set(self, value: Any, context: CharWriteContext) -> Any:
+        self.calls.append(value)
+        await self.release.wait()
+        raise RuntimeError("no")
+
+
+async def _wait_for_calls(calls: list[Any], rounds: int = 100) -> None:
+    """Let a scheduled request start its delegate calls."""
+    for _ in range(rounds):
+        if calls:
+            return
+        await asyncio.sleep(0)
+
+
+async def test_read_does_not_revert_a_newer_value(driver: AccessoryDriver) -> None:
+    """A read that finishes after a newer set keeps the newer value."""
+    acc, _, (char,) = _add_service_with_chars(driver)
+    char.set_value(3)
+    release = asyncio.Event()
+    delegate = _GetDelegate(answer=3, release=release)
+    char.delegate = delegate
+    char_id = f"{acc.aid}.{acc.iid_manager.get_iid(char)}"
+
+    read = asyncio.ensure_future(
+        driver._get_characteristics_for_controller([char_id], WRITER, ASYNC_TIMEOUT)
+    )
+    await _wait_for_calls(delegate.calls)
+    char.set_value(9)  # a newer value lands while the read waits
+    release.set()
+    result = await read
+
+    # The controller still gets the value the read answered...
+    assert _read_of(result, acc, char)[HAP_REPR_VALUE] == 3
+    # ...but the stale read does not revert the newer value.
+    assert char.value == 9
+
+
+async def test_refused_write_does_not_clobber_a_newer_value(
+    driver: AccessoryDriver,
+) -> None:
+    """A refused write restores only while its own value is still stored."""
+    acc, _, (char,) = _add_service_with_chars(driver)
+    char.set_value(5)
+    delegate = _WaitThenFail()
+    char.delegate = delegate
+    query = {
+        HAP_REPR_CHARS: [
+            {
+                HAP_REPR_AID: acc.aid,
+                HAP_REPR_IID: acc.iid_manager.get_iid(char),
+                HAP_REPR_VALUE: 7,
+            }
+        ]
+    }
+
+    write = asyncio.ensure_future(
+        driver._set_characteristics_for_controller(query, WRITER, ASYNC_TIMEOUT)
+    )
+    await _wait_for_calls(delegate.calls)
+    char.set_value(9)  # a newer value lands while on_set waits
+    delegate.release.set()
+    result = await write
+
+    assert (
+        _status_of(result, acc, char) == HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE
+    )
+    # Not reverted to the refused write's previous value.
+    assert char.value == 9
+
+
+async def test_refused_write_still_restores_when_nothing_newer_landed(
+    driver: AccessoryDriver,
+) -> None:
+    """A refused write with no newer value restores the previous value."""
+    acc, _, (char,) = _add_service_with_chars(driver)
+    char.set_value(5)
+    delegate = _WaitThenFail()
+    char.delegate = delegate
+    query = {
+        HAP_REPR_CHARS: [
+            {
+                HAP_REPR_AID: acc.aid,
+                HAP_REPR_IID: acc.iid_manager.get_iid(char),
+                HAP_REPR_VALUE: 7,
+            }
+        ]
+    }
+
+    write = asyncio.ensure_future(
+        driver._set_characteristics_for_controller(query, WRITER, ASYNC_TIMEOUT)
+    )
+    await _wait_for_calls(delegate.calls)
+    delegate.release.set()
+    result = await write
+
+    assert (
+        _status_of(result, acc, char) == HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE
+    )
+    assert char.value == 5

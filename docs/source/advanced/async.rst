@@ -204,7 +204,9 @@ legacy callback above is wrapped into one, so one pipeline serves both:
    concurrently, in request order, under the same deadline.
 5. Subscribers learn the values of the writes that succeeded; a write
    that raised, failed or missed its deadline restores the previous
-   value and notifies nobody, answering its status.
+   value and notifies nobody, answering its status. The restore applies
+   only while the characteristic still holds the refused write's value:
+   a newer value that landed meanwhile is not clobbered back.
 
 The deadline in the context is one per request — the driver answers a
 request it cannot finish in time with ``-70408`` per characteristic. A
@@ -241,7 +243,9 @@ one — concurrently, under the same deadline as a write:
   like a failing getter does;
 * the answer is validated like any value, then stored on the
   characteristic — like a legacy getter's answer. Subscribers are not
-  told: a read is not a change.
+  told: a read is not a change. The store only happens while the
+  characteristic still holds the value the read started from, so a read
+  that finishes after a newer write does not revert it.
 
 A write response still wins over ``on_get``: the connection that wrote a
 ``read_back_response`` characteristic reads back what it wrote, and the
