@@ -42,6 +42,11 @@ Read flow (``GET /characteristics``, ``GET /accessories``)::
       -> _read_delegate_values                 on_get under the deadline
       -> _finish_read + an answer callback     fill the characteristic's rep
 
+A characteristic whose reads answer the stored value - no ``on_get``, no
+legacy getter - is answered from its rep directly, without a delegate call;
+only dynamically read characteristics get one, started eagerly, so a call
+that never suspends costs no task, see :func:`_start_delegate_call`.
+
 Every delegate call receives a frozen context - client address and uuid,
 connection handle, deadline - see ``pyhap.context``. The driver's
 per-connection state (event topics, prepared writes, write responses) is keyed
@@ -69,7 +74,7 @@ send to happen.
 
 import asyncio
 from collections import defaultdict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import ipaddress
@@ -152,6 +157,27 @@ MAX_PREPARED_WRITE_TTL_SECONDS = 30.0
 def _is_hap_int(value: Any) -> TypeGuard[int]:
     """Whether ``value`` is a JSON integer, not a bool."""
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+# Python 3.12+ can start a task eagerly: a coroutine that completes without
+# suspending never hits the loop's scheduling. 3.11 has no such factory.
+_eager_task_factory = getattr(asyncio, "eager_task_factory", None)
+
+
+def _start_delegate_call(coro: Coroutine[Any, Any, Any]) -> asyncio.Future[Any]:
+    """Start a delegate call, eagerly when the Python version allows it.
+
+    Like :func:`asyncio.ensure_future`, but on Python 3.12+ the call starts
+    eagerly: a coroutine that completes without suspending - a sync legacy
+    callback wrapped into one, the default delegate answering the stored
+    value - settles right away, without a task and a loop round-trip per
+    call, which a read of a whole accessory tree has one of per
+    characteristic. Only a call that really suspends becomes a pending task.
+    On 3.11 every call becomes a task.
+    """
+    if _eager_task_factory is not None:
+        return _eager_task_factory(asyncio.get_running_loop(), coro)
+    return asyncio.ensure_future(coro)
 
 
 def _stored_value(char: Characteristic, value: HAPValue) -> HAPValue:
@@ -1349,7 +1375,14 @@ class AccessoryDriver:
     def _collect_accessory_reads(
         self, hap_rep: list[dict[str, Any]]
     ) -> list[_DelegateRead]:
-        """Pair the delegate-backed readable characteristics with their reps."""
+        """Pair the delegate-backed readable characteristics with their reps.
+
+        A characteristic whose reads answer the stored value - no delegate
+        ``on_get``, no legacy getter - is skipped: its rep already carries
+        the stored value, so there is no read to run, and no per-
+        characteristic call to start. Only dynamically read characteristics
+        get one.
+        """
         accessory = self.accessory
         reads: list[_DelegateRead] = []
         if accessory is None:
@@ -1368,6 +1401,8 @@ class AccessoryDriver:
             for service in acc.services:
                 for char in service.characteristics:
                     if HAP_PERMISSION_READ not in char.properties[PROP_PERMISSIONS]:
+                        continue
+                    if char._reads_stored():
                         continue
                     # An unpublished accessory has no (AID, IID) pair in the
                     # response, so it has no rep to answer either.
@@ -1511,10 +1546,11 @@ class AccessoryDriver:
         optimistically, and its read is collected for the caller to run
         through the delegate's ``on_get`` - a legacy getter is wrapped
         into one: a controller's request awaits it, a direct call runs
-        it as a background job. A characteristic the connection wrote
-        reads its write response back, which wins over any read callback.
-        Unknown ids and unreadable characteristics keep the per-read
-        failure status of their rep.
+        it as a background job. A characteristic whose reads answer the
+        stored value is not collected: its rep already carries it. A
+        characteristic the connection wrote reads its write response back,
+        which wins over any read callback. Unknown ids and unreadable
+        characteristics keep the per-read failure status of their rep.
         """
         assert self.accessory is not None  # noqa: S101
         write_responses = self._write_responses.get(connection, {})
@@ -1562,10 +1598,13 @@ class AccessoryDriver:
                             rep[HAP_REPR_STATUS] = HAP_SERVER_STATUS.SUCCESS
                         else:
                             # The stored value, optimistically: the read
-                            # runs the delegate's ``on_get`` and refreshes it.
+                            # runs the delegate's ``on_get`` and refreshes it -
+                            # unless the reads answer the stored value anyway,
+                            # then there is no read to run.
                             rep[HAP_REPR_VALUE] = char.value
                             rep[HAP_REPR_STATUS] = HAP_SERVER_STATUS.SUCCESS
-                            reads.append(_DelegateRead(rep, char))
+                            if not char._reads_stored():
+                                reads.append(_DelegateRead(rep, char))
             except CharacteristicError:
                 logger.error(
                     "%s: Error getting value for characteristic %s.",
@@ -2096,6 +2135,9 @@ class AccessoryDriver:
     ) -> None:
         """Run the delegate reads of a request concurrently, answering each.
 
+        Every read starts eagerly, see :func:`_start_delegate_call`: one that
+        completes without suspending settles without a task on the loop, so a
+        tree read pays a loop round-trip only for the reads that really wait.
         Every read runs under the context's deadline; one that is not done
         by it is cancelled and answers ``-70408``. Its answer is validated
         and stored like a legacy getter's, then handed to ``answer`` with
@@ -2105,7 +2147,7 @@ class AccessoryDriver:
         context = request.context
         tasks: dict[asyncio.Future[Any], _DelegateRead] = {}
         for read in request.reads:
-            tasks[asyncio.ensure_future(read.char.dispatch_get(context))] = read
+            tasks[_start_delegate_call(read.char.dispatch_get(context))] = read
         if not tasks:
             return
         done, not_done = await self._await_calls(tasks, context.deadline)
@@ -2228,7 +2270,7 @@ class AccessoryDriver:
         tasks: dict[asyncio.Future[Any], tuple[Service, ...]] = {}
         for service, values in request.pre_checks.items():
             tasks[
-                asyncio.ensure_future(
+                _start_delegate_call(
                     service.dispatch_set(values, context, is_admin=request.is_admin)
                 )
             ] = (service,)
@@ -2240,7 +2282,7 @@ class AccessoryDriver:
         for acc, updates_by_service in accessories.items():
             services = tuple(updates_by_service)
             tasks[
-                asyncio.ensure_future(acc._dispatch_legacy_setter(updates_by_service))
+                _start_delegate_call(acc._dispatch_legacy_setter(updates_by_service))
             ] = services
         if not tasks:
             return
@@ -2291,7 +2333,7 @@ class AccessoryDriver:
         tasks: dict[asyncio.Future[Any], _DelegateWrite] = {}
         for write in request.writes:
             tasks[
-                asyncio.ensure_future(
+                _start_delegate_call(
                     write.char.dispatch_set(
                         write.value, context, is_admin=request.is_admin
                     )
