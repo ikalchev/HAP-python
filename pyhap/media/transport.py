@@ -189,8 +189,13 @@ class Certificate:
         """Create a DTLS context offering the supported SRTP profiles."""
         context = SSL.Context(SSL.DTLS_METHOD)
         context.set_options(SSL.OP_NO_TICKET | SSL.OP_NO_RENEGOTIATION)
-        # WebRTC requires DTLS 1.2 (RFC 8827 section 6.5).
+        # WebRTC requires DTLS 1.2 (RFC 8827 section 6.5). Pin the maximum
+        # as well: without it the negotiated version depends on the OpenSSL
+        # build's default, and newer OpenSSL defaults negotiate DTLS 1.3 -
+        # which the IETF is currently standardising, but which WebRTC does
+        # not use yet.
         context.set_min_proto_version(DTLS1_2_VERSION)
+        context.set_max_proto_version(DTLS1_2_VERSION)
         # The peer is authenticated by the SDP fingerprint, not by a CA.
         context.set_verify(
             SSL.VERIFY_PEER | SSL.VERIFY_FAIL_IF_NO_PEER_CERT, lambda *_args: True
