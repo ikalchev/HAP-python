@@ -233,7 +233,13 @@ Reads await delegates the same way writes do — this is the point of the
 getter and the setter having the same async-ness. ``GET
 /characteristics`` and ``GET /accessories`` await the ``on_get`` of every
 readable characteristic of the request — a legacy getter is wrapped into
-one — concurrently, under the same deadline as a write:
+one — concurrently, under the same deadline as a write. A characteristic
+whose reads answer the stored value (no ``on_get``, no legacy getter) is
+answered from its HAP rep directly, without a delegate call, and every
+call starts eagerly on Python 3.12+: one that completes without suspending
+— e.g. a sync legacy callback wrapped into a coroutine — settles without
+a task, so reading a whole accessory tree costs a loop round-trip only for
+the reads that really wait:
 
 * a read that misses the deadline answers ``-70408`` for its
   characteristic; cancelling the response — e.g. because the connection
