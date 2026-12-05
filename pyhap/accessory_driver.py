@@ -193,11 +193,15 @@ class _DelegateRead(NamedTuple):
     """A delegate-backed read of one characteristic.
 
     ``rep`` is the HAP entry the read answers; the caller's ``answer``
-    callback fills it with the value or the failure status.
+    callback fills it with the value or the failure status. ``previous_value``
+    is the characteristic's value when the read was collected: the read
+    stores its answer only while that is still the value, so a newer value
+    that landed meanwhile is not reverted, see :meth:`_finish_read`.
     """
 
     rep: dict[str, Any]
     char: Characteristic
+    previous_value: Any
 
 
 def _ignore_read_answer(read: _DelegateRead, value: Any, status: int | None) -> None:
@@ -1408,7 +1412,7 @@ class AccessoryDriver:
                     # response, so it has no rep to answer either.
                     rep = reps_by_iid.get((acc.aid, acc.iid_manager.get_iid(char)))
                     if rep is not None:
-                        reads.append(_DelegateRead(rep, char))
+                        reads.append(_DelegateRead(rep, char, char.value))
         return reads
 
     def get_characteristics(
@@ -1604,7 +1608,7 @@ class AccessoryDriver:
                             rep[HAP_REPR_VALUE] = char.value
                             rep[HAP_REPR_STATUS] = HAP_SERVER_STATUS.SUCCESS
                             if not char._reads_stored():
-                                reads.append(_DelegateRead(rep, char))
+                                reads.append(_DelegateRead(rep, char, char.value))
             except CharacteristicError:
                 logger.error(
                     "%s: Error getting value for characteristic %s.",
@@ -2193,6 +2197,9 @@ class AccessoryDriver:
 
         Like a legacy getter's answer, the value is stored on the
         characteristic - subscribers are not told, a read is not a change.
+        The store only happens while the characteristic still holds the
+        value the read started from: a newer value that landed meanwhile
+        (a write, a direct ``set_value``) is not reverted by a stale read.
         An answer that does not fit the characteristic's format fails with
         ``-70402``, like a getter's would.
         """
@@ -2202,7 +2209,10 @@ class AccessoryDriver:
                     value = None
                 else:
                     value = read.char.to_valid_value(value)
-                read.char.value = value
+                if read.char.value == read.previous_value:
+                    # Nothing newer landed while the read ran. A read is not
+                    # a change, so storing its answer does not notify.
+                    read.char.value = value
             except Exception:
                 logger.exception(
                     "Error while storing the value read of characteristic %s",
@@ -2246,7 +2256,8 @@ class AccessoryDriver:
         so does a timeout or any other pre-check failure, with its status.
         The surviving writes run concurrently, each under the context's
         deadline; one that fails or misses it restores the previous value
-        and notifies nobody.
+        - unless a newer value landed meanwhile, see
+        :meth:`_restore_write_value` - and notifies nobody.
         """
         if request.pre_checks:
             await self._run_pre_checks(request)
@@ -2368,7 +2379,8 @@ class AccessoryDriver:
 
         A failed write answers its status - a curated
         :class:`~pyhap.errors.HapStatusError` status, else -70402 - and puts
-        the previous value back, notifying nobody. An applied write settles
+        the previous value back, unless a newer value landed meanwhile, see
+        :meth:`_restore_write_value` - notifying nobody. An applied write settles
         its private read-back bookkeeping, keeps the response for the
         writing connection (dropped when it closed meanwhile, see
         :meth:`_store_write_response`) and notifies the subscribers of the
@@ -2418,8 +2430,14 @@ class AccessoryDriver:
 
     @staticmethod
     def _restore_write_value(write: _DelegateWrite) -> None:
-        """Put back what a refused write changed."""
-        if write.char.value != write.previous_value:
+        """Put back what a refused write changed - unless a newer value landed.
+
+        The restore applies only while the characteristic still holds the
+        value this write stored: a newer write (or a direct ``set_value``)
+        that landed while this one's delegates ran is not clobbered back
+        to this write's previous value.
+        """
+        if write.char.value == write.value:
             write.char.value = write.previous_value
 
     def _veto_writes(
