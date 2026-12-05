@@ -1242,7 +1242,26 @@ class Camera(Accessory):
         self._hds_connections.add(connection)
         connection.add_close_callback(self._hds_connections.discard)
         hds_recording.RecordingStreamManager(
-            connection, self._recording_delegate, open_gate=self._recording_open_gate
+            connection,
+            self._recording_delegate,
+            open_gate=self._recording_open_gate,
+            snapshot_delegate=self._hds_snapshot,
+        )
+
+    async def _hds_snapshot(self, width: int, height: int) -> bytes:
+        # The same request the /resource handler passes on.
+        image_size = {
+            "aid": self.aid,
+            "resource-type": "image",
+            "image-width": width,
+            "image-height": height,
+        }
+        async_get_snapshot = getattr(self, "async_get_snapshot", None)
+        if async_get_snapshot is not None:
+            image: bytes = await async_get_snapshot(image_size)
+            return image
+        return await asyncio.get_running_loop().run_in_executor(
+            None, self.get_snapshot, image_size
         )
 
     def set_data_stream_transport(self, value: str, context: CharWriteContext) -> str:
@@ -2488,7 +2507,10 @@ class Camera(Accessory):
     def get_snapshot(self, image_size: dict[str, Any]) -> bytes:
         """Return a jpeg of a snapshot from the camera.
 
-        Overwrite to implement getting snapshots from your camera.
+        Overwrite to implement getting snapshots from your camera. Define
+        ``async_get_snapshot`` with the same signature to serve them from a
+        coroutine instead. A controller asks with the ``/resource`` request or,
+        on a camera with a data stream, over HDS; both end up here.
 
         :param image_size: ``dict`` describing the requested image size. Contains the
             keys "image-width" and "image-height"

@@ -19,6 +19,10 @@ Sections
 ## [Unreleased]
 
 ### Added
+- Camera snapshots over the HomeKit Data Stream: a camera with `recording`
+  answers `dataSend` streams of type `ipcamera.snapshot` from
+  `get_snapshot`/`async_get_snapshot`, like the `/resource` request. iOS 27
+  asks a camera with the Camera Buffer Management service only this way.
 - `pyhap.client`: a HAP client (controller) package speaking the real
   protocol - pair-verify, encrypted transport, characteristic reads/writes,
   event subscriptions and `EVENT` push frames. Moved out of

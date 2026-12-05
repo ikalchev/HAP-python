@@ -76,7 +76,10 @@ your methods:
   — switch parameters of a running stream.
 * :meth:`Camera.stop_stream <pyhap.camera.Camera.stop_stream>` — end it.
 * :meth:`Camera.get_snapshot <pyhap.camera.Camera.get_snapshot>` — serve a
-  still image in the requested size.
+  still image in the requested size. A controller asks for it with the
+  ``/resource`` request or, on a camera with ``recording``, over the HomeKit
+  Data Stream; iOS 27 uses only the latter for a camera with the Camera Buffer
+  Management service.
 
 All of the media hooks may be coroutines; a controller's request waits for
 them, so they must answer quickly (see :doc:`/advanced/async`).

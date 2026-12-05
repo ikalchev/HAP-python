@@ -11,12 +11,18 @@ per-chunk metadata.
 The fragments themselves come from a delegate: an async generator yielding
 :class:`RecordingPacket` objects. This module owns the protocol; producing the
 MP4 bytes is the accessory's job.
+
+A controller also asks for snapshots this way: a ``dataSend`` stream of type
+``ipcamera.snapshot`` whose open carries the image size. The accessory answers
+with the JPEG as the one piece of data of that stream. iOS 27 fetches the
+snapshots of a camera with the Camera Buffer Management service only over
+HDS, not with the ``/resource`` request.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from enum import IntEnum
 import functools
@@ -32,6 +38,7 @@ logger = logging.getLogger(__name__)
 
 _DATA_SEND = "dataSend"
 _TYPE_RECORDING = "ipcamera.recording"
+_TYPE_SNAPSHOT = "ipcamera.snapshot"
 _TARGET_CONTROLLER = "controller"
 
 # The controller reassembles chunks; this only bounds a single HDS frame.
@@ -39,6 +46,11 @@ DEFAULT_CHUNK_SIZE = 0x40000
 
 MEDIA_INITIALIZATION = "mediaInitialization"
 MEDIA_FRAGMENT = "mediaFragment"
+
+# Snapshot streams one HDS connection serves at once.
+MAX_SNAPSHOT_STREAMS = 4
+# The longest a snapshot may take, in seconds. A controller gives up sooner.
+SNAPSHOT_TIMEOUT = 9.0
 
 
 class RecordingReason(IntEnum):
@@ -99,9 +111,52 @@ class RecordingProducer(Protocol):
 # An open gate returns a reason to reject a dataSend/open, or None to accept it.
 OpenGate = Callable[["RecordingStreamManager"], RecordingReason | None]
 
+# A snapshot delegate is called with the image width and height the controller
+# asks for and returns the JPEG.
+SnapshotDelegate = Callable[[int, int], Awaitable[bytes]]
+
+
+def _data_events(
+    stream_id: int,
+    data: bytes,
+    chunk_size: int,
+    sequence_number: int,
+    data_type: str | None,
+    is_last: bool,
+) -> Iterator[dict[str, Any]]:
+    """Split one piece of data into ``dataSend``/``data`` events."""
+    offset = 0
+    chunk_sequence_number = 1
+    total = len(data)
+    # Zero-length data still needs a single event to carry its metadata.
+    while True:
+        chunk = data[offset : offset + chunk_size]
+        offset += len(chunk)
+        last_chunk = offset >= total
+        metadata: dict[str, Any] = {} if data_type is None else {"dataType": data_type}
+        metadata["dataSequenceNumber"] = sequence_number
+        metadata["dataChunkSequenceNumber"] = chunk_sequence_number
+        metadata["isLastDataChunk"] = last_chunk
+        if chunk_sequence_number == 1:
+            metadata["dataTotalSize"] = total
+        event: dict[str, Any] = {
+            "streamId": stream_id,
+            "packets": [{"data": chunk, "metadata": metadata}],
+        }
+        if last_chunk and is_last:
+            event["endOfStream"] = True
+        yield event
+        chunk_sequence_number += 1
+        if last_chunk:
+            break
+
 
 class RecordingStreamManager:
-    """Handle ``dataSend`` recording streams on one HDS connection."""
+    """Handle the ``dataSend`` streams on one HDS connection.
+
+    That is the recording stream and, with a ``snapshot_delegate``, the
+    snapshot streams.
+    """
 
     def __init__(
         self,
@@ -109,11 +164,14 @@ class RecordingStreamManager:
         delegate: RecordingDelegate,
         chunk_size: int = DEFAULT_CHUNK_SIZE,
         open_gate: OpenGate | None = None,
+        snapshot_delegate: SnapshotDelegate | None = None,
     ) -> None:
         self._connection = connection
         self._delegate = functools.partial(self._guard_delegate, delegate)
         self._chunk_size = chunk_size
         self._open_gate = open_gate
+        self._snapshot_delegate = snapshot_delegate
+        self._snapshots: dict[int, asyncio.Task[None]] = {}
         self._stream_id: int | None = None
         self._task: asyncio.Task[None] | None = None
         self._closed = False
@@ -125,6 +183,7 @@ class RecordingStreamManager:
         # Stop the recording task (and its delegate/subprocess) if the controller
         # drops the connection instead of sending a clean dataSend/close.
         connection.add_close_callback(lambda _connection: self._stop())
+        connection.add_close_callback(lambda _connection: self._stop_snapshots())
 
     @staticmethod
     def _reject(reason: RecordingReason) -> tuple[HDSStatus, dict[str, Any]]:
@@ -179,10 +238,11 @@ class RecordingStreamManager:
         body = message.message
         if not isinstance(body, dict) or "streamId" not in body:
             return self._reject(RecordingReason.UNEXPECTED_FAILURE)
-        if (
-            body.get("target") != _TARGET_CONTROLLER
-            or body.get("type") != _TYPE_RECORDING
-        ):
+        if body.get("target") != _TARGET_CONTROLLER:
+            return self._reject(RecordingReason.UNEXPECTED_FAILURE)
+        if body.get("type") == _TYPE_SNAPSHOT and self._snapshot_delegate is not None:
+            return self._open_snapshot(body)
+        if body.get("type") != _TYPE_RECORDING:
             return self._reject(RecordingReason.UNEXPECTED_FAILURE)
         if self._open_gate is not None:
             reason = self._open_gate(self)
@@ -199,7 +259,74 @@ class RecordingStreamManager:
         # Controllers read the status from the body, HAP-NodeJS sends it there too.
         return HDSStatus.SUCCESS, {"status": HDSStatus.SUCCESS}
 
+    def _open_snapshot(self, body: dict[str, Any]) -> tuple[HDSStatus, dict[str, Any]]:
+        stream_id = body["streamId"]
+        metadata = body.get("metadata")
+        size = (
+            (metadata.get("imageWidth"), metadata.get("imageHeight"))
+            if isinstance(metadata, dict)
+            else (None, None)
+        )
+        if type(stream_id) is not int:
+            return self._reject(RecordingReason.PROTOCOL_ERROR)
+        if not all(type(side) is int and side > 0 for side in size):
+            return self._reject(RecordingReason.INVALID_CONFIGURATION)
+        if stream_id in self._snapshots or (
+            self._task is not None
+            and not self._task.done()
+            and stream_id == self._stream_id
+        ):
+            return self._reject(RecordingReason.PROTOCOL_ERROR)
+        if len(self._snapshots) >= MAX_SNAPSHOT_STREAMS:
+            return self._reject(RecordingReason.BUSY)
+        width, height = cast(tuple[int, int], size)
+        self._snapshots[stream_id] = asyncio.get_running_loop().create_task(
+            self._send_snapshot(stream_id, width, height)
+        )
+        return HDSStatus.SUCCESS, {"status": HDSStatus.SUCCESS}
+
+    async def _send_snapshot(self, stream_id: int, width: int, height: int) -> None:
+        self._connection.track_task(asyncio.current_task())
+        assert self._snapshot_delegate is not None  # noqa: S101
+        try:
+            async with asyncio.timeout(SNAPSHOT_TIMEOUT):
+                image = await self._snapshot_delegate(width, height)
+            # A snapshot carries no dataType.
+            for event in _data_events(
+                stream_id, image, self._chunk_size, 1, None, is_last=True
+            ):
+                await self._connection.drain()
+                self._connection.send_event(_DATA_SEND, "data", event)
+        except ConnectionError:
+            # The connection is gone, there is nobody to tell.
+            logger.debug("Snapshot stream %s lost its connection", stream_id)
+        except Exception as err:
+            timed_out = isinstance(err, TimeoutError)
+            logger.warning(
+                "Snapshot stream %s failed", stream_id, exc_info=not timed_out
+            )
+            reason = (
+                RecordingReason.TIMEOUT
+                if timed_out
+                else RecordingReason.UNEXPECTED_FAILURE
+            )
+            self._connection.send_event(
+                _DATA_SEND, "close", {"streamId": stream_id, "reason": reason}
+            )
+        finally:
+            self._snapshots.pop(stream_id, None)
+
+    def _stop_snapshots(self) -> None:
+        for task in self._snapshots.values():
+            task.cancel()
+
     def _handle_close(self, message: Message) -> None:
+        body = message.message
+        stream_id = body.get("streamId") if isinstance(body, dict) else None
+        snapshot = self._snapshots.get(stream_id) if type(stream_id) is int else None
+        if snapshot is not None:
+            snapshot.cancel()
+            return
         # A stale or duplicate close for an earlier stream must not stop the
         # currently running one.
         if self._is_current_stream(message):
@@ -270,37 +397,21 @@ class RecordingStreamManager:
     async def _send_fragment(
         self, fragment: bytes, sequence_number: int, initialization: bool, is_last: bool
     ) -> None:
-        offset = 0
-        chunk_sequence_number = 1
-        total = len(fragment)
-        # A zero-length fragment still needs a single event to carry its metadata.
-        while True:
+        assert self._stream_id is not None  # noqa: S101
+        for event in _data_events(
+            self._stream_id,
+            fragment,
+            self._chunk_size,
+            sequence_number,
+            MEDIA_INITIALIZATION if initialization else MEDIA_FRAGMENT,
+            is_last,
+        ):
             # Respect transport write back-pressure so a slow controller cannot
             # make us buffer an entire multi-megabyte fragment in memory.
             await self._connection.drain()
             if self._closed:
                 return
-            chunk = fragment[offset : offset + self._chunk_size]
-            offset += len(chunk)
-            last_chunk = offset >= total
-            metadata = {
-                "dataType": MEDIA_INITIALIZATION if initialization else MEDIA_FRAGMENT,
-                "dataSequenceNumber": sequence_number,
-                "dataChunkSequenceNumber": chunk_sequence_number,
-                "isLastDataChunk": last_chunk,
-            }
-            if chunk_sequence_number == 1:
-                metadata["dataTotalSize"] = total
-            event = {
-                "streamId": self._stream_id,
-                "packets": [{"data": chunk, "metadata": metadata}],
-            }
-            if last_chunk and is_last:
-                event["endOfStream"] = True
             self._connection.send_event(_DATA_SEND, "data", event)
-            chunk_sequence_number += 1
-            if last_chunk:
-                break
 
 
 # Cap what is buffered, so a non-MP4 source or a corrupt box size fails at
