@@ -129,6 +129,68 @@ that is also watched live is pulled once. Observed with iOS and tvOS 27: hubs
 do not upload the HDS recordings of a camera that also has ``multi_tier``,
 so they never appear in the Home app. Use recording on cameras without it.
 
+.. _media-clip-recording:
+
+Recordings of a camera that uploads its clips
+---------------------------------------------
+
+.. note::
+   HomeKit Secure Video 17.99 is a Developer Preview: this API is
+   experimental and may change. Nothing in HAP-python uploads a clip yet,
+   and no option of :class:`~pyhap.camera.Camera` sets this up.
+
+A camera with the Camera Buffer Management service (see
+:doc:`/api/camera_buffer`) uploads its clips itself, in H.265. It still
+sends each recording to a home hub over the data stream: the hub analyses
+the fragments and answers with the clips to upload, named by the times of
+their fragments.
+:class:`~pyhap.media.clip_recording.ClipRecordingMediaDelegate` makes these
+recordings from one channel:
+
+.. code-block:: python
+
+    from pyhap.camera_buffer import BufferController
+    from pyhap.media.clip_recording import (
+        ClipBufferDelegate,
+        ClipRecordingMediaDelegate,
+    )
+
+    recording = ClipRecordingMediaDelegate(provider, tier, prebuffer_ms=4000)
+    camera = Camera({..., "recording": {"delegate": recording}}, driver, "Camera")
+
+    def on_clip(upload, clip):
+        # start a task: clip.init, then "async for fragment in clip"
+        ...
+
+    buffer = BufferController(camera, ClipBufferDelegate(recording.clips, on_clip))
+
+It differs from the H.264 recording above:
+
+* The channel's H.265 is recorded as it is; ffmpeg only repackages it and
+  encodes the sound to AAC. A recording costs no video transcode. Size,
+  frame rate and bit rate are the channel's, not what the hub selected, and
+  a fragment is as long as the channel's IRAP interval: give the channel an
+  IRAP picture every few seconds. The sample entry is ``hvc1``; with
+  ``hev1`` a hub ends the recording (observed with tvOS 27).
+* Each fragment starts with a ``prft`` box, written by HAP-python, that
+  states when the fragment begins: the wall clock time the recording's first
+  picture arrived, plus the media time since. With a prebuffer that is in
+  the past. A hub counts the same way, from the time of the first fragment
+  (observed with tvOS 27), so its commands name the fragments exactly.
+* The fragments also go into a :class:`~pyhap.media.clip_buffer.ClipBuffer`,
+  :attr:`~pyhap.media.clip_recording.ClipRecordingMediaDelegate.clips`, and
+  stay there for a minute after the recording ended.
+
+:class:`~pyhap.media.clip_recording.ClipBufferDelegate` takes the hub's
+commands from the :class:`~pyhap.camera_buffer.BufferController`. For each
+clip the hub starts it calls ``on_clip`` with the command and a
+:class:`~pyhap.media.clip_buffer.Clip`: the initialization segment and an
+asynchronous iterator over the clip's whole fragments, from the one that
+holds the start time to the one that ends at the stop time. The hub's stop
+can come after the recording has ended, so a clip holds its newest fragment
+back until the next one arrives or the stop is known. The hub's verdicts
+are noted on the fragments and change no clip.
+
 :attr:`~pyhap.camera.Camera.recording_active` and
 :attr:`~pyhap.camera.Camera.recording_audio_active` tell whether the hub turned
 recording and its audio on. To react to a change, override

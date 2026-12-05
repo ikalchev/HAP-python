@@ -427,6 +427,7 @@ class RemoteRecorder:
         self.on_data: Callable[[bytes], None] | None = None
         self.on_ended: Callable[[str | None], None] | None = None
         self.on_closed: Callable[[str], None] | None = None
+        self.on_origin: Callable[[float], None] | None = None
         self.id = recorder_id
         self._worker = worker
         self._source = source
@@ -503,6 +504,9 @@ class RemoteRecorder:
             return
         if event == "rec_data":
             _call(self.on_data, blob)
+        elif event == "rec_origin":
+            if self._recording:
+                _call(self.on_origin, float(message["origin"]))
         elif event == "rec_ended":
             if self._recording:
                 self._recording = False

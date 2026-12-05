@@ -39,6 +39,19 @@ Sections
   `Camera.buffer_controller` is the camera's controller. No `Camera` option
   adds the services yet: the controller is built on a camera by hand, and
   nothing in the library uploads clips so far.
+- `pyhap.media.clip_recording` and `pyhap.media.clip_buffer`: the recordings
+  of a camera that uploads its clips itself. `ClipRecordingMediaDelegate`
+  records a channel's H.265 as it is (`passthrough_ffmpeg_args`: video copied
+  under the sample entry `hvc1`, sound as AAC), puts a `prft` box with the
+  time of recording in front of each fragment and keeps the fragments in a
+  `ClipBuffer`. `ClipBufferDelegate` turns a hub's upload commands into
+  clips, asynchronous iterators over whole fragments between the start and
+  the stop time. The recorder reports when the first picture of a recording
+  arrived (`Recorder.on_origin`), also from the media worker, so a recording
+  that starts with its prebuffer is dated in the past. `pyhap.media.cmaf`
+  gained `prft_box`, `ntp_time` and `unix_time`; `pyhap.hds_recording` gained
+  `fmp4_recording_segments`. Still no `Camera` option and no upload: the
+  clips are handed to the application.
 - `pyhap.client`: a HAP client (controller) package speaking the real
   protocol - pair-verify, encrypted transport, characteristic reads/writes,
   event subscriptions and `EVENT` push frames. Moved out of

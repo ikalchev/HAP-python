@@ -53,6 +53,9 @@ SEGMENT_CONTENT_TYPE = "video/iso.segment"
 
 # Seconds between the NTP epoch (1900) and the Unix epoch.
 NTP_UNIX_OFFSET = 2208988800
+# The flags of the ``prft`` box of a time taken off the wall clock, as ffmpeg
+# writes them.
+PRFT_FLAGS = 0x18
 
 _TFHD_BASE_DATA_OFFSET = 0x1
 _TFHD_SAMPLE_DESCRIPTION_INDEX = 0x2
@@ -581,6 +584,47 @@ def cmaf_header(init: bytes) -> bytes:
     return header + init[moov.start : moov.end]
 
 
+def ntp_time(unix_time: float) -> int:
+    """The 64-bit NTP timestamp of a Unix time.
+
+    Seconds since 1900 in the upper 32 bits, the fraction of a second in the
+    lower.
+    """
+    timestamp = round((unix_time + NTP_UNIX_OFFSET) * (1 << 32))
+    if not 0 <= timestamp < 1 << 64:
+        raise CmafError("time outside the NTP era")
+    return timestamp
+
+
+def unix_time(ntp: int) -> float:
+    """The Unix time of a 64-bit NTP timestamp."""
+    return ntp / (1 << 32) - NTP_UNIX_OFFSET
+
+
+def prft_box(ntp: int, media_time: int, track_id: int = 1) -> bytes:
+    """A ``prft`` box: when the media of a fragment was recorded.
+
+    Goes in front of the fragment's ``moof`` box. It states that the track's
+    decode time ``media_time`` is the wall clock time ``ntp``, which is how a
+    fragment gets a date: a home hub names the fragments of a recording by
+    these times in its verdicts and upload commands (observed with tvOS 27).
+
+    :param ntp: The 64-bit NTP timestamp, see :func:`ntp_time`.
+    :param media_time: The decode time in the track's timescale, the
+        ``tfdt`` of the fragment for its start.
+    :param track_id: The track the media time is of, the video track.
+    """
+    if not 0 <= ntp < 1 << 64 or not 0 <= media_time < 1 << 64:
+        raise CmafError("prft time out of range")
+    body = (
+        (1 << 24 | PRFT_FLAGS).to_bytes(4, "big")
+        + track_id.to_bytes(4, "big")
+        + ntp.to_bytes(8, "big")
+        + media_time.to_bytes(8, "big")
+    )
+    return (8 + len(body)).to_bytes(4, "big") + b"prft" + body
+
+
 @dataclass(frozen=True)
 class FragmentInfo:
     """What a media fragment says about its video.
@@ -590,11 +634,15 @@ class FragmentInfo:
         ``None`` without a ``tfdt`` box.
     :ivar wall_clock: The Unix time the fragment's ``prft`` box states,
         ``None`` without one.
+    :ivar ntp: That time as the 64-bit NTP timestamp the box holds.
+    :ivar decode_ticks: The decode time in the video track's timescale.
     """
 
     duration: float
     decode_time: float | None
     wall_clock: float | None
+    ntp: int | None = None
+    decode_ticks: int | None = None
 
 
 def _run_ticks(data: bytes, trun: _Box, default_duration: int) -> int:
@@ -651,12 +699,11 @@ def parse_fragment(fragment: bytes, init: InitInfo) -> FragmentInfo:
     video = init.video
     ticks = 0
     decode_time: int | None = None
-    wall_clock: float | None = None
+    ntp: int | None = None
     seen = False
     for box in _boxes(fragment):
-        if box.kind == b"prft" and wall_clock is None:
+        if box.kind == b"prft" and ntp is None:
             ntp = _field(fragment, box, 8, 8)
-            wall_clock = ntp / (1 << 32) - NTP_UNIX_OFFSET
         if box.kind != b"moof":
             continue
         for traf in _children(fragment, box):
@@ -673,5 +720,7 @@ def parse_fragment(fragment: bytes, init: InitInfo) -> FragmentInfo:
     return FragmentInfo(
         ticks / video.timescale,
         None if decode_time is None else decode_time / video.timescale,
-        wall_clock,
+        None if ntp is None else unix_time(ntp),
+        ntp,
+        decode_time,
     )

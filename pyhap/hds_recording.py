@@ -467,6 +467,24 @@ async def fmp4_recording_packets(
     (e.g. terminates the ffmpeg subprocess in its own ``finally``), which the
     recording stream lifecycle already drives via the delegate's ``aclose()``.
     """
+    sent_init = False
+    async for segment in fmp4_recording_segments(reader):
+        yield RecordingPacket(segment)
+        sent_init = True
+    # Fragments go out before we know which one is last, so end with an empty
+    # packet. An incomplete fragment is dropped.
+    if sent_init:
+        yield RecordingPacket(b"", is_last=True)
+
+
+async def fmp4_recording_segments(reader: ByteReader) -> AsyncIterator[bytes]:
+    """Split a fragmented-MP4 byte stream into its segments.
+
+    The first is the initialization segment, everything up to and including
+    ``moov``; each one after it is a ``moof``+``mdat`` fragment. What
+    :func:`fmp4_recording_packets` says about the stream holds here too; it
+    wraps these segments into packets.
+    """
     init = bytearray()
     sent_init = False
     fragment: bytearray | None = None
@@ -483,20 +501,16 @@ async def fmp4_recording_packets(
         if not sent_init:
             init += box
             if box_type == b"moov":
-                yield RecordingPacket(bytes(init))
+                yield bytes(init)
                 sent_init = True
         elif box_type == b"moof":
             fragment = bytearray(box)
         elif fragment is not None:
             fragment += box
             if box_type == b"mdat":
-                yield RecordingPacket(bytes(fragment))
+                yield bytes(fragment)
                 fragment = None
         elif box_type == b"mdat" and not warned_mdat:
             # Once per stream: several mdat per moof would hit this every fragment.
             logger.warning("Dropping mdat outside a fragment, expected one per moof")
             warned_mdat = True
-    # Fragments go out before we know which one is last, so end with an empty
-    # packet. An incomplete fragment is dropped.
-    if sent_init:
-        yield RecordingPacket(b"", is_last=True)

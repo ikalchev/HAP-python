@@ -15,6 +15,13 @@ within the first fragment or two. The hub selects H.264 and AAC in an exact
 size, frame rate, profile, level and bit rate; the transcode makes exactly
 that, with an IRAP picture, and so a fragment, every selected interval.
 
+A camera that uploads its clips itself records differently: with
+:func:`passthrough_ffmpeg_args` ffmpeg only repackages the H.265 of the
+channel and encodes the sound to AAC, so a recording costs no video
+transcode and a fragment is as long as the channel's IRAP interval. The
+recorder tells when the first picture of a recording arrived (``on_origin``),
+which dates its fragments.
+
 The recorder runs where the source runs, in the media worker or in process.
 """
 
@@ -255,18 +262,8 @@ def recording_ffmpeg_args(
     interval = max(fragment_ms / 1000, MIN_FRAGMENT_SECONDS)
     profile = video.profile[0] if isinstance(video.profile, list) else video.profile
     level = video.level[0] if isinstance(video.level, list) else video.level
-    sample_rate = SAMPLE_RATES[selected.audio.sample_rate]
-    channels = selected.audio.channels
-    audio_bitrate = selected.audio.max_audio_bitrate_kbps or 64
     real_audio = audio and source_audio
-    command = [
-        *(ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "warning", "-nostats"),
-        # Media is ready at once; do not wait seconds to probe it.
-        *("-analyzeduration", "1000000", "-f", "mpegts", "-i", "pipe:0"),
-    ]
-    if not real_audio:
-        layout = "mono" if channels == 1 else "stereo"
-        command += ["-f", "lavfi", "-i", f"anullsrc=r={sample_rate}:cl={layout}"]
+    command = _input_args(selected, ffmpeg, real_audio)
     encoder = []
     if video_encoder in X264_ENCODERS:
         encoder = [
@@ -295,6 +292,61 @@ def recording_ffmpeg_args(
         *("-force_key_frames", f"expr:gte(t,n_forced*{interval:g})"),
         # Scene cuts would add IRAP pictures and split fragments.
         *("-sc_threshold", "0"),
+    ]
+    return command + _output_args(selected, real_audio)
+
+
+def passthrough_ffmpeg_args(
+    selected: hksv_recording.SelectedRecordingConfiguration,
+    *,
+    audio: bool,
+    source_audio: bool = True,
+    ffmpeg: str = "ffmpeg",
+) -> list[str]:
+    """The ffmpeg command repackaging MPEG-TS on stdin with its H.265 as is.
+
+    The video is copied, not transcoded, under the sample entry ``hvc1``:
+    with ``hev1`` a home hub ends the recording (observed with tvOS 27). So
+    the hub's selection of size, frame rate and bit rate does not apply, the
+    recording is what the channel delivers, and a fragment is as long as the
+    channel's IRAP interval, whatever fragment length the hub selected. The
+    sound is encoded to AAC as the hub selected it; ``audio`` and
+    ``source_audio`` as for :func:`recording_ffmpeg_args`.
+    """
+    real_audio = audio and source_audio
+    return [
+        *_input_args(selected, ffmpeg, real_audio),
+        *("-map", "0:v:0", "-c:v", "copy", "-tag:v", "hvc1"),
+        *_output_args(selected, real_audio),
+    ]
+
+
+def _input_args(
+    selected: hksv_recording.SelectedRecordingConfiguration,
+    ffmpeg: str,
+    real_audio: bool,
+) -> list[str]:
+    """The inputs: MPEG-TS on stdin and, without real audio, silence."""
+    command = [
+        *(ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "warning", "-nostats"),
+        # Media is ready at once; do not wait seconds to probe it.
+        *("-analyzeduration", "1000000", "-f", "mpegts", "-i", "pipe:0"),
+    ]
+    if not real_audio:
+        layout = "mono" if selected.audio.channels == 1 else "stereo"
+        rate = SAMPLE_RATES[selected.audio.sample_rate]
+        command += ["-f", "lavfi", "-i", f"anullsrc=r={rate}:cl={layout}"]
+    return command
+
+
+def _output_args(
+    selected: hksv_recording.SelectedRecordingConfiguration, real_audio: bool
+) -> list[str]:
+    """The AAC track and the fragmented MP4 on stdout."""
+    sample_rate = SAMPLE_RATES[selected.audio.sample_rate]
+    channels = selected.audio.channels
+    audio_bitrate = selected.audio.max_audio_bitrate_kbps or 64
+    command = [
         *("-map", "0:a:0" if real_audio else "1:a:0"),
         *("-c:a", "aac", "-profile:a", "aac_low"),
         *("-ac", str(channels), "-ar", str(sample_rate), "-b:a", f"{audio_bitrate}k"),
@@ -319,6 +371,11 @@ class Recorder:
     ``on_data(chunk)`` gets ffmpeg's fragmented MP4 output and
     ``on_ended(error)`` the end of a recording, None for a normal end.
     ``on_closed(reason)`` fires when the source ends.
+
+    ``on_origin(unix_time)`` gets, once per recording and before its first
+    data, the wall clock time the recording's first picture arrived at the
+    source. For a recording that starts with buffered media that is in the
+    past.
     """
 
     def __init__(
@@ -328,6 +385,7 @@ class Recorder:
         self.on_data: Callable[[bytes], None] | None = None
         self.on_ended: Callable[[str | None], None] | None = None
         self.on_closed: Callable[[str], None] | None = None
+        self.on_origin: Callable[[float], None] | None = None
         self.audio = audio
         self.ring = PrebufferRing(prebuffer)
         self.ring.on_closed = self._source_closed
@@ -371,13 +429,18 @@ class Recorder:
         self._pending = 0
         self._truncated = False
         started = bool(items)
+        dated = False
 
         def mux(item: BufferedMedia) -> None:
-            nonlocal started
+            nonlocal started, dated
             if item.unit is not None:
                 if not started and not item.keyframe:
                     return
                 started = True
+                if not dated:
+                    # The first picture of the recording.
+                    dated = True
+                    self._report_origin(item.arrival)
                 data = muxer.video(
                     item.unit.nals,
                     video.pts(item.unit.timestamp, item.arrival),
@@ -426,6 +489,17 @@ class Recorder:
             loop.create_task(self._read(process)),
             self._stderr_done,
         ]
+
+    def _report_origin(self, arrival: float) -> None:
+        """Tell the wall clock time of the recording's first picture."""
+        if self.on_origin is None:
+            return
+        # Arrivals are on the monotonic clock.
+        origin = time.time() - (time.monotonic() - arrival)
+        try:
+            self.on_origin(origin)
+        except Exception:
+            logger.exception("Error handling the recording origin")
 
     async def _write(
         self, process: asyncio.subprocess.Process, queue: asyncio.Queue[bytes | None]

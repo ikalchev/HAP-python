@@ -199,6 +199,12 @@ The modules
      - ``SourcePool``: channels, leases, pull start/stop
    * - :mod:`pyhap.media.ffmpeg`
      - ``FFmpegSourceProvider``: the reference pull per channel
+   * - :mod:`pyhap.media.clip_recording`
+     - ``ClipRecordingMediaDelegate``: recordings of a camera that uploads
+       its clips itself, H.265 as it is in dated fragments
+   * - :mod:`pyhap.media.clip_buffer`
+     - ``ClipBuffer``: the fragments of a recording and the clips a hub
+       cuts from them
    * - :mod:`pyhap.media.worker`
      - ``MediaWorker``: the loop the sources run on
    * - :mod:`pyhap.media._worker`

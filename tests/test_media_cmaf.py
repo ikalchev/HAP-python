@@ -247,6 +247,60 @@ def test_parse_fragment_hevc_aac() -> None:
     assert whole.wall_clock == first.wall_clock
 
 
+def test_ntp_time_round_trip() -> None:
+    """Test a Unix time becomes seconds since 1900 and a 32-bit fraction."""
+    assert cmaf.ntp_time(0) == cmaf.NTP_UNIX_OFFSET << 32
+    assert cmaf.ntp_time(1796457600.5) == (4005446400 << 32) + (1 << 31)
+    assert cmaf.unix_time(cmaf.ntp_time(1796457600.25)) == 1796457600.25
+    with pytest.raises(CmafError, match="NTP era"):
+        cmaf.ntp_time(-3e9)
+    with pytest.raises(CmafError, match="NTP era"):
+        cmaf.ntp_time(3e9)
+
+
+def test_prft_box_layout() -> None:
+    """Test the box states track, NTP time and media time in 64 bits."""
+    ntp = cmaf.ntp_time(1796457600.5)
+    assert cmaf.prft_box(ntp, 0x2A300) == bytes.fromhex(
+        "00000020" + b"prft".hex() + "01000018" + "00000001"
+        "eebe430080000000" + "000000000002a300"
+    )
+    assert cmaf.prft_box(ntp, 0, track_id=2)[12:16] == bytes.fromhex("00000002")
+    with pytest.raises(CmafError, match="out of range"):
+        cmaf.prft_box(1 << 64, 0)
+    with pytest.raises(CmafError, match="out of range"):
+        cmaf.prft_box(ntp, -1)
+
+
+def test_prft_box_is_read_back() -> None:
+    """Test parse_fragment reads the time a written prft box states."""
+    init, fragments = media("h264_opus")
+    info = cmaf.parse_init(init)
+    plain = cmaf.parse_fragment(fragments[1], info)
+    assert plain.ntp is None
+    assert plain.decode_ticks is not None
+    ntp = cmaf.ntp_time(1796457600.75)
+    dated = cmaf.parse_fragment(
+        cmaf.prft_box(ntp, plain.decode_ticks) + fragments[1], info
+    )
+    assert dated.ntp == ntp
+    assert dated.wall_clock == 1796457600.75
+    assert (dated.duration, dated.decode_ticks) == (
+        plain.duration,
+        plain.decode_ticks,
+    )
+
+
+def test_parse_fragment_reads_ffmpeg_prft() -> None:
+    """Test the exact time and the decode time in ticks of ffmpeg's fragments."""
+    init, fragments = media("hevc_aac")
+    info = cmaf.parse_init(init)
+    second = cmaf.parse_fragment(fragments[1], info)
+    assert second.decode_ticks == info.video.timescale
+    assert second.ntp == int.from_bytes(fragments[1][16:24], "big")
+    assert second.wall_clock == cmaf.unix_time(second.ntp)
+
+
 def test_parse_fragment_without_prft() -> None:
     """Test a fragment without a prft box has no wall clock."""
     init, fragments = media("h264_opus")

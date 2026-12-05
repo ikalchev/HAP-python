@@ -58,6 +58,10 @@ HKSV recording
 .. autoclass:: pyhap.media.recording.PrebufferRing
    :members:
 
+.. autofunction:: pyhap.media.recording.recording_ffmpeg_args
+
+.. autofunction:: pyhap.media.recording.passthrough_ffmpeg_args
+
 .. autoclass:: pyhap.media.mpegts.MpegTsMuxer
    :members:
 
@@ -107,6 +111,58 @@ Clip packaging
 
 .. autoclass:: pyhap.media.cmaf.FragmentInfo
    :members:
+
+.. autofunction:: pyhap.media.cmaf.prft_box
+
+.. autofunction:: pyhap.media.cmaf.ntp_time
+
+.. autofunction:: pyhap.media.cmaf.unix_time
+
+Clip recording
+==============
+
+.. automodule:: pyhap.media.clip_recording
+   :no-members:
+
+.. autoclass:: pyhap.media.clip_recording.ClipRecordingMediaDelegate
+   :members:
+   :special-members: __init__
+
+.. autoclass:: pyhap.media.clip_recording.ClipBufferDelegate
+   :members:
+
+.. autoclass:: pyhap.media.clip_recording.FragmentDater
+   :members:
+
+.. autoclass:: pyhap.media.clip_recording.DatedFragment
+   :members:
+
+.. autodata:: pyhap.media.clip_recording.CLIP_RETENTION
+
+Clip buffer
+===========
+
+.. automodule:: pyhap.media.clip_buffer
+   :no-members:
+
+.. autoclass:: pyhap.media.clip_buffer.ClipBuffer
+   :members:
+
+.. autoclass:: pyhap.media.clip_buffer.Clip
+   :members:
+
+.. autoclass:: pyhap.media.clip_buffer.ClipFragment
+   :members:
+
+.. autodata:: pyhap.media.clip_buffer.DEFAULT_MAX_SECONDS
+
+.. autodata:: pyhap.media.clip_buffer.DEFAULT_MAX_BYTES
+
+.. autodata:: pyhap.media.clip_buffer.FRAGMENT_TIMEOUT
+
+.. autodata:: pyhap.media.clip_buffer.STOP_GRACE
+
+.. autodata:: pyhap.media.clip_buffer.TOLERANCE
 
 Clip upload
 ===========

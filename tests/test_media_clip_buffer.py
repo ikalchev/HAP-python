@@ -1,0 +1,462 @@
+"""Tests for pyhap.media.clip_buffer: the fragments kept for a hub's clips."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Any
+
+import pytest
+
+from pyhap.media import clip_buffer
+from pyhap.media.clip_buffer import Clip, ClipBuffer, ClipFragment
+
+from .clip_media import T0, seconds
+
+pytestmark = pytest.mark.timeout(10)
+
+INIT = b"init"
+
+
+def filled(count: int, **options: Any) -> ClipBuffer:
+    """A buffer with a running recording of ``count`` 2 s fragments."""
+    options.setdefault("stop_grace", 0.05)
+    buffer = ClipBuffer(**options)
+    buffer.begin(INIT)
+    for index in range(count):
+        add(buffer, index)
+    return buffer
+
+
+def add(buffer: ClipBuffer, index: int, size: int = 10) -> ClipFragment:
+    """Add the 2 s fragment number ``index``, from 0."""
+    return buffer.add(T0 + seconds(2 * index), 2.0, bytes([index]) * size)
+
+
+def at(value: float) -> int:
+    """The NTP time ``value`` seconds into the recording."""
+    return T0 + seconds(value)
+
+
+async def read(clip: Clip) -> list[int]:
+    """The numbers, from 1, of the fragments a clip delivers."""
+    return [fragment.index async for fragment in clip]
+
+
+async def settle() -> None:
+    """Let the tasks run."""
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+def test_fragment_times() -> None:
+    """Verify a fragment ends its duration after its start."""
+    fragment = ClipFragment(1, T0, 2.5, b"x")
+    assert fragment.end == T0 + seconds(2.5)
+    assert fragment.activity is None
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"max_seconds": 0},
+        {"max_bytes": 0},
+        {"fragment_timeout": 0},
+        {"stop_grace": -1},
+        {"tolerance": -1},
+    ],
+)
+def test_invalid_limits(options: dict[str, Any]) -> None:
+    """Verify limits that keep nothing are refused."""
+    with pytest.raises(ValueError, match="clip buffer"):
+        ClipBuffer(**options)
+
+
+def test_recording_state() -> None:
+    """Verify the buffer follows a recording and keeps it after its end."""
+    buffer = ClipBuffer()
+    assert buffer.init is None
+    assert not buffer.recording
+    with pytest.raises(RuntimeError, match="No recording"):
+        add(buffer, 0)
+    buffer.begin(INIT)
+    assert buffer.recording
+    first = add(buffer, 0)
+    second = add(buffer, 1)
+    assert (first.index, second.index) == (1, 2)
+    assert buffer.fragments == (first, second)
+    buffer.end()
+    buffer.end()
+    assert not buffer.recording
+    assert (buffer.init, buffer.fragments) == (INIT, (first, second))
+    # The next recording replaces it and counts from 1 again.
+    buffer.begin(b"next")
+    assert (buffer.init, buffer.fragments) == (b"next", ())
+    assert add(buffer, 0).index == 1
+
+
+def test_expire_drops_an_ended_recording() -> None:
+    """Verify expiring drops the fragments only once the recording ended."""
+    buffer = filled(2)
+    buffer.expire()
+    assert len(buffer.fragments) == 2
+    buffer.end()
+    buffer.expire()
+    assert (buffer.init, buffer.fragments) == (None, ())
+
+
+def test_overflow_by_bytes() -> None:
+    """Verify the oldest fragments go when the bytes run over."""
+    buffer = filled(0, max_bytes=25)
+    for index in range(4):
+        add(buffer, index)
+    assert [fragment.index for fragment in buffer.fragments] == [3, 4]
+    # One fragment larger than the limit is still kept, alone.
+    add(buffer, 4, size=100)
+    assert [fragment.index for fragment in buffer.fragments] == [5]
+
+
+def test_overflow_by_duration() -> None:
+    """Verify the buffer keeps the newest seconds of a recording."""
+    buffer = filled(6, max_seconds=5)
+    # The newest ends at 12 s; kept is what ends within 5 s of that.
+    assert [fragment.index for fragment in buffer.fragments] == [4, 5, 6]
+
+
+def test_verdicts_are_kept_per_fragment() -> None:
+    """Verify a verdict lands on the fragment its time names."""
+    buffer = filled(3)
+    # A hub adds up the fragment lengths itself: a little off the edge.
+    assert buffer.judge(at(2.0) - seconds(0.01), 1) is buffer.fragments[1]
+    assert buffer.judge(at(4.1), 2) is buffer.fragments[2]
+    assert [fragment.activity for fragment in buffer.fragments] == [None, 1, 2]
+    assert buffer.judge(at(-3.0), 1) is None
+    assert buffer.judge(at(6.5), 1) is None
+    # A later verdict replaces the first.
+    buffer.judge(at(2.0), 2)
+    assert buffer.fragments[1].activity == 2
+
+
+async def test_stop_after_a_fragment() -> None:
+    """Verify a clip runs to the fragment that ends at the stop."""
+    buffer = filled(2)
+    clip = buffer.clip(at(2.0))
+    assert clip.init == INIT
+    assert buffer.clips == (clip,)
+    reading = asyncio.ensure_future(read(clip))
+    await settle()
+    # The newest fragment is held back: the stop may lie before it.
+    assert not reading.done()
+    add(buffer, 2)
+    add(buffer, 3)
+    await settle()
+    clip.stop(at(6.0) + seconds(0.01))
+    assert await reading == [2, 3]
+    assert (clip.reason, clip.stop_time) == ("stopped", at(6.0) + seconds(0.01))
+    assert clip.stopped
+    assert clip.ended
+    assert buffer.clips == ()
+
+
+async def test_stop_releases_the_held_fragment() -> None:
+    """Verify a stop at the end of the held fragment delivers it at once."""
+    buffer = filled(2)
+    clip = buffer.clip(at(0.0))
+    reading = asyncio.ensure_future(read(clip))
+    await settle()
+    clip.stop(at(4.0))
+    assert await reading == [1, 2]
+    assert clip.reason == "stopped"
+
+
+async def test_stop_ahead_of_the_recording() -> None:
+    """Verify a clip with a known stop holds nothing back and waits for it."""
+    buffer = filled(1)
+    clip = buffer.clip(at(0.0))
+    clip.stop(at(6.0))
+    reading = asyncio.ensure_future(read(clip))
+    await settle()
+    add(buffer, 1)
+    await settle()
+    assert not reading.done()
+    add(buffer, 2)
+    assert await reading == [1, 2, 3]
+    # Fragments after the stop are not the clip's.
+    add(buffer, 3)
+    assert buffer.clips == ()
+
+
+async def test_stop_after_the_recording_ended() -> None:
+    """Verify a stop that arrives after the recording's end closes the clip."""
+    buffer = filled(3, stop_grace=5.0)
+    clip = buffer.clip(at(2.5))
+    reading = asyncio.ensure_future(read(clip))
+    buffer.end()
+    await settle()
+    # The last fragment waits for the stop that names it.
+    assert not reading.done()
+    clip.stop(at(6.0))
+    assert await reading == [2, 3]
+    assert clip.reason == "stopped"
+
+
+async def test_stop_without_a_time_after_the_recording_ended() -> None:
+    """Verify a late stop without a time releases the fragment held back."""
+    buffer = filled(2, stop_grace=5.0)
+    clip = buffer.clip(at(0.0))
+    reading = asyncio.ensure_future(read(clip))
+    buffer.end()
+    await settle()
+    assert not reading.done()
+    clip.stop(None)
+    assert await reading == [1, 2]
+    assert clip.reason == "stopped"
+
+
+async def test_stop_before_the_held_fragment() -> None:
+    """Verify a late stop leaves out the fragment held back."""
+    buffer = filled(3, stop_grace=5.0)
+    clip = buffer.clip(at(0.0))
+    reading = asyncio.ensure_future(read(clip))
+    buffer.end()
+    await settle()
+    clip.stop(at(4.0))
+    assert await reading == [1, 2]
+
+
+@pytest.mark.parametrize("grace", [0.05, 0.0])
+async def test_recording_ends_without_a_stop(grace: float) -> None:
+    """Verify a clip ends with its recording when no stop comes."""
+    buffer = filled(2, stop_grace=grace)
+    clip = buffer.clip(at(0.0))
+    buffer.end()
+    assert await read(clip) == [1, 2]
+    assert clip.reason == "the recording ended"
+    assert not clip.stopped
+
+
+@pytest.mark.parametrize("reading_first", [True, False])
+async def test_stop_without_a_time(reading_first: bool) -> None:
+    """Verify a stop without a time ends the clip with what it has got."""
+    buffer = filled(2)
+    clip = buffer.clip(at(0.0))
+    reading = asyncio.ensure_future(read(clip))
+    if reading_first:
+        await settle()
+    clip.stop(None)
+    assert buffer.clips == ()
+    # Only the first stop counts, and nothing more is taken.
+    clip.stop(at(2.0))
+    add(buffer, 2)
+    assert await reading == [1, 2]
+    assert (clip.reason, clip.stop_time) == ("stopped", None)
+
+
+async def test_two_clips_in_one_recording() -> None:
+    """Verify clips run side by side and one after the other."""
+    buffer = filled(2)
+    first = buffer.clip(at(0.0))
+    second = buffer.clip(at(2.0))
+    readers = [asyncio.ensure_future(read(clip)) for clip in (first, second)]
+    add(buffer, 2)
+    first.stop(at(4.0))
+    add(buffer, 3)
+    await settle()
+    assert await readers[0] == [1, 2]
+    assert not readers[1].done()
+    # A third clip starts where the first ended, while the second runs.
+    third = buffer.clip(at(4.0))
+    assert set(buffer.clips) == {second, third}
+    add(buffer, 4)
+    second.stop(at(8.0))
+    third.stop(at(10.0))
+    assert await readers[1] == [2, 3, 4]
+    assert await read(third) == [3, 4, 5]
+    assert buffer.clips == ()
+
+
+async def test_start_older_than_the_buffer(caplog: pytest.LogCaptureFixture) -> None:
+    """Verify a start the buffer no longer holds begins at its oldest fragment."""
+    buffer = filled(6, max_seconds=5)
+    with caplog.at_level(logging.INFO, logger=clip_buffer.__name__):
+        clip = buffer.clip(at(1.0))
+    assert "5.0 s older than the buffer" in caplog.text
+    clip.stop(at(12.0))
+    assert await read(clip) == [4, 5, 6]
+
+
+@pytest.mark.parametrize(
+    ("start", "first"),
+    [
+        (3.0, 2),
+        # On an edge, give or take a rounding error, it is the later one.
+        (2.0, 2),
+        (1.99, 2),
+        (2.01, 2),
+        (1.5, 1),
+        (3.9, 3),
+    ],
+)
+async def test_start_inside_a_fragment(
+    start: float, first: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify a clip starts with the whole fragment that holds its start."""
+    buffer = filled(3)
+    with caplog.at_level(logging.INFO, logger=clip_buffer.__name__):
+        clip = buffer.clip(at(start))
+    assert "older" not in caplog.text
+    clip.stop(at(6.0))
+    assert await read(clip) == list(range(first, 4))
+
+
+async def test_start_without_a_time() -> None:
+    """Verify a clip without a start begins at the newest fragment."""
+    buffer = filled(3)
+    clip = buffer.clip(None)
+    add(buffer, 3)
+    clip.stop(at(8.0))
+    assert await read(clip) == [3, 4]
+
+
+async def test_start_ahead_of_the_recording() -> None:
+    """Verify a clip waits for the fragment its start names."""
+    buffer = filled(2)
+    clip = buffer.clip(at(6.0))
+    reading = asyncio.ensure_future(read(clip))
+    add(buffer, 2)
+    add(buffer, 3)
+    add(buffer, 4)
+    clip.stop(at(10.0))
+    assert await reading == [4, 5]
+
+
+async def test_short_clip_keeps_its_first_fragment() -> None:
+    """Verify the fragment that holds the start is delivered for any later stop."""
+    buffer = filled(2)
+    clip = buffer.clip(at(0.5))
+    clip.stop(at(0.6))
+    assert await read(clip) == [1]
+    # A stop before the clip's first fragment leaves nothing.
+    empty = buffer.clip(at(2.5))
+    empty.stop(at(1.0))
+    assert await read(empty) == []
+    assert empty.reason == "stopped"
+
+
+async def test_short_last_fragment() -> None:
+    """Verify a last fragment shorter than the tolerance still counts."""
+    buffer = filled(2)
+    buffer.add(at(4.0), 0.1, b"tail")
+    clip = buffer.clip(at(2.0))
+    clip.stop(at(4.1))
+    assert await read(clip) == [2, 3]
+    assert buffer.judge(at(4.02), 1) is buffer.fragments[2]
+
+
+async def test_clip_without_a_recording() -> None:
+    """Verify a clip is empty when the buffer holds no recording."""
+    buffer = ClipBuffer()
+    clip = buffer.clip(T0)
+    assert clip.ended
+    assert clip.reason == "no recording"
+    assert await read(clip) == []
+    assert buffer.clips == ()
+    expired = filled(2)
+    expired.end()
+    expired.expire()
+    assert await read(expired.clip(at(0.0))) == []
+
+
+async def test_clip_of_an_ended_recording() -> None:
+    """Verify a clip started after the recording ended gets what is held."""
+    buffer = filled(3)
+    buffer.end()
+    clip = buffer.clip(at(2.0))
+    clip.stop(at(6.0))
+    assert await read(clip) == [2, 3]
+    late = buffer.clip(at(4.0))
+    assert await read(late) == [3]
+    assert late.reason == "the recording ended"
+
+
+async def test_new_recording_ends_the_clips_of_the_old() -> None:
+    """Verify a clip never crosses into the next recording."""
+    buffer = filled(2)
+    clip = buffer.clip(at(0.0))
+    reading = asyncio.ensure_future(read(clip))
+    await settle()
+    buffer.begin(b"next")
+    add(buffer, 0)
+    assert await reading == [1, 2]
+    assert clip.reason == "a new recording began"
+    assert clip.init == INIT
+    assert buffer.clips == ()
+
+
+async def test_no_fragment_in_time() -> None:
+    """Verify a clip ends when its recording stalls."""
+    buffer = filled(2, fragment_timeout=0.05)
+    clip = buffer.clip(at(0.0))
+    assert await read(clip) == [1, 2]
+    assert clip.reason == "no fragment in time"
+    assert buffer.clips == ()
+
+
+async def test_clip_nobody_reads_is_bounded() -> None:
+    """Verify an unread clip stops taking fragments at the byte limit."""
+    buffer = filled(0, max_bytes=35)
+    clip = buffer.clip(None)
+    for index in range(3):
+        add(buffer, index)
+    assert not clip.ended
+    add(buffer, 3)
+    assert clip.reason == "the reader fell behind"
+    assert buffer.clips == ()
+    assert await read(clip) == []
+
+
+async def test_reader_that_gives_up() -> None:
+    """Verify closing the iteration early ends the clip."""
+    buffer = filled(3)
+    clip = buffer.clip(at(0.0))
+    fragments = aiter(clip)
+    assert (await anext(fragments)).index == 1
+    await fragments.aclose()
+    assert clip.reason == "closed"
+    assert buffer.clips == ()
+    with pytest.raises(RuntimeError, match="iterated once"):
+        aiter(clip)
+
+
+async def test_close_ends_a_waiting_reader() -> None:
+    """Verify closing a clip or the buffer ends the iteration at once."""
+    buffer = filled(2, stop_grace=5.0)
+    clip = buffer.clip(at(0.0))
+    reading = asyncio.ensure_future(read(clip))
+    await settle()
+    clip.close()
+    clip.close("again")
+    clip.stop(at(4.0))
+    assert await reading == [1]
+    assert clip.reason == "closed"
+    # Closing the buffer ends the recording, its clips and the fragments.
+    other = buffer.clip(at(0.0))
+    waiting = asyncio.ensure_future(read(other))
+    await settle()
+    buffer.close()
+    assert await waiting == [1]
+    assert other.reason == "closed"
+    assert (buffer.init, buffer.fragments, buffer.recording) == (None, (), False)
+
+
+async def test_close_during_the_stop_grace() -> None:
+    """Verify closing a clip that waits for its stop does not deliver more."""
+    buffer = filled(2, stop_grace=5.0)
+    clip = buffer.clip(at(0.0))
+    reading = asyncio.ensure_future(read(clip))
+    buffer.end()
+    await settle()
+    assert not reading.done()
+    clip.close()
+    assert await reading == [1]
+    assert clip.reason == "closed"

@@ -36,12 +36,13 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, Callable, Sequence
+import contextlib
 from functools import partial
 import logging
 from typing import Protocol
 
 from pyhap import hksv3, hksv_recording
-from pyhap.hds_recording import RecordingPacket, fmp4_recording_packets
+from pyhap.hds_recording import ByteReader, RecordingPacket, fmp4_recording_packets
 
 from .pool import ChannelLease, RecorderLike
 from .recording import recording_ffmpeg_args
@@ -261,6 +262,33 @@ class RecordingMediaDelegate:
         if lease is not None:
             await lease.release()
 
+    def _command(
+        self,
+        selected: hksv_recording.SelectedRecordingConfiguration,
+        audio: bool,
+        source_audio: bool,
+    ) -> list[str]:
+        """The transcoder command of a recording."""
+        return recording_ffmpeg_args(
+            selected,
+            audio=audio,
+            source_audio=source_audio,
+            ffmpeg=self.ffmpeg,
+            video_encoder=self.video_encoder,
+            encoder_args=self.encoder_args,
+        )
+
+    async def _packets(
+        self, reader: ByteReader, origin: Callable[[], float | None]
+    ) -> AsyncGenerator[RecordingPacket, None]:
+        """The hub's packets from the transcoder's output.
+
+        ``origin`` gives the Unix time the recording's first picture arrived
+        at, ``None`` while that is not known.
+        """
+        async for packet in fmp4_recording_packets(reader):
+            yield packet
+
     async def record(
         self,
         selected: hksv_recording.SelectedRecordingConfiguration,
@@ -284,6 +312,7 @@ class RecordingMediaDelegate:
                 reader.feed_eof()
 
             reader = _BoundedReader(MAX_PENDING_OUTPUT, overflow)
+            origins: list[float] = []
 
             def ended(error: str | None) -> None:
                 if error is not None:
@@ -291,36 +320,38 @@ class RecordingMediaDelegate:
                 reader.feed_eof()
 
             try:
-                command = recording_ffmpeg_args(
+                command = self._command(
                     selected,
-                    audio=audio,
-                    source_audio=self._lease is not None
-                    and self._lease.source.has_audio,
-                    ffmpeg=self.ffmpeg,
-                    video_encoder=self.video_encoder,
-                    encoder_args=self.encoder_args,
+                    audio,
+                    self._lease is not None and self._lease.source.has_audio,
                 )
                 recorder.on_data = reader.feed_data
                 recorder.on_ended = ended
+                recorder.on_origin = origins.append
                 await recorder.start(
                     command, selected.recording.prebuffer_length_ms / 1000
                 )
             except BaseException:
                 recorder.on_data = None
                 recorder.on_ended = None
+                recorder.on_origin = None
                 if not self.buffering:
                     await self._release()
                 raise
         try:
-            async for packet in fmp4_recording_packets(reader):
-                if packet.is_last and errors:
-                    break
-                yield packet
+            async with contextlib.aclosing(
+                self._packets(reader, lambda: origins[0] if origins else None)
+            ) as packets:
+                async for packet in packets:
+                    if packet.is_last and errors:
+                        break
+                    yield packet
             if errors:
                 raise RecordingError(errors[0])
         finally:
             recorder.on_data = None
             recorder.on_ended = None
+            recorder.on_origin = None
             await recorder.stop()
             if not self.buffering:
                 async with self._lock:

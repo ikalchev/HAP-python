@@ -17,6 +17,10 @@ No option of :class:`~pyhap.camera.Camera` adds these services yet. A
 camera is added to its driver adds them, keeps what the hub provisions and
 calls a :class:`~pyhap.camera_buffer.BufferDelegate` with the hub's verdicts
 and upload commands. The upload itself is the delegate's job.
+:class:`~pyhap.media.clip_recording.ClipBufferDelegate` is a delegate that
+turns the commands into clips of the camera's recordings, see
+:ref:`media-clip-recording`; it hands each clip to your code and uploads
+nothing.
 
 .. code-block:: python
 
