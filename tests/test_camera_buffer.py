@@ -738,16 +738,15 @@ async def test_publishing_point(controller: cb.BufferController, hub: Hub) -> No
     # The same address again keeps the numbers.
     assert (await _write(controller, char, hub.publishing_point_value()))[0] == 0
     assert controller.next_session_number() == 4
-    # A new address starts at 1.
+    # A new address keeps counting, no number is used twice.
     moved = hub.publishing_point_value(URL.replace(TOKEN, "other"), authorities=0)
     assert (await _write(controller, char, moved))[0] == 0
-    assert controller.next_session_number() == 1
+    assert controller.next_session_number() == 5
     assert base64_to_bytes(await _read(controller, char)) == moved
     assert (await _write(controller, char, b""))[0] == 0
     assert controller._provisioned.publishing_point is None
     assert await _read(controller, char) == ""
-    # A cleared address is no new one.
-    assert controller.next_session_number() == 2
+    assert controller.next_session_number() == 6
 
 
 async def test_refused_publishing_points(
@@ -929,9 +928,9 @@ async def test_clip_outlives_a_new_publishing_point(
     assert (status, _clip_id(answer)) == (0, 1)
     (upload,) = delegate.handle_upload_stop.await_args.args
     assert upload.credentials.publishing_point == URL
-    # The next clip goes to the new address under its first number.
+    # The next clip goes to the new address under the next number.
     answer = (await _write(controller, char, _upload_value(os.urandom(8), 1)))[1]
-    assert _clip_id(answer) == 1
+    assert _clip_id(answer) == 2
     (upload,) = delegate.handle_upload_start.await_args.args
     assert upload.credentials.publishing_point == URL.replace(TOKEN, "other")
 
@@ -1040,12 +1039,12 @@ async def test_failed_start_hook_refuses_the_upload(
     char = controller._upload_char
     delegate.handle_upload_start.side_effect = failure
     assert (await _write(controller, char, _upload_value(session, 1)))[0] == status
-    # The number is free again and the session is not known.
-    assert controller._provisioned.next_session == 1
+    # The number stays used and the session is not known.
+    assert controller._provisioned.next_session == 2
     assert _clip_id((await _write(controller, char, _upload_value(session, 3)))[1]) == 0
     delegate.handle_upload_start.side_effect = None
     answer = (await _write(controller, char, _upload_value(session, 1)))[1]
-    assert _clip_id(answer) == 1
+    assert _clip_id(answer) == 2
 
 
 async def test_slow_start_hook_refuses_the_upload(
@@ -1070,7 +1069,7 @@ async def test_slow_start_hook_refuses_the_upload(
     assert delegate.handle_upload_start.await_count == 1
     status, _ = await first
     assert status == HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE
-    assert controller._provisioned.next_session == 1
+    assert controller._provisioned.next_session == 2
     assert not controller._uploads
 
 

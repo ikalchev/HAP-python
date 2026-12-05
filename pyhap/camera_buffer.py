@@ -503,7 +503,7 @@ class BufferUpload:
 
     ``session_id`` is the hub's name for the clip, ``number`` the session
     number the camera uploads it under, which is also the Clip ID the hub
-    is answered. A session number is used once per publishing point.
+    is answered. A session number is used once.
     ``start`` and, once the hub stopped the clip, ``stop`` are 64-bit NTP
     timestamps on the clock of the recording the hub pulled: the clip is
     the run of whole fragments between them. ``credentials`` are the ones
@@ -537,8 +537,8 @@ class BufferDelegate(Protocol):
         """Start uploading a clip.
 
         ``upload.stop`` is set already if the hub started and stopped the
-        clip in one command. A failure refuses the hub's command and
-        returns the session number.
+        clip in one command. A failure refuses the hub's command, its
+        session number is not used again.
         """
         ...
 
@@ -768,11 +768,13 @@ class BufferController:
         self._arm_renewal_check()
 
     def next_session_number(self) -> int:
-        """Take the next session number of the publishing point.
+        """Take the next session number.
 
-        Each clip is uploaded under a number of its own. The numbers start
-        at 1 for a new publishing point and are never used twice, also not
-        across restarts.
+        Each clip is uploaded under a number of its own. The numbers count
+        up for as long as the camera is paired and are never used twice,
+        also not across restarts or for a new publishing point: the service
+        takes numbers with gaps (observed), and a number used again could
+        hit a clip that is there already.
         """
         held = self._provisioned
         number = held.next_session
@@ -1001,11 +1003,7 @@ class BufferController:
                 "Refusing a Camera Recording Publishing Point write: %s", err
             )
             raise _invalid() from None
-        former = held.publishing_point
-        if former is None or former.url != publishing_point.url:
-            # The session numbers of a new publishing point start at 1. Clips
-            # that run keep the credentials they started with.
-            held.next_session = 1
+        # Clips that run keep the credentials they started with.
         held.publishing_point = publishing_point
         held.publishing_point_value = value
         self._save()
@@ -1064,11 +1062,6 @@ class BufferController:
         except Exception as err:
             if self._uploads.get(command.session_id) is upload:
                 del self._uploads[command.session_id]
-            held = self._provisioned
-            if held.next_session == number + 1:
-                # Nothing was uploaded under the number.
-                held.next_session = number
-                self._save()
             if isinstance(err, HapStatusError):
                 raise
             logger.warning("The buffer delegate failed an upload", exc_info=True)
