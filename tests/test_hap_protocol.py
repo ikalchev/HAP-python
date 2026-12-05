@@ -2,12 +2,14 @@
 
 import asyncio
 import contextlib
+import errno
 import time
 from typing import Any, NoReturn, cast
 from unittest.mock import MagicMock, Mock, patch
 from uuid import uuid1
 
 from cryptography.exceptions import InvalidTag
+import pytest
 
 from pyhap import hap_handler, hap_protocol
 from pyhap.accessory import Accessory, Bridge, get_topic
@@ -28,6 +30,10 @@ class MockTransport(asyncio.Transport):
         self, high: int | None = None, low: int | None = None
     ) -> None:
         """Set the write buffer limits."""
+
+    def can_write_eof(self) -> bool:
+        """Return True as TCP transports can write EOF."""
+        return True
 
     def write_eof(self) -> None:
         """Write EOF to the stream."""
@@ -1106,6 +1112,78 @@ def test_close_keeps_newer_connection_with_same_peername(
     assert connections[new_proto.peername] is new_proto
     assert old_proto.derive_key(b"salt", b"info") is None
     assert new_proto.derive_key(b"salt", b"info") is not None
+
+
+class RaisingEOFTransport(MockTransport):
+    """A transport whose write_eof fails, e.g. as the peer already half-closed."""
+
+    def __init__(self, error: Exception) -> None:
+        """Create the transport."""
+        super().__init__()
+        self.error = error
+        self.write_eof_calls = 0
+        self.close_calls = 0
+
+    def write_eof(self) -> None:
+        """Fail like a socket that was already shut down by the peer."""
+        self.write_eof_calls += 1
+        raise self.error
+
+    def close(self) -> None:
+        """Close the stream."""
+        self.close_calls += 1
+        super().close()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError(errno.ENOTCONN, "Socket not connected"),
+        OSError(errno.EPIPE, "Broken pipe"),
+        RuntimeError("Cannot call write() after write_eof()"),
+    ],
+)
+def test_close_when_write_eof_fails(driver: AccessoryDriver, error: Exception) -> None:
+    """Test close still closes the transport when write_eof raises."""
+    connections: dict[Any, Any] = {}
+    driver.add_accessory(Accessory(driver, "TestAcc"))
+    transport = RaisingEOFTransport(error)
+    hap_proto = hap_protocol.HAPServerProtocol(MagicMock(), connections, driver)
+    hap_proto.connection_made(transport)
+
+    hap_proto.close()
+
+    assert transport.write_eof_calls == 1
+    assert transport.close_calls == 1
+    assert transport.is_closing() is True
+
+
+def test_close_skips_write_eof_when_unsupported(driver: AccessoryDriver) -> None:
+    """Test close does not call write_eof when the transport cannot."""
+    driver.add_accessory(Accessory(driver, "TestAcc"))
+    transport = RaisingEOFTransport(OSError(errno.ENOTCONN, "Socket not connected"))
+    hap_proto = hap_protocol.HAPServerProtocol(MagicMock(), {}, driver)
+    hap_proto.connection_made(transport)
+
+    with patch.object(transport, "can_write_eof", return_value=False):
+        hap_proto.close()
+
+    assert transport.write_eof_calls == 0
+    assert transport.close_calls == 1
+
+
+def test_close_when_transport_already_closing(driver: AccessoryDriver) -> None:
+    """Test close does not write EOF to a transport that is already closing."""
+    driver.add_accessory(Accessory(driver, "TestAcc"))
+    transport = RaisingEOFTransport(OSError(errno.ENOTCONN, "Socket not connected"))
+    hap_proto = hap_protocol.HAPServerProtocol(MagicMock(), {}, driver)
+    hap_proto.connection_made(transport)
+    transport.close()
+
+    hap_proto.close()
+
+    assert transport.write_eof_calls == 0
+    assert transport.close_calls == 1
 
 
 async def test_pairing_changed(driver: AccessoryDriver) -> None:
