@@ -11,8 +11,9 @@ from uuid import UUID, uuid1, uuid4
 
 import pytest
 
+from pyhap import accessory_driver as accessory_driver_module
 from pyhap.accessory import STANDALONE_AID, Accessory, Bridge
-from pyhap.accessory_driver import AccessoryDriver
+from pyhap.accessory_driver import AccessoryDriver, _start_delegate_call
 from pyhap.characteristic import (
     HAP_FORMAT_INT,
     HAP_PERMISSION_READ,
@@ -1237,3 +1238,283 @@ async def test_refused_write_still_restores_when_nothing_newer_landed(
         _status_of(result, acc, char) == HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE
     )
     assert char.value == 5
+
+
+async def test_start_delegate_call_settles_a_call_that_never_suspends() -> None:
+    """A call that completes inline settles without waiting for the loop."""
+
+    async def inline() -> int:
+        return 42
+
+    future = _start_delegate_call(inline())
+    assert asyncio.isfuture(future)
+    if hasattr(asyncio, "eager_task_factory"):
+        # Python 3.12+: eager start, no loop round-trip for an inline call.
+        assert future.done()
+    assert await future == 42
+
+
+async def test_start_delegate_call_starts_a_suspending_call() -> None:
+    """A call that suspends becomes a pending future, like ensure_future."""
+
+    async def waiting() -> int:
+        await asyncio.sleep(0.01)
+        return 7
+
+    future = _start_delegate_call(waiting())
+    assert await future == 7
+
+
+async def test_start_delegate_call_captures_an_inline_failure() -> None:
+    """A call that raises inline fails its future, not the caller."""
+
+    async def boom() -> None:
+        raise RuntimeError("no")
+
+    future = _start_delegate_call(boom())
+    with pytest.raises(RuntimeError, match="no"):
+        await future
+
+
+async def test_collect_accessory_reads_skips_stored_value_chars(
+    driver: AccessoryDriver,
+) -> None:
+    """Only dynamically read characteristics get a collected read."""
+    acc, _, (plain, dynamic, legacy) = _add_service_with_chars(driver, count=3)
+    dynamic.delegate = _GetDelegate(answer=11)
+    legacy.getter_callback = lambda: 12
+
+    hap_rep = driver._hap_reps()
+    reads = driver._collect_accessory_reads(hap_rep)
+
+    assert [read.char for read in reads] == [dynamic, legacy]
+
+
+async def test_collect_characteristic_reads_skips_stored_value_chars(
+    driver: AccessoryDriver,
+) -> None:
+    """A stored-value char answers from its rep; only dynamic reads collect."""
+    acc, _, (plain, dynamic) = _add_service_with_chars(driver, count=2)
+    dynamic.delegate = _GetDelegate(answer=11)
+    plain_id = f"{acc.aid}.{acc.iid_manager.get_iid(plain)}"
+    dynamic_id = f"{acc.aid}.{acc.iid_manager.get_iid(dynamic)}"
+    connection = connection_of(WRITER)
+
+    chars, reads = driver._collect_characteristic_reads(
+        [plain_id, dynamic_id], connection
+    )
+
+    assert [read.char for read in reads] == [dynamic]
+    assert len(chars) == 2
+
+
+async def test_accessories_request_of_stored_chars_starts_no_calls(
+    driver: AccessoryDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tree of stored-value chars is answered without any delegate call."""
+    acc, _, chars = _add_service_with_chars(driver, count=3)
+    for index, char in enumerate(chars):
+        char.set_value(index)
+    spy = MagicMock(wraps=_start_delegate_call)
+    monkeypatch.setattr(accessory_driver_module, "_start_delegate_call", spy)
+
+    result = driver._get_accessories_for_controller(WRITER, ASYNC_TIMEOUT)
+    response = await result
+
+    spy.assert_not_called()
+    for index, char in enumerate(chars):
+        rep = _accessories_rep_of(response, acc, char)
+        assert rep[HAP_REPR_VALUE] == index
+
+
+async def test_accessories_request_starts_one_call_per_dynamic_char(
+    driver: AccessoryDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A delegate-backed char still gets its read, next to stored-value ones."""
+    acc, _, (plain, dynamic) = _add_service_with_chars(driver, count=2)
+    plain.set_value(3)
+    dynamic.delegate = _GetDelegate(answer=11)
+    spy = MagicMock(wraps=_start_delegate_call)
+    monkeypatch.setattr(accessory_driver_module, "_start_delegate_call", spy)
+
+    result = driver._get_accessories_for_controller(WRITER, ASYNC_TIMEOUT)
+    response = await result
+
+    assert spy.call_count == 1
+    assert _accessories_rep_of(response, acc, plain)[HAP_REPR_VALUE] == 3
+    assert _accessories_rep_of(response, acc, dynamic)[HAP_REPR_VALUE] == 11
+    assert dynamic.value == 11
+
+
+async def test_direct_get_characteristics_of_stored_chars_schedules_no_job(
+    driver: AccessoryDriver,
+) -> None:
+    """A direct read of stored-value chars answers at once, with no job."""
+    driver.loop = asyncio.get_running_loop()
+    acc, _, (char,) = _add_service_with_chars(driver)
+    char.set_value(3)
+    char_id = f"{acc.aid}.{acc.iid_manager.get_iid(char)}"
+
+    with patch.object(driver, "add_job") as add_job:
+        result = driver.get_characteristics([char_id])
+
+    add_job.assert_not_called()
+    (rep,) = result[HAP_REPR_CHARS]
+    assert rep[HAP_REPR_VALUE] == 3
+    assert rep[HAP_REPR_STATUS] == HAP_SERVER_STATUS.SUCCESS
+
+
+async def test_async_set_characteristics_awaits_the_dispatch(
+    driver: AccessoryDriver,
+) -> None:
+    """An awaited direct write runs the delegates before it answers."""
+    driver.loop = asyncio.get_running_loop()
+    acc, _, (char,) = _add_service_with_chars(driver)
+    delegate = _CharDelegate(answer=1)
+    char.delegate = delegate
+    query = {
+        HAP_REPR_CHARS: [
+            {
+                HAP_REPR_AID: acc.aid,
+                HAP_REPR_IID: acc.iid_manager.get_iid(char),
+                HAP_REPR_VALUE: 7,
+            }
+        ]
+    }
+
+    with (
+        patch.object(Characteristic, "notify") as notify,
+        patch.object(driver, "add_job") as add_job,
+    ):
+        result = await driver.async_set_characteristics(query, WRITER)
+
+    # The delegate ran in the call, not as a job; no write response was asked.
+    add_job.assert_not_called()
+    ((value, context),) = delegate.calls
+    assert value == 7
+    assert context.client_addr == WRITER
+    assert context.deadline == math.inf
+    assert char.value == 7
+    notify.assert_called_once_with(driver._connection_of(WRITER))
+    assert result is None
+
+
+async def test_async_set_characteristics_answers_a_write_response(
+    driver: AccessoryDriver,
+) -> None:
+    """An awaited direct write of a wr char answers the on_set return value."""
+    driver.loop = asyncio.get_running_loop()
+    acc, _, (char,) = _add_service_with_chars(
+        driver,
+        permissions=[
+            HAP_PERMISSION_READ,
+            HAP_PERMISSION_WRITE,
+            HAP_PERMISSION_WRITE_RESPONSE,
+        ],
+    )
+    char.delegate = _CharDelegate(answer=1)
+    query = {
+        HAP_REPR_CHARS: [
+            {
+                HAP_REPR_AID: acc.aid,
+                HAP_REPR_IID: acc.iid_manager.get_iid(char),
+                HAP_REPR_VALUE: 7,
+                HAP_REPR_WRITE_RESPONSE: True,
+            }
+        ]
+    }
+
+    result = await driver.async_set_characteristics(query, WRITER)
+
+    assert result is not None
+    (entry,) = result[HAP_REPR_CHARS]
+    assert entry[HAP_REPR_STATUS] == HAP_SERVER_STATUS.SUCCESS
+    assert entry[HAP_REPR_VALUE] == 1
+
+
+async def test_async_set_characteristics_answers_a_refusal(
+    driver: AccessoryDriver,
+) -> None:
+    """An awaited direct write answers a refused write's status and restores."""
+    driver.loop = asyncio.get_running_loop()
+    acc, _, (char,) = _add_service_with_chars(driver)
+    char.set_value(5)
+    delegate = _CharDelegate(answer=HapStatusError(HAP_SERVER_STATUS.RESOURCE_BUSY))
+    char.delegate = delegate
+    query = {
+        HAP_REPR_CHARS: [
+            {
+                HAP_REPR_AID: acc.aid,
+                HAP_REPR_IID: acc.iid_manager.get_iid(char),
+                HAP_REPR_VALUE: 7,
+            }
+        ]
+    }
+
+    with patch.object(Characteristic, "notify") as notify:
+        result = await driver.async_set_characteristics(query, WRITER)
+
+    # The direct caller sees the refusal the optimistic call would not.
+    assert _status_of(result, acc, char) == HAP_SERVER_STATUS.RESOURCE_BUSY
+    assert char.value == 5
+    notify.assert_not_called()
+
+
+async def test_async_get_characteristics_answers_fresh_values(
+    driver: AccessoryDriver,
+) -> None:
+    """An awaited direct read answers the on_get values, not the stored ones."""
+    driver.loop = asyncio.get_running_loop()
+    acc, _, (char,) = _add_service_with_chars(driver)
+    char.set_value(3)
+    delegate = _GetDelegate(answer=11)
+    char.delegate = delegate
+    char_id = f"{acc.aid}.{acc.iid_manager.get_iid(char)}"
+
+    with patch.object(driver, "add_job") as add_job:
+        result = await driver.async_get_characteristics([char_id], WRITER)
+
+    add_job.assert_not_called()
+    (rep,) = result[HAP_REPR_CHARS]
+    assert rep[HAP_REPR_VALUE] == 11
+    assert rep[HAP_REPR_STATUS] == HAP_SERVER_STATUS.SUCCESS
+    assert char.value == 11
+    assert len(delegate.calls) == 1
+
+
+async def test_async_get_characteristics_answers_a_failing_read(
+    driver: AccessoryDriver,
+) -> None:
+    """An awaited direct read answers a read's status instead of its value."""
+    driver.loop = asyncio.get_running_loop()
+    acc, _, (char,) = _add_service_with_chars(driver)
+    char.set_value(3)
+    char.delegate = _GetDelegate(answer=HapStatusError(HAP_SERVER_STATUS.RESOURCE_BUSY))
+    char_id = f"{acc.aid}.{acc.iid_manager.get_iid(char)}"
+
+    result = await driver.async_get_characteristics([char_id], WRITER)
+
+    (rep,) = result[HAP_REPR_CHARS]
+    assert HAP_REPR_VALUE not in rep
+    assert rep[HAP_REPR_STATUS] == HAP_SERVER_STATUS.RESOURCE_BUSY
+    assert char.value == 3
+
+
+async def test_async_get_accessories_answers_fresh_values(
+    driver: AccessoryDriver,
+) -> None:
+    """An awaited direct accessories call answers the on_get values."""
+    driver.loop = asyncio.get_running_loop()
+    acc, _, (char,) = _add_service_with_chars(driver)
+    char.set_value(3)
+    delegate = _GetDelegate(answer=11)
+    char.delegate = delegate
+
+    with patch.object(driver, "add_job") as add_job:
+        response = await driver.async_get_accessories()
+
+    add_job.assert_not_called()
+    rep = _accessories_rep_of(response, acc, char)
+    assert rep[HAP_REPR_VALUE] == 11
+    assert char.value == 11
+    assert len(delegate.calls) == 1

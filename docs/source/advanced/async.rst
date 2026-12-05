@@ -214,7 +214,11 @@ direct ``set_characteristics`` call has no controller waiting on a
 timeout: it stores the values, answers at once — optimistically, all
 successes — and runs the delegates as a job without a deadline; the
 write responses and read back answers arrive through the store, read
-back by the writing connection.
+back by the writing connection. To run the delegates in the call instead
+and answer with their real statuses — a refused write answers its status
+and restores the previous value — await
+:meth:`AccessoryDriver.async_set_characteristics
+<pyhap.accessory_driver.AccessoryDriver.async_set_characteristics>`.
 
 The camera stack itself writes through delegates: every characteristic
 pyhap's own camera code answers — the stream management services' control
@@ -231,7 +235,13 @@ Reads await delegates the same way writes do — this is the point of the
 getter and the setter having the same async-ness. ``GET
 /characteristics`` and ``GET /accessories`` await the ``on_get`` of every
 readable characteristic of the request — a legacy getter is wrapped into
-one — concurrently, under the same deadline as a write:
+one — concurrently, under the same deadline as a write. A characteristic
+whose reads answer the stored value (no ``on_get``, no legacy getter) is
+answered from its HAP rep directly, without a delegate call, and every
+call starts eagerly on Python 3.12+: one that completes without suspending
+— e.g. a sync legacy callback wrapped into a coroutine — settles without
+a task, so reading a whole accessory tree costs a loop round-trip only for
+the reads that really wait:
 
 * a read that misses the deadline answers ``-70408`` for its
   characteristic; cancelling the response — e.g. because the connection
@@ -251,9 +261,15 @@ A write response still wins over ``on_get``: the connection that wrote a
 ``read_back_response`` characteristic reads back what it wrote, and the
 other connections read ``on_get``'s answer.
 
-Direct calls cannot await: ``driver.get_characteristics(...)`` and
-``driver.get_accessories()`` answer the stored values at once and run the
-reads as a job without a deadline, like a direct write runs its setters.
+By default direct calls cannot await: ``driver.get_characteristics(...)``
+and ``driver.get_accessories()`` answer the stored values at once and run
+the reads as a job without a deadline, like a direct write runs its
+setters. Await
+:meth:`AccessoryDriver.async_get_characteristics
+<pyhap.accessory_driver.AccessoryDriver.async_get_characteristics>` or
+:meth:`AccessoryDriver.async_get_accessories
+<pyhap.accessory_driver.AccessoryDriver.async_get_accessories>` instead to
+run the reads in the call and answer with their fresh ``on_get`` values.
 The HAP representation — ``to_HAP`` — answers the stored value too; a
 fresh answer comes from the read path, since ``on_get`` or a legacy
 getter may answer something else. The representation cache skips every

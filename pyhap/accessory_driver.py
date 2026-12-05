@@ -19,7 +19,9 @@ by caller:
   statuses - ``-70408`` for any call still running when the deadline passes.
 - A direct call (tests, embedders) answers at once, optimistically with the
   stored values, and runs the delegates as a background job without a
-  deadline.
+  deadline. To run the delegates in the call instead and answer with their
+  real results, await the ``async_*`` variants: :meth:`async_set_characteristics`,
+  :meth:`async_get_characteristics`, :meth:`async_get_accessories`.
 
 Write flow (``PUT /characteristics``)::
 
@@ -39,6 +41,11 @@ Read flow (``GET /characteristics``, ``GET /accessories``)::
       -> _collect_characteristic_reads         stored value + collect the reads
       -> _read_delegate_values                 on_get under the deadline
       -> _finish_read + an answer callback     fill the characteristic's rep
+
+A characteristic whose reads answer the stored value - no ``on_get``, no
+legacy getter - is answered from its rep directly, without a delegate call;
+only dynamically read characteristics get one, started eagerly, so a call
+that never suspends costs no task, see :func:`_start_delegate_call`.
 
 Every delegate call receives a frozen context - client address and uuid,
 connection handle, deadline - see ``pyhap.context``. The driver's
@@ -67,7 +74,7 @@ send to happen.
 
 import asyncio
 from collections import defaultdict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import ipaddress
@@ -150,6 +157,27 @@ MAX_PREPARED_WRITE_TTL_SECONDS = 30.0
 def _is_hap_int(value: Any) -> TypeGuard[int]:
     """Whether ``value`` is a JSON integer, not a bool."""
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+# Python 3.12+ can start a task eagerly: a coroutine that completes without
+# suspending never hits the loop's scheduling. 3.11 has no such factory.
+_eager_task_factory = getattr(asyncio, "eager_task_factory", None)
+
+
+def _start_delegate_call(coro: Coroutine[Any, Any, Any]) -> asyncio.Future[Any]:
+    """Start a delegate call, eagerly when the Python version allows it.
+
+    Like :func:`asyncio.ensure_future`, but on Python 3.12+ the call starts
+    eagerly: a coroutine that completes without suspending - a sync legacy
+    callback wrapped into one, the default delegate answering the stored
+    value - settles right away, without a task and a loop round-trip per
+    call, which a read of a whole accessory tree has one of per
+    characteristic. Only a call that really suspends becomes a pending task.
+    On 3.11 every call becomes a task.
+    """
+    if _eager_task_factory is not None:
+        return _eager_task_factory(asyncio.get_running_loop(), coro)
+    return asyncio.ensure_future(coro)
 
 
 def _stored_value(char: Characteristic, value: HAPValue) -> HAPValue:
@@ -1256,7 +1284,9 @@ class AccessoryDriver:
         A direct call answers the stored values and runs the delegate reads
         as a background job without a deadline, like a direct write runs its
         setters; a controller's request awaits them through their ``on_get``
-        instead, see :meth:`_get_accessories_for_controller`.
+        instead, see :meth:`_get_accessories_for_controller`. To run the
+        reads in the call and answer with their fresh values, await
+        :meth:`async_get_accessories`.
         """
         hap_rep = self._hap_reps(include_value=include_value)
         if include_value:
@@ -1268,16 +1298,45 @@ class AccessoryDriver:
             if reads:
                 self.add_job(
                     self._read_delegate_values,
-                    _ReadRequest(
-                        reads,
-                        self._build_request_context(
-                            None, None, self._connection_of(None), None
-                        ),
-                    ),
+                    self._direct_accessories_request(reads),
                     _ignore_read_answer,
                 )
         logger.debug("Get accessories response: %s", hap_rep)
         return {HAP_REPR_ACCS: hap_rep}
+
+    async def async_get_accessories(self, include_value: bool = True) -> dict[str, Any]:
+        """Awaitable variant of :meth:`get_accessories` for a direct call.
+
+        Runs the delegate reads of the accessory tree in this call - without
+        a deadline, like a direct call's background job - and only then
+        answers: the rep of every delegate-backed readable characteristic
+        carries its ``on_get`` answer, or no value when the read failed,
+        instead of just the stored value. Like a controller's request, see
+        :meth:`_get_accessories_for_controller`; unlike :meth:`get_accessories`
+        no job is scheduled.
+
+        :param include_value: Whether to include the characteristics' current
+            values.
+        :type include_value: bool
+
+        :rtype: dict
+        """
+        hap_rep = self._hap_reps(include_value=include_value)
+        if include_value:
+            reads = self._collect_accessory_reads(hap_rep)
+            if reads:
+                return await self._read_accessories_response(
+                    hap_rep, self._direct_accessories_request(reads)
+                )
+        logger.debug("Get accessories response: %s", hap_rep)
+        return {HAP_REPR_ACCS: hap_rep}
+
+    def _direct_accessories_request(self, reads: list[_DelegateRead]) -> _ReadRequest:
+        """The read request of a direct accessories call: no deadline."""
+        return _ReadRequest(
+            reads,
+            self._build_request_context(None, None, self._connection_of(None), None),
+        )
 
     def _get_accessories_for_controller(
         self,
@@ -1319,7 +1378,14 @@ class AccessoryDriver:
     def _collect_accessory_reads(
         self, hap_rep: list[dict[str, Any]]
     ) -> list[_DelegateRead]:
-        """Pair the delegate-backed readable characteristics with their reps."""
+        """Pair the delegate-backed readable characteristics with their reps.
+
+        A characteristic whose reads answer the stored value - no delegate
+        ``on_get``, no legacy getter - is skipped: its rep already carries
+        the stored value, so there is no read to run, and no per-
+        characteristic call to start. Only dynamically read characteristics
+        get one.
+        """
         accessory = self.accessory
         reads: list[_DelegateRead] = []
         if accessory is None:
@@ -1338,6 +1404,8 @@ class AccessoryDriver:
             for service in acc.services:
                 for char in service.characteristics:
                     if HAP_PERMISSION_READ not in char.properties[PROP_PERMISSIONS]:
+                        continue
+                    if char._reads_stored():
                         continue
                     # An unpublished accessory has no (AID, IID) pair in the
                     # response, so it has no rep to answer either.
@@ -1377,20 +1445,62 @@ class AccessoryDriver:
         setters - a legacy getter is wrapped into the delegate the job
         calls. A controller's read goes through
         ``_get_characteristics_for_controller`` instead and awaits them.
+        To run the reads in the call and answer with their fresh values,
+        await :meth:`async_get_characteristics`.
         """
         connection = self._connection_of(client_addr)
         chars, reads = self._collect_characteristic_reads(char_ids, connection)
         if reads:
             self.add_job(
                 self._read_delegate_values,
-                _ReadRequest(
-                    reads,
-                    self._build_request_context(client_addr, None, connection, None),
-                ),
+                self._direct_reads_request(reads, client_addr, connection),
                 _ignore_read_answer,
             )
         logger.debug("Get chars response: %s", chars)
         return {HAP_REPR_CHARS: chars}
+
+    async def async_get_characteristics(
+        self, char_ids: Any, client_addr: tuple[str, int] | None = None
+    ) -> dict[str, Any]:
+        """Awaitable variant of :meth:`get_characteristics` for a direct call.
+
+        Runs the delegate reads of the requested characteristics in this
+        call - without a deadline, like a direct call's background job - and
+        only then answers: every read characteristic's rep carries its
+        ``on_get`` answer with status success, or its failure status instead
+        of a value, instead of just the stored value. Like a controller's
+        read, see :meth:`_get_characteristics_for_controller`; unlike
+        :meth:`get_characteristics` no job is scheduled.
+
+        :param char_ids: A list of characteristic "paths", e.g. "1.2" is aid 1, iid 2.
+        :type char_ids: list[str]
+
+        :param client_addr: The client that reads. It reads back its own write
+            responses.
+        :type client_addr: tuple <str, int>
+
+        :rtype: dict
+        """
+        connection = self._connection_of(client_addr)
+        chars, reads = self._collect_characteristic_reads(char_ids, connection)
+        if reads:
+            return await self._read_characteristics_response(
+                chars, self._direct_reads_request(reads, client_addr, connection)
+            )
+        logger.debug("Get chars response: %s", chars)
+        return {HAP_REPR_CHARS: chars}
+
+    def _direct_reads_request(
+        self,
+        reads: list[_DelegateRead],
+        client_addr: tuple[str, int] | None,
+        connection: HAPConnectionHandle,
+    ) -> _ReadRequest:
+        """The read request of a direct characteristics call: no deadline."""
+        return _ReadRequest(
+            reads,
+            self._build_request_context(client_addr, None, connection, None),
+        )
 
     def _get_characteristics_for_controller(
         self,
@@ -1439,10 +1549,11 @@ class AccessoryDriver:
         optimistically, and its read is collected for the caller to run
         through the delegate's ``on_get`` - a legacy getter is wrapped
         into one: a controller's request awaits it, a direct call runs
-        it as a background job. A characteristic the connection wrote
-        reads its write response back, which wins over any read callback.
-        Unknown ids and unreadable characteristics keep the per-read
-        failure status of their rep.
+        it as a background job. A characteristic whose reads answer the
+        stored value is not collected: its rep already carries it. A
+        characteristic the connection wrote reads its write response back,
+        which wins over any read callback. Unknown ids and unreadable
+        characteristics keep the per-read failure status of their rep.
         """
         assert self.accessory is not None  # noqa: S101
         write_responses = self._write_responses.get(connection, {})
@@ -1490,10 +1601,13 @@ class AccessoryDriver:
                             rep[HAP_REPR_STATUS] = HAP_SERVER_STATUS.SUCCESS
                         else:
                             # The stored value, optimistically: the read
-                            # runs the delegate's ``on_get`` and refreshes it.
+                            # runs the delegate's ``on_get`` and refreshes it -
+                            # unless the reads answer the stored value anyway,
+                            # then there is no read to run.
                             rep[HAP_REPR_VALUE] = char.value
                             rep[HAP_REPR_STATUS] = HAP_SERVER_STATUS.SUCCESS
-                            reads.append(_DelegateRead(rep, char, char.value))
+                            if not char._reads_stored():
+                                reads.append(_DelegateRead(rep, char, char.value))
             except CharacteristicError:
                 logger.error(
                     "%s: Error getting value for characteristic %s.",
@@ -1567,7 +1681,9 @@ class AccessoryDriver:
         per-characteristic ``on_set``. Called directly, this method answers
         at once, optimistically, and runs the delegates as a job without a
         deadline; a controller's request awaits them instead, see
-        :meth:`_set_characteristics_for_controller`.
+        :meth:`_set_characteristics_for_controller`. To run the delegates in
+        the call and answer with their real statuses, await
+        :meth:`async_set_characteristics`.
 
         :param chars_query: A configuration query. For example:
 
@@ -1602,6 +1718,52 @@ class AccessoryDriver:
         if request:
             self.add_job(self._dispatch_delegates(request))
         return _set_characteristics_response(results)
+
+    async def async_set_characteristics(
+        self,
+        chars_query: dict[str, Any],
+        client_addr: tuple[str, int],
+        *,
+        client_uuid: UUID | None = None,
+        connection: HAPConnectionHandle | None = None,
+    ) -> dict[str, Any] | None:
+        """Awaitable variant of :meth:`set_characteristics` for a direct call.
+
+        Validates and stores the writes like the direct call does, then runs
+        the delegate dispatch in this call - the service-level pre-checks,
+        then the per-characteristic ``on_set`` calls, without a deadline,
+        like a direct call's background job - and only then answers. The
+        returned response carries the real per-write statuses: a refused or
+        failed write answers its status (a curated
+        :class:`~pyhap.errors.HapStatusError`, else ``-70402``) and has its
+        previous value restored, and the subscribers of an applied write are
+        notified before this method returns. Unlike :meth:`set_characteristics`
+        no job is scheduled, so awaiting this is how a direct caller waits
+        for the delegates and sees their failures.
+
+        :param chars_query: A configuration query, as of
+            :meth:`set_characteristics`.
+        :type chars_query: dict
+
+        :param client_addr: The client that writes, acting as the virtual
+            connection of its address when ``connection`` is ``None``, see
+            :meth:`_connection_of`.
+        :type client_addr: tuple <str, int>
+
+        :param client_uuid: The paired controller that wrote, for admin-only
+            characteristics.
+        :type client_uuid: uuid.UUID or None
+
+        :param connection: The connection the write came over, see
+            :class:`~pyhap.connection.HAPConnectionHandle`.
+
+        :rtype: dict or None
+        """
+        connection = connection or self._connection_of(client_addr)
+        results, request = self._apply_characteristic_writes(
+            chars_query, client_addr, client_uuid, connection, None
+        )
+        return await self._apply_delegate_writes(results, request)
 
     def _set_characteristics_for_controller(
         self,
@@ -1976,6 +2138,9 @@ class AccessoryDriver:
     ) -> None:
         """Run the delegate reads of a request concurrently, answering each.
 
+        Every read starts eagerly, see :func:`_start_delegate_call`: one that
+        completes without suspending settles without a task on the loop, so a
+        tree read pays a loop round-trip only for the reads that really wait.
         Every read runs under the context's deadline; one that is not done
         by it is cancelled and answers ``-70408``. Its answer is validated
         and stored like a legacy getter's, then handed to ``answer`` with
@@ -1985,7 +2150,7 @@ class AccessoryDriver:
         context = request.context
         tasks: dict[asyncio.Future[Any], _DelegateRead] = {}
         for read in request.reads:
-            tasks[asyncio.ensure_future(read.char.dispatch_get(context))] = read
+            tasks[_start_delegate_call(read.char.dispatch_get(context))] = read
         if not tasks:
             return
         done, not_done = await self._await_calls(tasks, context.deadline)
@@ -2115,7 +2280,7 @@ class AccessoryDriver:
         tasks: dict[asyncio.Future[Any], tuple[Service, ...]] = {}
         for service, values in request.pre_checks.items():
             tasks[
-                asyncio.ensure_future(
+                _start_delegate_call(
                     service.dispatch_set(values, context, is_admin=request.is_admin)
                 )
             ] = (service,)
@@ -2127,7 +2292,7 @@ class AccessoryDriver:
         for acc, updates_by_service in accessories.items():
             services = tuple(updates_by_service)
             tasks[
-                asyncio.ensure_future(acc._dispatch_legacy_setter(updates_by_service))
+                _start_delegate_call(acc._dispatch_legacy_setter(updates_by_service))
             ] = services
         if not tasks:
             return
@@ -2178,7 +2343,7 @@ class AccessoryDriver:
         tasks: dict[asyncio.Future[Any], _DelegateWrite] = {}
         for write in request.writes:
             tasks[
-                asyncio.ensure_future(
+                _start_delegate_call(
                     write.char.dispatch_set(
                         write.value, context, is_admin=request.is_admin
                     )
