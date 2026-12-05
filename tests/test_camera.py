@@ -411,9 +411,13 @@ async def test_custom_talkback_receiver(mock_driver: Any) -> None:
     start_mock.assert_not_called()
 
     acc.set_selected_stream_configuration(_SELECTED_STREAM_START_REQUEST)
+    for _ in range(8):
+        await asyncio.sleep(0)  # let the scheduled stream job run
     start_mock.assert_called_once()
 
     acc.set_selected_stream_configuration(_SELECTED_STREAM_STOP_REQUEST)
+    for _ in range(8):
+        await asyncio.sleep(0)  # let the scheduled stream job run
     stop_mock.assert_called_once()
 
 

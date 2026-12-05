@@ -160,6 +160,7 @@ class MockDriver:
     def __init__(self) -> None:
         self.loader = Loader()
         self.loop = None
+        self.jobs: list[asyncio.Future[Any]] = []
 
     def publish(
         self, data: Any, client_addr: Any = None, immediate: bool = False
@@ -167,7 +168,16 @@ class MockDriver:
         pass
 
     def add_job(self, target: Callable[..., Any], *args: Any) -> None:
-        asyncio.new_event_loop().run_until_complete(target(*args))
+        try:
+            running_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is not None:
+            # Called from inside a running loop (an async test): schedule the
+            # job on that loop instead of blocking a second one.
+            self.jobs.append(asyncio.ensure_future(target(*args)))
+        else:
+            asyncio.new_event_loop().run_until_complete(target(*args))
 
 
 STREAM_SENSOR = hksv3.SensorConfiguration(
