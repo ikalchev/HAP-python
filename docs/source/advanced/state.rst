@@ -119,6 +119,12 @@ selection, unless its supported recording configuration changed. The 17.99
 values a controller writes, like the global operating mode and the motion
 zones, are kept as well. A new home resets all of it.
 
+A camera with a :class:`~pyhap.camera_buffer.BufferController` also keeps what
+a hub provisioned for its clip uploads: the client key and certificate, the
+Camera Key, the publishing point and the next session number. These are
+secrets, so protect the state file accordingly. They are gone with the last
+pairing, and whatever of them does not load is asked for again.
+
 A new home must not inherit the old one
 =======================================
 

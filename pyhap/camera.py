@@ -40,6 +40,7 @@ from pyhap import (
     tlv,
 )
 from pyhap.accessory import Accessory
+from pyhap.camera_buffer import BufferController
 from pyhap.camera_multi_tier import MultiTierConfig, MultiTierController
 from pyhap.camera_talkback import TalkbackReceiver, TalkbackReceiverProtocol
 from pyhap.camera_webrtc import WebRTCConfig, WebRTCController
@@ -772,6 +773,8 @@ class Camera(Accessory):
         self._motion_enabled_char: Characteristic | None = None
         self._multi_tier: dict[UUID, MultiTierController] = {}
         self._webrtc: dict[UUID, WebRTCController] = {}
+        # Set by a BufferController built on this camera.
+        self._buffer: BufferController | None = None
         self._stream_status_scheduled = False
         if options.get("multi_tier") is not None or options.get("webrtc") is not None:
             self._setup_stream_controllers(options)
@@ -921,6 +924,11 @@ class Camera(Accessory):
     def webrtc_controllers(self) -> "Mapping[UUID, WebRTCController]":
         """The WebRTC controller of each sensor (17.99), by sensor UUID."""
         return MappingProxyType(self._webrtc)
+
+    @property
+    def buffer_controller(self) -> BufferController | None:
+        """The controller of the camera buffer services (17.99), if any."""
+        return self._buffer
 
     def _handle_stream_enabled(self, value: Any) -> None:
         self._schedule_stream_status()
@@ -1617,6 +1625,8 @@ class Camera(Accessory):
         """Restore the stored recording and HKSV 17.99 state."""
         self._restore_recording_state()
         self._restore_hksv3_state()
+        if self._buffer is not None:
+            self._buffer.restore()
 
     def _restore_recording_state(self) -> None:
         # Private so construction does not run a subclass override early.
@@ -1680,6 +1690,8 @@ class Camera(Accessory):
             if self.aid is not None:
                 self.driver.accessory_state(self.aid).pop("recording", None)
             self._schedule_recording_save()
+        if self._buffer is not None:
+            self._buffer.reset()
         for handler, value in handlers:
             handler(value)
         self._update_stream_status()
@@ -1716,6 +1728,8 @@ class Camera(Accessory):
             )
         if self._motion_detected_char is not None:
             self._motion_detected_char.set_value(detected)
+        if self._buffer is not None:
+            self._buffer.motion_changed(detected)
 
     def _recording_open_gate(
         self, manager: hds_recording.RecordingStreamManager
@@ -2323,6 +2337,8 @@ class Camera(Accessory):
             ),
             *(controller.close() for controller in self._stream_controllers()),
         )
+        if self._buffer is not None:
+            self._buffer.close()
         await self.stop_recording_transport()
 
     # ### For client extensions ###
