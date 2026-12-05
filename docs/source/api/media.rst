@@ -108,6 +108,23 @@ Clip packaging
 .. autoclass:: pyhap.media.cmaf.FragmentInfo
    :members:
 
+Clip upload
+===========
+
+.. automodule:: pyhap.media.ingest
+   :no-members:
+
+.. autoclass:: pyhap.media.ingest.IngestClient
+   :members:
+   :special-members: __init__
+
+.. autoclass:: pyhap.media.ingest.PutResult
+   :members:
+
+.. autofunction:: pyhap.media.ingest.user_agent
+
+.. autodata:: pyhap.media.ingest.MAX_RETRIES
+
 WebRTC
 ======
 
@@ -183,6 +200,9 @@ Errors
    :members:
 
 .. autoclass:: pyhap.media.transport.TransportError
+   :members:
+
+.. autoclass:: pyhap.media.ingest.IngestError
    :members:
 
 .. autoclass:: pyhap.media.sdp.SdpError

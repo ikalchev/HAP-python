@@ -34,6 +34,7 @@ This will install HAP-python in your Python packages, so that you can import it 
 
 * `QRCode` — print a pairing QR code in the terminal (`base36`, `pyqrcode`).
 * `WebRTC` — WebRTC live view for cameras (`pyOpenSSL`, `ifaddr`).
+* `Recording` — upload of recorded camera clips over HTTP/2 (`httpx`, `h2`).
 * `bench` — dependencies for running the benchmarks (`psutil`, `py-spy`).
 
 ## Demo

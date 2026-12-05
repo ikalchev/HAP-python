@@ -60,6 +60,15 @@ Sections
   removes a pairing (guarded, since removing the last admin wipes all
   pairings). Also `load_accessory_state`/`save_accessory_state`/
   `remove_client_pairing` in `pyhap.client` for the programmatic equivalent.
+- `pyhap.media.ingest.IngestClient`: sends the objects of a recorded clip
+  (playlists, initialization and media segments) to a publishing point, one
+  HTTP/2 `PUT` each with mutual TLS. It sends to the publishing point's host
+  only, follows no redirect and repeats an object on a new connection after
+  a `5xx` answer or a failed connection, at most twice. The publishing point
+  address, a credential, stays out of the module's logs, results and
+  exceptions.
+  `pyhap.media.ingest.user_agent` builds the `User-Agent` a publishing point
+  expects. Needs the new `Recording` extra (`httpx` with HTTP/2).
 - Test tooling that fails on awaitables that are never awaited: pytest now
   promotes `RuntimeWarning` ("coroutine ... was never awaited", surfacing as
   `PytestUnraisableExceptionWarning` under the error filter) to test

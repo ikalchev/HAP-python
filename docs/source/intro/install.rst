@@ -44,6 +44,11 @@ WebRTC live view for cameras needs the ``WebRTC`` extra::
 
     (venv) ~/hk_project $ pip install HAP-python[WebRTC]
 
+Uploading recorded clips to a publishing point
+(:class:`pyhap.media.ingest.IngestClient`) needs the ``Recording`` extra::
+
+    (venv) ~/hk_project $ pip install HAP-python[Recording]
+
 
 Verifying the install
 =====================
