@@ -23,6 +23,12 @@ Sections
   answers `dataSend` streams of type `ipcamera.snapshot` from
   `get_snapshot`/`async_get_snapshot`, like the `/resource` request. iOS 27
   asks a camera with the Camera Buffer Management service only this way.
+
+- `pyhap.media.cmaf`: packaging of the HomeKit Secure Video clips a camera
+  with Camera Buffer Management uploads itself. Derives the content key from
+  the Camera Key, seals segments with AES-256-GCM, builds the multivariant and
+  media playlists and reads codecs, durations and the wall clock from
+  fragmented MP4. No I/O and no service wiring yet.
 - `pyhap.client`: a HAP client (controller) package speaking the real
   protocol - pair-verify, encrypted transport, characteristic reads/writes,
   event subscriptions and `EVENT` push frames. Moved out of

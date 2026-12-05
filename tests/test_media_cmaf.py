@@ -1,0 +1,369 @@
+"""Tests for pyhap.media.cmaf.
+
+``data/cmaf_fragments.json`` holds two small fragmented MP4 recordings written
+by ffmpeg, see ``source`` in the file: the initialization segment and two
+fragments each, with the ``mdat`` payloads dropped.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import uuid
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+import pytest
+
+from pyhap.media import cmaf
+from pyhap.media.cmaf import CmafError, ContentKey, Rendition
+
+from .webrtc_helpers import load_vectors
+
+MEDIA = load_vectors("cmaf_fragments.json")
+CAMERA_KEY = bytes(range(32))
+KEY_NUMBER = 0x3A94C1F07BE2
+KEY = cmaf.content_key(CAMERA_KEY, KEY_NUMBER)
+SENSOR = uuid.UUID("6f1b0d1e-4c2a-4b7e-9d0f-2a1b3c4d5e06")
+CODECS = "hvc1.1.6.L150.B0,mp4a.40.2"
+RENDITION = Rendition("high", CODECS, 5000000, 4500000, 3840, 2160)
+
+
+def media(name: str) -> tuple[bytes, list[bytes]]:
+    """Return a recording's initialization segment and fragments."""
+    recording = MEDIA[name]
+    return (
+        base64.b64decode(recording["init"]),
+        [base64.b64decode(fragment) for fragment in recording["fragments"]],
+    )
+
+
+def box(kind: bytes, *parts: bytes) -> bytes:
+    """Build an MP4 box."""
+    body = b"".join(parts)
+    return (8 + len(body)).to_bytes(4, "big") + kind + body
+
+
+def test_content_key() -> None:
+    """Test the content key is derived from the Camera Key and named by its number."""
+    expected = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=b"",
+        info=b"HomeKit 1.0 CMAF Content",
+    ).derive(CAMERA_KEY)
+    assert KEY.key == expected != CAMERA_KEY
+    assert KEY.key_id == 0x3A94C1F07BE24000
+    assert KEY.uri == "hksv3:3a94c1f07be24000.key"
+    assert cmaf.content_key(CAMERA_KEY, 1).uri == "hksv3:14000.key"
+    assert expected.hex() not in repr(KEY)
+
+
+def test_content_key_rejects_bad_input() -> None:
+    """Test a short key and a key number past 48 bits are refused."""
+    with pytest.raises(CmafError, match="32 bytes"):
+        cmaf.content_key(CAMERA_KEY[:31], KEY_NUMBER)
+    for number in (-1, 1 << 48):
+        with pytest.raises(CmafError, match="48 bits"):
+            cmaf.content_key(CAMERA_KEY, number)
+
+
+def test_seal_layout() -> None:
+    """Test a sealed segment is the IV, the ciphertext and the tag."""
+    segment = b"moof and mdat" * 100
+    sealed = cmaf.seal(KEY, segment)
+    assert len(sealed) == 16 + len(segment) + 16
+    assert AESGCM(KEY.key).decrypt(sealed[:16], sealed[16:], None) == segment
+    assert cmaf.unseal(KEY, sealed) == segment
+    assert cmaf.seal(KEY, segment)[:16] != sealed[:16]
+
+
+def test_unseal_rejects_tampering() -> None:
+    """Test a changed byte, another key and a stub do not open."""
+    sealed = bytearray(cmaf.seal(KEY, b"segment"))
+    sealed[20] ^= 1
+    with pytest.raises(CmafError, match="does not open"):
+        cmaf.unseal(KEY, bytes(sealed))
+    other = cmaf.content_key(bytes(32), KEY_NUMBER)
+    with pytest.raises(CmafError, match="does not open"):
+        cmaf.unseal(other, cmaf.seal(KEY, b"segment"))
+    with pytest.raises(CmafError, match="too short"):
+        cmaf.unseal(KEY, bytes(31))
+
+
+def test_seal_text() -> None:
+    """Test the sealed session data value and its field order."""
+    value = cmaf.seal_text(KEY, "2026-01-15T18:30:05.321Z")
+    document = json.loads(base64.b64decode(value))
+    assert list(document) == ["method", "iv", "ciphertext", "tag", "kid"]
+    assert document["method"] == "AES-256-GCM"
+    assert document["kid"] == "3a94c1f07be24000"
+    assert len(base64.b64decode(document["iv"])) == 16
+    assert len(base64.b64decode(document["tag"])) == 16
+    assert cmaf.unseal_text(KEY, value) == "2026-01-15T18:30:05.321Z"
+
+
+@pytest.mark.parametrize("value", ["", "bm8ganNvbg==", "e30=", "not base64!"])
+def test_unseal_text_rejects_garbage(value: str) -> None:
+    """Test a value that is not a sealed text raises CmafError."""
+    with pytest.raises(CmafError):
+        cmaf.unseal_text(KEY, value)
+
+
+def test_unseal_text_rejects_another_key() -> None:
+    """Test a text sealed under another key does not open."""
+    other = ContentKey(bytes(32), KEY.key_id)
+    with pytest.raises(CmafError):
+        cmaf.unseal_text(other, cmaf.seal_text(KEY, "text"))
+
+
+def test_start_time_text() -> None:
+    """Test the start time is UTC with milliseconds."""
+    assert cmaf.start_time_text(1796457330.235) == "2026-12-05T07:55:30.235Z"
+    assert cmaf.start_time_text(0) == "1970-01-01T00:00:00.000Z"
+
+
+def test_multivariant_playlist() -> None:
+    """Test the multivariant playlist of one rendition."""
+    playlist = cmaf.multivariant_playlist([RENDITION], KEY, 1796457330.235, SENSOR)
+    lines = playlist.split("\n")
+    sealed = (
+        lines[4]
+        .removeprefix(
+            '#EXT-X-SESSION-DATA:DATA-ID="com.apple.encrypted-datetime.timestamp",VALUE="'
+        )
+        .removesuffix('"')
+    )
+    assert cmaf.unseal_text(KEY, sealed) == "2026-12-05T07:55:30.235Z"
+    assert lines[:4] + lines[5:] == [
+        "#EXTM3U",
+        "#EXT-X-VERSION:11",
+        "#EXT-X-INDEPENDENT-SEGMENTS",
+        '#EXT-X-SESSION-KEY:METHOD=AES-256-GCM,URI="hksv3:3a94c1f07be24000.key"',
+        '#EXT-X-SESSION-DATA:DATA-ID="com.apple.homekit.sensor-id",'
+        'VALUE="6F1B0D1E-4C2A-4B7E-9D0F-2A1B3C4D5E06"',
+        "",
+        "#EXT-X-STREAM-INF:BANDWIDTH=5000000,AVERAGE-BANDWIDTH=4500000,"
+        'RESOLUTION=3840x2160,CODECS="hvc1.1.6.L150.B0,mp4a.40.2"',
+        "high/index.m3u8",
+        "",
+    ]
+
+
+def test_multivariant_playlist_levels() -> None:
+    """Test several renditions, a frame rate and no sensor line."""
+    low = Rendition("low", "hvc1.1.6.L63.B0", 214000, 204000, 640, 360, 30000 / 1001)
+    playlist = cmaf.multivariant_playlist([RENDITION, low], KEY, 0)
+    assert "sensor-id" not in playlist
+    assert playlist.split("\n")[6:] == [
+        "#EXT-X-STREAM-INF:BANDWIDTH=5000000,AVERAGE-BANDWIDTH=4500000,"
+        'RESOLUTION=3840x2160,CODECS="hvc1.1.6.L150.B0,mp4a.40.2"',
+        "high/index.m3u8",
+        "",
+        "#EXT-X-STREAM-INF:BANDWIDTH=214000,AVERAGE-BANDWIDTH=204000,"
+        'RESOLUTION=640x360,FRAME-RATE=29.970,CODECS="hvc1.1.6.L63.B0"',
+        "low/index.m3u8",
+        "",
+    ]
+
+
+def test_multivariant_playlist_needs_a_rendition() -> None:
+    """Test a clip without a rendition is refused."""
+    with pytest.raises(CmafError, match="needs a rendition"):
+        cmaf.multivariant_playlist([], KEY, 0)
+
+
+def test_media_playlist() -> None:
+    """Test the opening and the closing media playlist."""
+    head = [
+        "#EXTM3U",
+        "#EXT-X-VERSION:11",
+        "#EXT-X-TARGETDURATION:6",
+        "#EXT-X-MEDIA-SEQUENCE:1001",
+        "#EXT-X-PLAYLIST-TYPE:EVENT",
+        "#EXT-X-INDEPENDENT-SEGMENTS",
+        '#EXT-X-KEY:METHOD=AES-256-GCM,URI="hksv3:3a94c1f07be24000.key"',
+        '#EXT-X-MAP:URI="high.init"',
+    ]
+    assert cmaf.media_playlist("high", KEY, 6).split("\n") == [*head, ""]
+    closing = cmaf.media_playlist("high", KEY, 6, [5.03203125, 4.0])
+    assert closing.split("\n") == [
+        *head,
+        "#EXTINF:5.03203,",
+        "segment_1001.m4s",
+        "#EXTINF:4.00000,",
+        "segment_1002.m4s",
+        "#EXT-X-ENDLIST",
+        "",
+    ]
+
+
+def test_media_playlist_without_segments_ends() -> None:
+    """Test a closing playlist of no segments still ends the clip."""
+    assert cmaf.media_playlist("high", KEY, 6, []).endswith("#EXT-X-ENDLIST\n")
+
+
+def test_media_playlist_checks_the_target_duration() -> None:
+    """Test a segment longer than the stated target duration is refused."""
+    cmaf.media_playlist("high", KEY, 5, [5.4])
+    with pytest.raises(CmafError, match="target duration"):
+        cmaf.media_playlist("high", KEY, 5, [4.0, 5.6])
+
+
+def test_parse_init_hevc_aac() -> None:
+    """Test the tracks of ffmpeg's HEVC and AAC initialization segment."""
+    init, _ = media("hevc_aac")
+    info = cmaf.parse_init(init)
+    assert [(t.track_id, t.kind, t.timescale) for t in info.tracks] == [
+        (1, "video", 10240),
+        (2, "audio", 16000),
+    ]
+    assert info.video.codecs == "hvc1.1.6.L30.90"
+    assert (info.video.width, info.video.height) == (64, 64)
+    assert info.codecs == "hvc1.1.6.L30.90,mp4a.40.2"
+
+
+def test_parse_init_h264_opus() -> None:
+    """Test the tracks of ffmpeg's H.264 and Opus initialization segment."""
+    init, _ = media("h264_opus")
+    info = cmaf.parse_init(init)
+    assert info.codecs == "avc1.42c00a,Opus"
+    assert info.tracks[1].timescale == 48000
+
+
+def test_parse_fragment_hevc_aac() -> None:
+    """Test a fragment's length, decode time and wall clock."""
+    init, fragments = media("hevc_aac")
+    info = cmaf.parse_init(init)
+    first, second = (cmaf.parse_fragment(fragment, info) for fragment in fragments)
+    assert (first.duration, first.decode_time) == (1.0, 0.0)
+    assert (second.duration, second.decode_time) == (1.0, 1.0)
+    assert first.wall_clock is not None
+    assert second.wall_clock is not None
+    assert 1.7e9 < first.wall_clock <= second.wall_clock < 1.9e9
+    whole = cmaf.parse_fragment(fragments[0] + fragments[1], info)
+    assert (whole.duration, whole.decode_time) == (2.0, 0.0)
+    assert whole.wall_clock == first.wall_clock
+
+
+def test_parse_fragment_without_prft() -> None:
+    """Test a fragment without a prft box has no wall clock."""
+    init, fragments = media("h264_opus")
+    info = cmaf.parse_init(init)
+    first, second = (cmaf.parse_fragment(fragment, info) for fragment in fragments)
+    assert first.wall_clock is None
+    assert first.decode_time == 0.0
+    assert second.decode_time == pytest.approx(first.duration)
+    assert first.duration + second.duration == pytest.approx(2.0, abs=0.05)
+
+
+def test_parse_fragment_default_sample_duration() -> None:
+    """Test a run without sample durations falls back to tfhd, then trex."""
+    info = cmaf.InitInfo((cmaf.TrackInfo(1, "video", 1000, "hvc1", 64, 64, 40),))
+    run = box(b"trun", bytes(4), (25).to_bytes(4, "big"))
+    plain = box(b"tfhd", bytes(4), (1).to_bytes(4, "big"))
+    stated = box(
+        b"tfhd",
+        (0x8).to_bytes(4, "big"),
+        (1).to_bytes(4, "big"),
+        (20).to_bytes(4, "big"),
+    )
+    moof = box(b"moof", box(b"traf", plain, run))
+    assert cmaf.parse_fragment(moof, info) == cmaf.FragmentInfo(1.0, None, None)
+    moof = box(b"moof", box(b"traf", stated, run))
+    assert cmaf.parse_fragment(moof, info).duration == 0.5
+
+
+def test_fields_stay_inside_their_box() -> None:
+    """Test a short box is refused, not read into the next one."""
+    init, fragments = media("hevc_aac")
+    info = cmaf.parse_init(init)
+    short_prft = box(b"prft", bytes(12))
+    with pytest.raises(CmafError, match="truncated"):
+        cmaf.parse_fragment(short_prft + fragments[0], info)
+    with pytest.raises(CmafError, match="no video track"):
+        _ = cmaf.InitInfo(info.tracks[1:]).video
+
+
+def test_parse_fragment_needs_video() -> None:
+    """Test a fragment of another track only is refused."""
+    init, fragments = media("hevc_aac")
+    tracks = cmaf.parse_init(init).tracks
+    other = cmaf.InitInfo((cmaf.TrackInfo(9, "video", 10240, "hvc1", 64, 64),))
+    with pytest.raises(CmafError, match="without video"):
+        cmaf.parse_fragment(fragments[0], other)
+    with pytest.raises(CmafError, match="without video"):
+        cmaf.parse_fragment(box(b"mdat"), cmaf.InitInfo(tracks))
+
+
+@pytest.mark.parametrize("name", ["hevc_aac", "h264_opus"])
+def test_truncated_media(name: str) -> None:
+    """Test every cut of the media raises CmafError and nothing else."""
+    init, fragments = media(name)
+    info = cmaf.parse_init(init)
+    for end in range(len(init)):
+        with pytest.raises(CmafError):
+            cmaf.parse_init(init[:end])
+    fragment = fragments[0]
+    moof_end = fragment.index(b"mdat") - 4
+    for end in range(1, moof_end):
+        with pytest.raises(CmafError):
+            cmaf.parse_fragment(fragment[:end], info)
+
+
+def test_parse_init_needs_one_video_track() -> None:
+    """Test an initialization segment without or with two video tracks."""
+    init, _ = media("hevc_aac")
+    top = cmaf._boxes(init)
+    moov = next(b for b in top if b.kind == b"moov")
+    parts = [init[b.start : b.end] for b in cmaf._children(init, moov)]
+    traks = [part for part in parts if part[4:8] == b"trak"]
+    rest = [part for part in parts if part[4:8] != b"trak"]
+    with pytest.raises(CmafError, match="one video track"):
+        cmaf.parse_init(box(b"moov", *rest, traks[1]))
+    with pytest.raises(CmafError, match="one video track"):
+        cmaf.parse_init(box(b"moov", *rest, traks[0], traks[0]))
+    with pytest.raises(CmafError, match="without a moov"):
+        cmaf.parse_init(init[: moov.start])
+
+
+def test_parse_init_rejects_other_codecs() -> None:
+    """Test a sample entry the module cannot name is refused."""
+    init, _ = media("hevc_aac")
+    with pytest.raises(CmafError, match="unsupported video"):
+        cmaf.parse_init(init.replace(b"hvcC", b"xxxx"))
+    with pytest.raises(CmafError, match="unsupported audio"):
+        cmaf.parse_init(init.replace(b"esds", b"xxxx"))
+
+
+def test_cmaf_header() -> None:
+    """Test the header gains the CMAF brands and keeps the moov box."""
+    init, _ = media("hevc_aac")
+    header = cmaf.cmaf_header(init + box(b"free", bytes(4)))
+    ftyp, moov = cmaf._boxes(header)
+    assert (ftyp.kind, moov.kind) == (b"ftyp", b"moov")
+    brands = header[ftyp.content + 8 : ftyp.end]
+    listed = [brands[i : i + 4] for i in range(0, len(brands), 4)]
+    assert listed.count(b"cmfc") == listed.count(b"iso6") == 1
+    old = cmaf._boxes(init)[0]
+    major = slice(ftyp.content, ftyp.content + 8)
+    assert header[major] == init[old.content : old.content + 8]
+    assert header[moov.start :] == init[old.end :]
+    assert cmaf.cmaf_header(header) == header
+    assert cmaf.parse_init(header) == cmaf.parse_init(init)
+
+
+def test_cmaf_header_without_ftyp() -> None:
+    """Test a bare moov box gets an ftyp box."""
+    init, _ = media("hevc_aac")
+    moov = init[cmaf._boxes(init)[0].end :]
+    header = cmaf.cmaf_header(moov)
+    assert header == box(b"ftyp", b"iso6", bytes(4), b"iso6", b"cmfc") + moov
+
+
+def test_names() -> None:
+    """Test the object names of a rendition."""
+    assert cmaf.segment_name(0) == "segment_1001.m4s"
+    assert cmaf.segment_name(9) == "segment_1010.m4s"
+    assert cmaf.init_name("high") == "high.init"

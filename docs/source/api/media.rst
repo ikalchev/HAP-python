@@ -61,6 +61,53 @@ HKSV recording
 .. autoclass:: pyhap.media.mpegts.MpegTsMuxer
    :members:
 
+Clip packaging
+==============
+
+.. automodule:: pyhap.media.cmaf
+   :no-members:
+
+.. autofunction:: pyhap.media.cmaf.content_key
+
+.. autoclass:: pyhap.media.cmaf.ContentKey
+   :members:
+
+.. autofunction:: pyhap.media.cmaf.seal
+
+.. autofunction:: pyhap.media.cmaf.unseal
+
+.. autofunction:: pyhap.media.cmaf.seal_text
+
+.. autofunction:: pyhap.media.cmaf.unseal_text
+
+.. autofunction:: pyhap.media.cmaf.start_time_text
+
+.. autoclass:: pyhap.media.cmaf.Rendition
+   :members:
+
+.. autofunction:: pyhap.media.cmaf.multivariant_playlist
+
+.. autofunction:: pyhap.media.cmaf.media_playlist
+
+.. autofunction:: pyhap.media.cmaf.segment_name
+
+.. autofunction:: pyhap.media.cmaf.init_name
+
+.. autofunction:: pyhap.media.cmaf.parse_init
+
+.. autoclass:: pyhap.media.cmaf.InitInfo
+   :members:
+
+.. autoclass:: pyhap.media.cmaf.TrackInfo
+   :members:
+
+.. autofunction:: pyhap.media.cmaf.cmaf_header
+
+.. autofunction:: pyhap.media.cmaf.parse_fragment
+
+.. autoclass:: pyhap.media.cmaf.FragmentInfo
+   :members:
+
 WebRTC
 ======
 
@@ -142,4 +189,7 @@ Errors
    :members:
 
 .. autoclass:: pyhap.media.sframe.SFrameError
+   :members:
+
+.. autoclass:: pyhap.media.cmaf.CmafError
    :members:
