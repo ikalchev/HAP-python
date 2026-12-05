@@ -128,3 +128,25 @@ result files and flamegraphs as artifacts.
   but not physical network latency.
 - This is not an extremely precise bench since there is no CPU isolation, etc.
   but is good enough for now.
+
+## Direct-call scripts (`benchmarks/direct/`)
+
+Small scripts that call the driver's request handlers directly (no sockets,
+no mDNS), so the *same script* runs against any checkout - base or head -
+by pointing `PYTHONPATH` at it. They cover the hot paths a controller hits
+(`GET /accessories`, `GET /characteristics`, `PUT /characteristics`) on a
+bridge of lightbulbs with one legacy `setter_callback` per light, plus
+OK/BUG repros for the read/store-back and refused-write/restore races.
+
+```sh
+# compare this checkout against a base ref (temp worktree, side-by-side table)
+python benchmarks/direct/compare_refs.py --base dev --lights 150 --races
+
+# or run a single script against any checkout
+PYTHONPATH=/path/to/HAP-python:benchmarks/direct python benchmarks/direct/v04_perf.py 150 --count
+```
+
+`v01`/`v03` print `OK`/`BUG` per case and run on base and head; `v02` needs
+delegates (head only); `v04` is the timing script (add `--count` for tasks
+created per request). `compare_refs.py` automates the base-vs-head runs and
+prints the perf table plus the race verdicts.
