@@ -1542,7 +1542,12 @@ async def test_write_with_inline_calls_skips_the_wait(
         query, WRITER, ASYNC_TIMEOUT
     )
 
-    spy.assert_not_called()
+    if hasattr(asyncio, "eager_task_factory"):
+        # 3.12+: the inline call settled eagerly, no wait. 3.11: every call
+        # is a scheduled task, so the wait happens.
+        spy.assert_not_called()
+    else:
+        spy.assert_called()
     assert result is None  # a write without a write response answers nothing
     assert char.value == 7
 
@@ -1597,6 +1602,9 @@ async def test_read_with_an_inline_call_skips_the_wait(
         [char_id], WRITER, ASYNC_TIMEOUT
     )
 
-    spy.assert_not_called()
+    if hasattr(asyncio, "eager_task_factory"):
+        spy.assert_not_called()
+    else:
+        spy.assert_called()  # 3.11: the read is a scheduled task, waited for
     assert _read_of(result, acc, char)[HAP_REPR_VALUE] == 11
     assert char.value == 11
