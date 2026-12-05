@@ -2096,8 +2096,12 @@ class AccessoryDriver:
         with a late-result retriever attached. When the wait itself is
         cancelled, every task is cancelled the same way - or settled with
         ``on_cancel`` when it is already done - and the CancelledError
-        re-raised.
+        re-raised. When every call has already settled - an eager start that
+        never suspended - the wait is skipped: there is nothing to wait for,
+        no loop round-trip to pay, and nothing left to cancel.
         """
+        if all(task.done() for task in tasks):
+            return set(tasks), set()
         try:
             done, not_done = await asyncio.wait(
                 tasks, timeout=self._remaining(deadline)

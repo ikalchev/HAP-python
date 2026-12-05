@@ -1518,3 +1518,93 @@ async def test_async_get_accessories_answers_fresh_values(
     assert rep[HAP_REPR_VALUE] == 11
     assert char.value == 11
     assert len(delegate.calls) == 1
+
+
+async def test_write_with_inline_calls_skips_the_wait(
+    driver: AccessoryDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A write whose delegate calls all settle inline never waits on the loop."""
+    acc, _, (char,) = _add_service_with_chars(driver)
+    char.delegate = _CharDelegate(answer=1)
+    query = {
+        HAP_REPR_CHARS: [
+            {
+                HAP_REPR_AID: acc.aid,
+                HAP_REPR_IID: acc.iid_manager.get_iid(char),
+                HAP_REPR_VALUE: 7,
+            }
+        ]
+    }
+    spy = MagicMock(wraps=asyncio.wait)
+    monkeypatch.setattr(asyncio, "wait", spy)
+
+    result = await driver._set_characteristics_for_controller(
+        query, WRITER, ASYNC_TIMEOUT
+    )
+
+    if hasattr(asyncio, "eager_task_factory"):
+        # 3.12+: the inline call settled eagerly, no wait. 3.11: every call
+        # is a scheduled task, so the wait happens.
+        spy.assert_not_called()
+    else:
+        spy.assert_called()
+    assert result is None  # a write without a write response answers nothing
+    assert char.value == 7
+
+
+async def test_write_with_a_suspending_call_still_waits(
+    driver: AccessoryDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A delegate call that suspends is still waited for, like before."""
+    acc, _, (char,) = _add_service_with_chars(driver)
+    release = asyncio.Event()
+    delegate = _CharDelegate(answer=1, release=release)
+    char.delegate = delegate
+    query = {
+        HAP_REPR_CHARS: [
+            {
+                HAP_REPR_AID: acc.aid,
+                HAP_REPR_IID: acc.iid_manager.get_iid(char),
+                HAP_REPR_VALUE: 7,
+            }
+        ]
+    }
+    spy = MagicMock(wraps=asyncio.wait)
+    monkeypatch.setattr(asyncio, "wait", spy)
+
+    write = asyncio.ensure_future(
+        driver._set_characteristics_for_controller(query, WRITER, ASYNC_TIMEOUT)
+    )
+    for _ in range(100):
+        if delegate.calls:
+            break
+        await asyncio.sleep(0)
+    release.set()
+    result = await write
+
+    spy.assert_called()
+    assert result is None
+    assert char.value == 7
+
+
+async def test_read_with_an_inline_call_skips_the_wait(
+    driver: AccessoryDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read whose delegate settles inline never waits on the loop."""
+    acc, _, (char,) = _add_service_with_chars(driver)
+    char.set_value(3)
+    char.delegate = _GetDelegate(answer=11)
+    char_id = f"{acc.aid}.{acc.iid_manager.get_iid(char)}"
+    spy = MagicMock(wraps=asyncio.wait)
+    monkeypatch.setattr(asyncio, "wait", spy)
+
+    result = await driver._get_characteristics_for_controller(
+        [char_id], WRITER, ASYNC_TIMEOUT
+    )
+
+    if hasattr(asyncio, "eager_task_factory"):
+        spy.assert_not_called()
+    else:
+        spy.assert_called()  # 3.11: the read is a scheduled task, waited for
+    assert _read_of(result, acc, char)[HAP_REPR_VALUE] == 11
+    assert char.value == 11
