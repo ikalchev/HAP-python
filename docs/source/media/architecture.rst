@@ -205,6 +205,9 @@ The modules
    * - :mod:`pyhap.media.clip_buffer`
      - ``ClipBuffer``: the fragments of a recording and the clips a hub
        cuts from them
+   * - :mod:`pyhap.media.clip_upload`
+     - ``ClipUploader``: packages, seals and uploads the clips, one session
+       of at most five minutes each
    * - :mod:`pyhap.media.worker`
      - ``MediaWorker``: the loop the sources run on
    * - :mod:`pyhap.media._worker`

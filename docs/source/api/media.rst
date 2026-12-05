@@ -164,6 +164,30 @@ Clip buffer
 
 .. autodata:: pyhap.media.clip_buffer.TOLERANCE
 
+Clip uploader
+=============
+
+.. automodule:: pyhap.media.clip_upload
+   :no-members:
+
+.. autoclass:: pyhap.media.clip_upload.ClipUploader
+   :members:
+
+.. autoclass:: pyhap.media.clip_upload.ClipSink
+   :members:
+
+.. autodata:: pyhap.media.clip_upload.MAX_CLIP_SECONDS
+
+.. autodata:: pyhap.media.clip_upload.CLOSE_TIMEOUT
+
+.. autodata:: pyhap.media.clip_upload.MIN_TARGET_DURATION
+
+.. autodata:: pyhap.media.clip_upload.PEAK_HEADROOM
+
+.. autodata:: pyhap.media.clip_upload.RENDITION
+
+.. autodata:: pyhap.media.clip_upload.UPLOAD_ERROR
+
 Clip upload
 ===========
 
@@ -178,6 +202,8 @@ Clip upload
    :members:
 
 .. autofunction:: pyhap.media.ingest.user_agent
+
+.. autofunction:: pyhap.media.ingest.require_http2
 
 .. autodata:: pyhap.media.ingest.MAX_RETRIES
 

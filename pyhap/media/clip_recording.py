@@ -28,7 +28,10 @@ and hands out each clip as an iterator over its fragments::
 
     buffer = BufferController(camera, ClipBufferDelegate(recording.clips, on_clip))
 
-Nothing here uploads a clip.
+Nothing here uploads a clip:
+:meth:`ClipUploader.upload <pyhap.media.clip_upload.ClipUploader.upload>`
+is an ``on_clip`` that does, and the ``upload`` of the camera's
+``recording`` option wires all of it.
 
 Observed with home hubs on tvOS 27: a hub takes H.265 over the data stream
 if the sample entry is ``hvc1``, and counts the time of a fragment from the

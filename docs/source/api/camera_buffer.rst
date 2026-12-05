@@ -12,15 +12,18 @@ its own clips through them, and tells it what to upload.
    HomeKit Secure Video 17.99 is a Developer Preview: this API is
    experimental and may change.
 
-No option of :class:`~pyhap.camera.Camera` adds these services yet. A
+The ``upload`` of the ``recording`` option of :class:`~pyhap.camera.Camera`
+adds these services and uploads the clips, see :ref:`media-clip-recording`.
+It builds what a camera can also build by hand: a
 :class:`~pyhap.camera_buffer.BufferController` built on a camera before the
-camera is added to its driver adds them, keeps what the hub provisions and
-calls a :class:`~pyhap.camera_buffer.BufferDelegate` with the hub's verdicts
-and upload commands. The upload itself is the delegate's job.
+camera is added to its driver adds the services, keeps what the hub
+provisions and calls a :class:`~pyhap.camera_buffer.BufferDelegate` with the
+hub's verdicts and upload commands. The upload itself is the delegate's job.
 :class:`~pyhap.media.clip_recording.ClipBufferDelegate` is a delegate that
-turns the commands into clips of the camera's recordings, see
-:ref:`media-clip-recording`; it hands each clip to your code and uploads
-nothing.
+turns the commands into clips of the camera's recordings and hands each
+clip to a function, and
+:meth:`ClipUploader.upload <pyhap.media.clip_upload.ClipUploader.upload>`
+is the function that uploads it.
 
 .. code-block:: python
 
@@ -54,6 +57,8 @@ Controller and delegate
 .. autodata:: pyhap.camera_buffer.RENEWAL_WINDOW
 
 .. autodata:: pyhap.camera_buffer.MAX_EVENTS
+
+.. autodata:: pyhap.camera_buffer.CUT_TOLERANCE
 
 Values a hub writes
 ===================

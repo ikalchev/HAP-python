@@ -161,6 +161,14 @@ def _httpx() -> Any:
     return httpx
 
 
+def require_http2() -> None:
+    """Make sure clips can be uploaded.
+
+    :raises ImportError: If the ``Recording`` extra is not installed.
+    """
+    _httpx()
+
+
 def _prepare(
     client_key: ec.EllipticCurvePrivateKey,
     certificates: Sequence[bytes],

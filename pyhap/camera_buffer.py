@@ -59,6 +59,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CAMERA_KEY_SIZE",
+    "CUT_TOLERANCE",
     "MAX_EVENTS",
     "RENEWAL_WINDOW",
     "STATE_KEY",
@@ -102,6 +103,10 @@ RENEWAL_WINDOW = dt.timedelta(days=7)
 MAX_EVENTS = 256
 # Upload sessions remembered to answer a repeated or late command.
 MAX_UPLOAD_SESSIONS = 64
+# A hub adds up the lengths of the fragments itself, so its times are off by
+# a rounding error. A time this close to where the camera cut a clip, in
+# 64-bit NTP time, counts as the cut: a quarter of a second.
+CUT_TOLERANCE = 1 << 30
 # Longest nonce a certificate request write may carry. Hubs send 32 bytes.
 _MAX_NONCE_SIZE = 255
 # The certificate is checked again at least this often, in seconds.
@@ -508,6 +513,10 @@ class BufferUpload:
     timestamps on the clock of the recording the hub pulled: the clip is
     the run of whole fragments between them. ``credentials`` are the ones
     held when the clip started.
+
+    ``continues`` is set for a clip the camera began itself, see
+    :meth:`BufferController.continue_upload`: the clip it carries on. Such a
+    clip has the session ID and the credentials of the one it continues.
     """
 
     session_id: bytes
@@ -516,6 +525,7 @@ class BufferUpload:
     credentials: UploadCredentials
     stop: int | None = None
     stop_action: BufferStopAction | int | None = None
+    continues: BufferUpload | None = None
 
 
 class BufferDelegate(Protocol):
@@ -636,7 +646,13 @@ class BufferController:
             )
         self._common_name = str(common_name)
         self._provisioned = _Provisioned()
+        # The clip that answers for each Session ID of the hub, the newest
+        # one where the camera cut a clip and carried on.
         self._uploads: dict[bytes, BufferUpload] = {}
+        # The clip each Session ID began with: its Start made or joined it.
+        self._named: dict[bytes, BufferUpload] = {}
+        # Clips the camera carried on by itself that no hub session joined.
+        self._continued: list[BufferUpload] = []
         self._motion = False
         self._renewal_timer: asyncio.TimerHandle | None = None
         self._closed = False
@@ -734,6 +750,8 @@ class BufferController:
         """
         self._provisioned = self._load()
         self._uploads.clear()
+        self._named.clear()
+        self._continued.clear()
         self._show(notify=False)
         self._arm_renewal_check()
 
@@ -744,6 +762,8 @@ class BufferController:
         """
         self._provisioned = _Provisioned()
         self._uploads.clear()
+        self._named.clear()
+        self._continued.clear()
         self._motion = False
         if self.camera.aid is not None:
             self.camera.driver.accessory_state(self.camera.aid).pop(STATE_KEY, None)
@@ -781,6 +801,67 @@ class BufferController:
         held.next_session = number + 1
         self._save()
         return number
+
+    def continue_upload(self, upload: BufferUpload, start: int) -> BufferUpload:
+        """Carry a clip on in a new one, for a camera that cut it itself.
+
+        A camera ends a clip that grows too long and uploads what follows
+        as a new clip. This takes the new clip's session number and returns
+        its upload, which has the Session ID and the credentials of
+        ``upload``. From then on the hub's commands treat the two as one
+        run:
+
+        * A Stop for the hub's session whose time lies after ``start`` ends
+          the new clip. One at or before ``start`` changes nothing, that
+          part is complete. A Stop the hub wrote before the cut is the new
+          clip's too.
+        * A hub cuts a long recording too: it writes Stop for the running
+          clip and Start under a new Session ID at the same instant. Such a
+          Start at or after ``start`` does not begin another clip while the
+          new one has no Stop. It joins the new one and is answered its
+          Clip ID, and the Stop for that Session ID ends it.
+
+        Report the end of the new clip with :meth:`session_stopped` or
+        :meth:`session_failed`: a clip that has ended is not joined.
+
+        :param upload: The clip that was cut.
+        :param start: The 64-bit NTP timestamp the new clip begins at.
+        """
+        follow = BufferUpload(
+            upload.session_id,
+            self.next_session_number(),
+            start,
+            upload.credentials,
+            stop=upload.stop,
+            stop_action=upload.stop_action,
+            continues=upload,
+        )
+        for session_id, known in self._uploads.items():
+            if known is upload:
+                self._uploads[session_id] = follow
+        if upload in self._continued:
+            self._continued.remove(upload)
+        self._continued.append(follow)
+        del self._continued[:-MAX_UPLOAD_SESSIONS]
+        return follow
+
+    def _join(self, start: int | None) -> BufferUpload | None:
+        """The clip the camera carried on that a Start at ``start`` is for."""
+        for follow in reversed(self._continued):
+            if follow.stop is not None or follow.stop_action is not None:
+                continue
+            if (
+                start is None
+                or follow.start is None
+                or start >= follow.start - CUT_TOLERANCE
+            ):
+                self._continued.remove(follow)
+                return follow
+        return None
+
+    def _ended(self, number: int) -> None:
+        """Session ``number`` is over: no Start joins it anymore."""
+        self._continued = [u for u in self._continued if u.number != number]
 
     def _stored(self) -> dict[str, Any]:
         """The stored state to read, empty if there is none."""
@@ -1043,6 +1124,15 @@ class BufferController:
         if (known := self._uploads.get(command.session_id)) is not None:
             # A repeated Start is the clip that runs already.
             return to_base64_str(encode_clip_id(known.number))
+        if (
+            command.command == BufferUploadCommandType.START
+            and (joined := self._join(command.start)) is not None
+        ):
+            # The hub's own cut of a clip the camera has cut already.
+            self._uploads[command.session_id] = joined
+            self._named[command.session_id] = joined
+            self._trim_uploads()
+            return to_base64_str(encode_clip_id(joined.number))
         credentials = self.credentials
         if self.delegate is None or credentials is None:
             if credentials is None:
@@ -1057,31 +1147,53 @@ class BufferController:
             upload.stop_action = command.stop_action
         # Known before the hook runs, a repeated Start must not start it twice.
         self._uploads[command.session_id] = upload
+        self._named[command.session_id] = upload
         try:
             await self._hook(self.delegate.handle_upload_start(upload))
         except Exception as err:
-            if self._uploads.get(command.session_id) is upload:
+            if self._named.get(command.session_id) is upload:
                 del self._uploads[command.session_id]
+                del self._named[command.session_id]
             if isinstance(err, HapStatusError):
                 raise
             logger.warning("The buffer delegate failed an upload", exc_info=True)
             raise HapStatusError(
                 HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE
             ) from None
+        self._trim_uploads()
+        return to_base64_str(encode_clip_id(number))
+
+    def _trim_uploads(self) -> None:
         for session_id in list(self._uploads)[:-MAX_UPLOAD_SESSIONS]:
             del self._uploads[session_id]
-        return to_base64_str(encode_clip_id(number))
+            self._named.pop(session_id, None)
 
     async def _stop_upload(self, command: BufferUploadCommand) -> int:
         """Stop a clip and return its Clip ID, 0 for a clip not known."""
         upload = self._uploads.get(command.session_id)
         if upload is None or self.delegate is None:
             return 0
+        if command.stop is not None:
+            # Where the camera cut the clip, the Stop is for the part its
+            # time lies in. A part before the newest one is complete.
+            newest = upload
+            named = self._named.get(command.session_id)
+            while (
+                upload is not named
+                and upload.continues is not None
+                and upload.start is not None
+                and command.stop <= upload.start + CUT_TOLERANCE
+            ):
+                upload = upload.continues
+            if upload is not newest:
+                return upload.number
         if upload.stop_action is not None or upload.stop is not None:
             # A repeated Stop changes nothing.
             return upload.number
         upload.stop = command.stop
         upload.stop_action = command.stop_action
+        if upload in self._continued:
+            self._continued.remove(upload)
         try:
             await self._hook(self.delegate.handle_upload_stop(upload))
         except Exception:
@@ -1110,12 +1222,14 @@ class BufferController:
 
     def session_stopped(self, number: int) -> None:
         """Queue the event that the upload of session ``number`` is complete."""
+        self._ended(number)
         self._push_event(BufferEventType.SESSION_STOP, session=number)
 
     def session_failed(self, number: int, error: int) -> None:
         """Queue the event that session ``number`` failed with ``error``."""
         if not 0 <= error <= 255:
             raise ValueError("The error code must fit one byte")
+        self._ended(number)
         self._push_event(BufferEventType.SESSION_ERROR, session=number, error=error)
 
     def _push_event(

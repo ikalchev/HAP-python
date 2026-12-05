@@ -127,7 +127,8 @@ before the motion event:
 The channel comes from the same provider as the live sessions, so a channel
 that is also watched live is pulled once. Observed with iOS and tvOS 27: hubs
 do not upload the HDS recordings of a camera that also has ``multi_tier``,
-so they never appear in the Home app. Use recording on cameras without it.
+so they never appear in the Home app. Use recording on cameras without it,
+or let the camera upload its clips itself, see below.
 
 .. _media-clip-recording:
 
@@ -136,8 +137,7 @@ Recordings of a camera that uploads its clips
 
 .. note::
    HomeKit Secure Video 17.99 is a Developer Preview: this API is
-   experimental and may change. Nothing in HAP-python uploads a clip yet,
-   and no option of :class:`~pyhap.camera.Camera` sets this up.
+   experimental and may change.
 
 A camera with the Camera Buffer Management service (see
 :doc:`/api/camera_buffer`) uploads its clips itself, in H.265. It still
@@ -149,20 +149,29 @@ recordings from one channel:
 
 .. code-block:: python
 
-    from pyhap.camera_buffer import BufferController
-    from pyhap.media.clip_recording import (
-        ClipBufferDelegate,
-        ClipRecordingMediaDelegate,
-    )
+    from pyhap.media.clip_recording import ClipRecordingMediaDelegate
 
     recording = ClipRecordingMediaDelegate(provider, tier, prebuffer_ms=4000)
-    camera = Camera({..., "recording": {"delegate": recording}}, driver, "Camera")
+    camera = Camera({..., "recording": {"upload": recording}}, driver, "Camera")
 
-    def on_clip(upload, clip):
-        # start a task: clip.init, then "async for fragment in clip"
-        ...
+``upload`` takes the place of ``delegate`` in the ``recording`` option. The
+camera records with the delegate, adds the Camera Buffer Management, Camera
+Key Management and Camera Client Certificate Management services after its
+other services, and uploads each clip a hub commands with a
+:class:`~pyhap.media.clip_upload.ClipUploader`: sealed under the Camera Key,
+to the publishing point the hub provisioned, while the hub still pulls the
+recording. This needs the ``Recording`` extra, without it the camera raises
+``ImportError`` when it is built.
 
-    buffer = BufferController(camera, ClipBufferDelegate(recording.clips, on_clip))
+* A clip whose upload fails is dropped and reported to the hub as a failed
+  session, with a warning in the log. Nothing is kept or sent again later.
+* A clip holds at most five minutes. The camera ends a longer one itself
+  and carries on at once in a new clip. A hub cuts a recording at the same
+  length; its Start then joins the clip the camera has begun.
+* Stopping the camera ends the clips on their way with the fragments
+  already sent: each gets its closing playlist, so it stays in the Home app
+  at that length. Removing the last pairing drops the uploads and what the
+  hub provisioned.
 
 It differs from the H.264 recording above:
 
@@ -190,6 +199,22 @@ holds the start time to the one that ends at the stop time. The hub's stop
 can come after the recording has ended, so a clip holds its newest fragment
 back until the next one arrives or the stop is known. The hub's verdicts
 are noted on the fragments and change no clip.
+
+To do something else with the clips, give the recording as ``delegate``
+and build the controller yourself:
+
+.. code-block:: python
+
+    from pyhap.camera_buffer import BufferController
+    from pyhap.media.clip_recording import ClipBufferDelegate
+
+    camera = Camera({..., "recording": {"delegate": recording}}, driver, "Camera")
+
+    def on_clip(upload, clip):
+        # start a task: clip.init, then "async for fragment in clip"
+        ...
+
+    buffer = BufferController(camera, ClipBufferDelegate(recording.clips, on_clip))
 
 :attr:`~pyhap.camera.Camera.recording_active` and
 :attr:`~pyhap.camera.Camera.recording_audio_active` tell whether the hub turned

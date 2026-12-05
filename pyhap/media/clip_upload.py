@@ -1,0 +1,547 @@
+"""Upload of the clips a home hub tells a camera to keep.
+
+A camera with the Camera Buffer Management service sends each recording to
+a home hub, and the hub answers with the clips to upload, see
+:mod:`pyhap.camera_buffer`. :class:`ClipUploader` uploads them: it takes
+each clip :class:`~pyhap.media.clip_recording.ClipBufferDelegate` hands out,
+packages its fragments with :mod:`pyhap.media.cmaf`, seals them under the
+Camera Key and sends them to the publishing point with
+:class:`~pyhap.media.ingest.IngestClient`, while the hub still pulls the
+recording::
+
+    recording = ClipRecordingMediaDelegate(provider, tier, prebuffer_ms=4000)
+    camera = Camera({..., "recording": {"delegate": recording}}, driver, "Camera")
+    buffer = BufferController(camera)
+    uploader = ClipUploader(buffer, user_agent=user_agent(...))
+    buffer.delegate = ClipBufferDelegate(recording.clips, uploader.upload)
+
+The ``upload`` key of the camera's ``recording`` option does this wiring.
+
+A clip goes out as one session: the multivariant playlist, the opening
+media playlist and the sealed initialization segment as soon as its first
+fragment is there, then each sealed fragment as it arrives, and the closing
+media playlist once the hub stopped the clip. Nothing is sent unsealed, and
+nothing is kept: a clip whose upload fails is dropped and reported to the
+controller as a failed session.
+
+A clip that is on its way when the uploader closes, e.g. as the camera is
+stopped, ends there: its closing playlist names the fragments the
+publishing point holds. Observed with the Home app on macOS 27: without it
+the clip is listed with a length of 0:00.
+
+A session holds at most :data:`MAX_CLIP_SECONDS`. The uploader ends a clip
+where its next fragment would end later than that after the clip's start
+and carries the recording on at once in a new clip, under a new session
+number it takes from the controller, see
+:meth:`~pyhap.camera_buffer.BufferController.continue_upload`.
+
+Observed with home hubs on tvOS 27: clips sent this way, of fragments about
+5 s long under a target duration of 6, appear in the Home app. The order of
+the objects and the longest clip follow the HAP-NodeJS write-up of the
+protocol (``guides/HKSV3Protocol.md``).
+
+Needs the ``Recording`` extra (``httpx`` with HTTP/2).
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncGenerator, Callable
+import contextlib
+from dataclasses import dataclass, field
+import logging
+import math
+from typing import TYPE_CHECKING, Protocol
+
+from . import cmaf, ingest
+from .clip_buffer import (
+    ENDED_NEW_RECORDING,
+    ENDED_RECORDING,
+    ENDED_STOPPED,
+    NTP_SECOND,
+)
+
+if TYPE_CHECKING:
+    import uuid
+
+    from pyhap.camera_buffer import BufferController, BufferUpload, UploadCredentials
+
+    from .clip_buffer import Clip, ClipFragment
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "CLOSE_TIMEOUT",
+    "MAX_CLIP_SECONDS",
+    "MIN_TARGET_DURATION",
+    "PEAK_HEADROOM",
+    "RENDITION",
+    "UPLOAD_ERROR",
+    "ClipSink",
+    "ClipUploader",
+]
+
+# The longest clip, in seconds. A hub cuts a recording into clips of this
+# length too.
+MAX_CLIP_SECONDS = 300.0
+# The smallest target duration a media playlist states, in seconds.
+MIN_TARGET_DURATION = 6
+# The multivariant playlist goes out before the clip is recorded. It states
+# the bit rate of the clip's first fragment, and this much more as the peak.
+PEAK_HEADROOM = 1.2
+# The folder of a clip's one rendition, picture and sound together.
+RENDITION = "video"
+# The error code of the session error event for an upload that failed. No
+# hub was seen to read the event.
+UPLOAD_ERROR = 1
+# Seconds a clip gets to send its closing playlist when the uploader closes.
+CLOSE_TIMEOUT = 5.0
+
+
+# How a clip ends that holds all the hub asked for.
+_WHOLE = (ENDED_STOPPED, ENDED_RECORDING, ENDED_NEW_RECORDING)
+
+
+class ClipSink(Protocol):
+    """Where the objects of a clip go, :class:`~pyhap.media.ingest.IngestClient`."""
+
+    async def put(self, path: str, body: bytes, content_type: str) -> ingest.PutResult:
+        """Send one object below the publishing point."""
+        ...
+
+    async def close(self) -> None:
+        """Close the connection."""
+        ...
+
+
+class _UploadFailed(Exception):
+    """An object was not taken. The message has no secret."""
+
+
+@dataclass
+class _Session:
+    """One clip on its way to the publishing point."""
+
+    number: int
+    key: cmaf.ContentKey
+    # The 64-bit NTP timestamp of the first fragment.
+    start: int
+    target: int
+    durations: list[float] = field(default_factory=list)
+    started: bool = False
+    done: bool = False
+
+    @property
+    def folder(self) -> str:
+        return f"session_{self.number}"
+
+    def takes(self, fragment: ClipFragment, max_seconds: float) -> bool:
+        """Whether ``fragment`` still fits the session."""
+        if fragment.end - self.start > round(max_seconds * NTP_SECOND):
+            return False
+        # The closing playlist states the target of the opening one.
+        return round(fragment.duration) <= self.target
+
+
+@dataclass
+class _Run:
+    """A clip being uploaded, the sessions it is cut into one after another."""
+
+    upload: BufferUpload
+    session: _Session | None = None
+    # Whether the controller knows how the session of ``upload`` ended.
+    settled: bool = False
+
+
+@dataclass
+class _Lease:
+    """The connection of one set of credentials and the clips that use it."""
+
+    credentials: UploadCredentials
+    sink: ClipSink
+    users: int = 0
+    # Set once the credentials are gone: closed when its last clip ends.
+    void: bool = False
+
+
+class ClipUploader:
+    """Uploads the clips of a camera as the hub commands them.
+
+    :meth:`upload` takes a clip and returns at once, the upload runs in a
+    task of its own. Give it to a
+    :class:`~pyhap.media.clip_recording.ClipBufferDelegate` as ``on_clip``.
+    The uploader tells ``controller`` when a session started, is complete
+    or failed, and takes the session number of a clip it had to cut from
+    it.
+
+    One connection per set of credentials is kept and used by every clip
+    that runs.
+
+    :param controller: The camera's buffer controller.
+    :param user_agent: The ``User-Agent`` of the uploads, see
+        :func:`~pyhap.media.ingest.user_agent`, or a function returning it,
+        asked for each new connection.
+    :param sensor_id: The sensor the clips come from, stated in their
+        multivariant playlist. ``None`` leaves it out.
+    :param max_clip_seconds: The longest clip.
+    :param sink_factory: Makes the connection for a set of credentials and
+        a ``User-Agent``, by default an
+        :class:`~pyhap.media.ingest.IngestClient`.
+    :raises ImportError: With the default connection, if the ``Recording``
+        extra is not installed.
+    """
+
+    def __init__(
+        self,
+        controller: BufferController,
+        *,
+        user_agent: str | Callable[[], str],
+        sensor_id: uuid.UUID | None = None,
+        max_clip_seconds: float = MAX_CLIP_SECONDS,
+        sink_factory: Callable[[UploadCredentials, str], ClipSink] | None = None,
+    ) -> None:
+        if max_clip_seconds <= 0:
+            raise ValueError("A clip needs a length")
+        if sink_factory is None:
+            ingest.require_http2()
+            sink_factory = _ingest_client
+        self.controller = controller
+        self.sensor_id = sensor_id
+        self.max_clip_seconds = max_clip_seconds
+        self._user_agent = user_agent
+        self._sink_factory = sink_factory
+        self._runs: dict[asyncio.Task[None], _Run] = {}
+        self._leases: list[_Lease] = []
+        self._closing: set[asyncio.Task[None]] = set()
+        self._closed = False
+
+    @property
+    def running(self) -> int:
+        """The number of clips being uploaded."""
+        return len(self._runs)
+
+    def upload(self, upload: BufferUpload, clip: Clip) -> None:
+        """Start uploading ``clip``. Must be called in the event loop.
+
+        :param upload: The hub's command, with the session number and the
+            credentials of the clip.
+        :param clip: The clip. The uploader reads it to its end and closes
+            it.
+        :raises RuntimeError: The uploader is closed.
+        """
+        if self._closed:
+            raise RuntimeError("The clip uploader is closed")
+        run = _Run(upload)
+        task = asyncio.get_running_loop().create_task(self._upload(run, clip))
+        self._runs[task] = run
+        task.add_done_callback(self._done)
+
+    def abort(self) -> None:
+        """Drop the clips being uploaded without a word to the controller.
+
+        For a camera that lost its last pairing: the credentials are void
+        and the controller has forgotten its sessions. The uploader stays
+        usable.
+        """
+        for task in self._runs:
+            task.cancel()
+        for lease in self._leases:
+            lease.void = True
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        closing = loop.create_task(self._drop_idle())
+        self._closing.add(closing)
+        closing.add_done_callback(self._closing.discard)
+
+    async def close(self) -> None:
+        """End the uploads and close the connections, e.g. on shutdown.
+
+        A session that was started ends with the fragments the publishing
+        point holds: its closing playlist is sent, for at most
+        :data:`CLOSE_TIMEOUT` seconds, and the session is complete. If it
+        holds no fragment or the playlist is not taken, the session is
+        reported as failed. The uploader takes no clip afterwards.
+        """
+        self._closed = True
+        tasks = list(self._runs)
+        for task in tasks:
+            task.cancel()
+        tasks += self._closing
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        leases, self._leases = self._leases, []
+        for lease in leases:
+            await _close(lease.sink)
+
+    def _done(self, task: asyncio.Task[None]) -> None:
+        self._runs.pop(task, None)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.error("The upload of a clip crashed", exc_info=error)
+
+    # --- Connections -----------------------------------------------------------
+
+    def _acquire(self, credentials: UploadCredentials) -> _Lease:
+        """The connection for a clip under ``credentials``."""
+        lease = next(
+            (
+                held
+                for held in self._leases
+                if held.credentials == credentials and not held.void
+            ),
+            None,
+        )
+        if lease is None:
+            agent = self._user_agent
+            lease = _Lease(
+                credentials,
+                self._sink_factory(
+                    credentials, agent if isinstance(agent, str) else agent()
+                ),
+            )
+        else:
+            self._leases.remove(lease)
+        # The newest credentials last.
+        self._leases.append(lease)
+        lease.users += 1
+        return lease
+
+    async def _drop_idle(self) -> None:
+        """Close the connections of credentials the hub has replaced."""
+        newest = self._leases[-1] if self._leases else None
+        idle = [
+            lease
+            for lease in self._leases
+            if lease.users <= 0 and (lease.void or lease is not newest)
+        ]
+        # All gone from the list before the first wait: this runs for
+        # several clips at once.
+        for lease in idle:
+            self._leases.remove(lease)
+        for lease in idle:
+            await _close(lease.sink)
+
+    # --- One clip ----------------------------------------------------------------
+
+    async def _upload(self, run: _Run, clip: Clip) -> None:
+        """Send the clip, cut into sessions where it grows too long."""
+        credentials = run.upload.credentials
+        lease: _Lease | None = None
+        try:
+            lease = self._acquire(credentials)
+            await self._drop_idle()
+            key = cmaf.content_key(credentials.camera_key, credentials.key_number)
+            async with contextlib.aclosing(aiter(clip)) as fragments:
+                await self._sessions(run, clip, fragments, lease.sink, key)
+            if not run.settled:
+                # Nothing to send: the hub named fragments that are gone.
+                logger.info(
+                    "Clip %d has no fragment: %s", run.upload.number, clip.reason
+                )
+                self._report_failed(run.upload.number)
+        except asyncio.CancelledError:
+            if self._closed and lease is not None:
+                await self._end_early(lease.sink, run)
+            raise
+        except Exception as err:  # noqa: BLE001
+            self._failed(run, err)
+        finally:
+            clip.close()
+            if lease is not None:
+                lease.users -= 1
+                # Cancelled or not, a connection nobody needs is closed.
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.shield(self._drop_idle())
+
+    async def _sessions(
+        self,
+        run: _Run,
+        clip: Clip,
+        fragments: AsyncGenerator[ClipFragment, None],
+        sink: ClipSink,
+        key: cmaf.ContentKey,
+    ) -> None:
+        init: cmaf.InitInfo | None = None
+        async for fragment in fragments:
+            session = run.session
+            if session is not None and not session.takes(
+                fragment, self.max_clip_seconds
+            ):
+                await self._finish(sink, run)
+                run.upload = self.controller.continue_upload(run.upload, fragment.start)
+                run.settled = False
+                logger.info(
+                    "Clip %d carries on as clip %d", session.number, run.upload.number
+                )
+            if run.session is None:
+                if init is None:
+                    init = cmaf.parse_init(clip.init)
+                run.session = _Session(
+                    run.upload.number,
+                    key,
+                    fragment.start,
+                    max(MIN_TARGET_DURATION, math.ceil(fragment.duration)),
+                )
+                await self._open(sink, run.session, init, clip.init, fragment)
+            session = run.session
+            await self._put(
+                sink,
+                session,
+                f"{RENDITION}/{cmaf.segment_name(len(session.durations))}",
+                cmaf.seal(key, fragment.data),
+                cmaf.SEGMENT_CONTENT_TYPE,
+            )
+            session.durations.append(fragment.duration)
+        if run.session is not None:
+            await self._finish(sink, run)
+        if clip.reason not in _WHOLE:
+            logger.warning("Clip %d ended early: %s", run.upload.number, clip.reason)
+
+    async def _open(
+        self,
+        sink: ClipSink,
+        session: _Session,
+        init: cmaf.InitInfo,
+        init_segment: bytes,
+        first: ClipFragment,
+    ) -> None:
+        """Send what a session starts with and tell the controller."""
+        rate = math.ceil(len(first.data) * 8 / max(first.duration, 0.001))
+        rendition = cmaf.Rendition(
+            RENDITION,
+            init.codecs,
+            math.ceil(rate * PEAK_HEADROOM),
+            rate,
+            init.video.width,
+            init.video.height,
+        )
+        key = session.key
+        playlist = cmaf.multivariant_playlist(
+            [rendition], key, cmaf.unix_time(session.start), self.sensor_id
+        )
+        await self._put(
+            sink,
+            session,
+            cmaf.PLAYLIST_NAME,
+            playlist.encode(),
+            cmaf.PLAYLIST_CONTENT_TYPE,
+        )
+        await self._put(
+            sink,
+            session,
+            f"{RENDITION}/{cmaf.PLAYLIST_NAME}",
+            cmaf.media_playlist(RENDITION, key, session.target).encode(),
+            cmaf.PLAYLIST_CONTENT_TYPE,
+        )
+        await self._put(
+            sink,
+            session,
+            f"{RENDITION}/{cmaf.init_name(RENDITION)}",
+            cmaf.seal(key, cmaf.cmaf_header(init_segment)),
+            cmaf.INIT_CONTENT_TYPE,
+        )
+        session.started = True
+        self.controller.session_started(session.number)
+
+    async def _finish(self, sink: ClipSink, run: _Run) -> None:
+        """Send the closing playlist of the run's session, tell the controller."""
+        session = run.session
+        assert session is not None  # noqa: S101
+        playlist = cmaf.media_playlist(
+            RENDITION, session.key, session.target, session.durations
+        )
+        await self._put(
+            sink,
+            session,
+            f"{RENDITION}/{cmaf.PLAYLIST_NAME}",
+            playlist.encode(),
+            cmaf.PLAYLIST_CONTENT_TYPE,
+        )
+        session.done = True
+        run.session = None
+        run.settled = True
+        self.controller.session_stopped(session.number)
+        logger.info(
+            "Clip %d uploaded: %d fragments, %.1f s",
+            session.number,
+            len(session.durations),
+            sum(session.durations),
+        )
+
+    async def _end_early(self, sink: ClipSink, run: _Run) -> None:
+        """End the run's session with the fragments sent, as the uploader closes."""
+        session = run.session
+        if session is None or not session.started or session.done:
+            return
+        if session.durations:
+            try:
+                async with asyncio.timeout(CLOSE_TIMEOUT):
+                    await self._finish(sink, run)
+            except Exception as err:  # noqa: BLE001
+                logger.warning(
+                    "Clip %d could not be closed on shutdown: %s",
+                    session.number,
+                    err if isinstance(err, _UploadFailed) else type(err).__name__,
+                )
+            else:
+                return
+        session.done = True
+        run.settled = True
+        self._report_failed(session.number)
+
+    async def _put(
+        self,
+        sink: ClipSink,
+        session: _Session,
+        path: str,
+        body: bytes,
+        content_type: str,
+    ) -> None:
+        result = await sink.put(f"{session.folder}/{path}", body, content_type)
+        if not result.ok:
+            raise _UploadFailed(
+                f"{path} ({len(body)} bytes) was answered "
+                f"{result.status or result.error}"
+            )
+
+    def _failed(self, run: _Run, err: Exception) -> None:
+        """Drop the clip and report its session as failed."""
+        number = run.upload.number
+        logger.warning(
+            "Dropping clip %d, its upload failed: %s",
+            number,
+            err,
+            # The answer to a refused object says it all.
+            exc_info=not isinstance(err, _UploadFailed),
+        )
+        if run.session is not None:
+            run.session.done = True
+        if not run.settled:
+            self._report_failed(number)
+        run.settled = True
+
+    def _report_failed(self, number: int) -> None:
+        try:
+            self.controller.session_failed(number, UPLOAD_ERROR)
+        except Exception:
+            logger.exception("Could not report the failed clip %d", number)
+
+
+def _ingest_client(credentials: UploadCredentials, user_agent: str) -> ClipSink:
+    """The connection to the publishing point of ``credentials``."""
+    return ingest.IngestClient(
+        credentials.publishing_point,
+        credentials.client_key,
+        credentials.certificate,
+        user_agent=user_agent,
+        certificate_chain=[credentials.authority] if credentials.authority else [],
+        server_authorities=list(credentials.server_authorities),
+    )
+
+
+async def _close(sink: ClipSink) -> None:
+    try:
+        await sink.close()
+    except Exception:
+        logger.debug("Closing an upload connection failed", exc_info=True)
