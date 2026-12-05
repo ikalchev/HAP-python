@@ -1,0 +1,73 @@
+name: HA homekit tests
+
+# On-demand run of the Home Assistant homekit integration tests against a
+# given branch/SHA of HAP-python. HA core's dev environment runs the tests
+# with pyhap imported from the checkout via PYTHONPATH (instead of the
+# pinned PyPI release), plus pylibsrtp, which core does not depend on.
+# Never runs on push - the HA core dependency install is heavy.
+on:
+  workflow_dispatch:
+    inputs:
+      hap_repo:
+        description: "HAP-python repo (owner/name) to test"
+        required: false
+        default: "ikalchev/HAP-python"
+      hap_ref:
+        description: "HAP-python branch, tag or SHA to test"
+        required: true
+        default: "dev"
+      ha_ref:
+        description: "home-assistant/core ref to run the tests from"
+        required: false
+        default: "dev"
+
+permissions:
+  contents: read
+
+jobs:
+  ha-homekit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out home-assistant/core
+        uses: actions/checkout@v4
+        with:
+          repository: home-assistant/core
+          ref: ${{ inputs.ha_ref }}
+          path: core
+
+      - name: Check out HAP-python under test
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.hap_repo }}
+          ref: ${{ inputs.hap_ref }}
+          path: HAP-python
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version-file: core/.python-version
+
+      - name: Install HA core test requirements
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r core/requirements_test.txt
+          # pyhap dependency that HA core does not have itself
+          pip install pylibsrtp
+
+      - name: Run HA homekit tests against the HAP-python checkout
+        run: |
+          set +e
+          cd core
+          PYTHONPATH="$GITHUB_WORKSPACE/HAP-python" python -m pytest \
+            tests/components/homekit -n auto -q 2>&1 | tee /tmp/ha-homekit.log
+          status=${PIPESTATUS[0]}
+          set -e
+          {
+            echo "# HA homekit tests: ${{ inputs.hap_repo }}@${{ inputs.hap_ref }} on home-assistant/core@${{ inputs.ha_ref }}"
+            echo '```'
+            tail -n 40 /tmp/ha-homekit.log
+            echo '```'
+          } | tee "$GITHUB_STEP_SUMMARY"
+          exit $status
