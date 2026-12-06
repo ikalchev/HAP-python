@@ -287,6 +287,7 @@ class IngestClient:
         self._retry_delay = retry_delay
         self._context: ssl.SSLContext | None = None
         self._connection: _Connection | None = None
+        self._attempts: set[asyncio.Task[tuple[int, str | None, bool]]] = set()
         self._lock = asyncio.Lock()
         self._closed = False
 
@@ -377,6 +378,13 @@ class IngestClient:
         nothing anymore.
         """
         self._closed = True
+        # Wherever they are: connecting, or on a connection that a failed
+        # object has left behind.
+        attempts = [attempt for attempt in self._attempts if not attempt.done()]
+        for attempt in attempts:
+            attempt.cancel()
+        if attempts:
+            await asyncio.gather(*attempts, return_exceptions=True)
         async with self._lock:
             connection, self._connection = self._connection, None
         if connection is not None:
@@ -387,6 +395,29 @@ class IngestClient:
         self, url: str, body: bytes, headers: dict[str, str]
     ) -> tuple[int, str | None, bool]:
         """Send once; return the status, the error and whether that is final."""
+        # In a task of its own, which close() ends wherever it is.
+        attempt = asyncio.get_running_loop().create_task(
+            self._attempt(url, body, headers)
+        )
+        self._attempts.add(attempt)
+        attempt.add_done_callback(self._attempts.discard)
+        try:
+            return await attempt
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if (
+                self._closed
+                and attempt.cancelled()
+                and not (task is not None and task.cancelling())
+            ):
+                # Ended by close(), nobody cancelled the caller.
+                return 0, "Closed", True
+            raise
+
+    async def _attempt(
+        self, url: str, body: bytes, headers: dict[str, str]
+    ) -> tuple[int, str | None, bool]:
+        """Send once, on the connection of the moment."""
         connection = await self._connect()
         if connection is None:
             return 0, "Closed", True
@@ -455,6 +486,8 @@ class IngestClient:
                         raise IngestError(
                             "the TLS credentials cannot be loaded"
                         ) from err
+                    if self._closed:
+                        return None
                 httpx = _httpx()
                 self._connection = _Connection(
                     httpx.AsyncHTTPTransport(

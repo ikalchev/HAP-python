@@ -687,13 +687,68 @@ async def test_closed_client(pki: Pki, server: IngestServer) -> None:
 async def test_close_ends_objects_on_their_way(pki: Pki, server: IngestServer) -> None:
     """Test closing ends an object that waits for its answer."""
     server.statuses["slow"] = [HANG]
-    client = pki.client(server.url(), timeout=1.5, retry_delay=0.0)
+    client = pki.client(server.url())
     waiting = asyncio.ensure_future(client.put("slow.m4s", b"data", "video/mp4"))
     await wait_until(lambda: len(server.requests) == 1)
     await client.close()
-    result = await asyncio.wait_for(waiting, 1.0)
-    assert (result.status, result.ok) == (0, False)
+    assert await waiting == PutResult(0, 1, "Closed")
     assert len(server.requests) == 1
+
+
+async def test_close_ends_objects_on_a_connection_left_behind(
+    pki: Pki, server: IngestServer
+) -> None:
+    """Test closing ends an object on a connection a failed object left."""
+    server.statuses["slow"] = [HANG]
+    server.statuses["failing"] = [503, 201]
+    client = pki.client(server.url())
+    slow = asyncio.ensure_future(client.put("slow.m4s", b"s", "video/mp4"))
+    await wait_until(lambda: len(server.requests) == 1)
+    assert (await client.put("failing.m4s", b"f", "video/mp4")).attempts == 2
+    assert server.connections == 2
+    assert not slow.done()
+    await client.close()
+    assert await slow == PutResult(0, 1, "Closed")
+    await wait_until(lambda: all(t.is_closing() for t in server.transports))
+
+
+async def test_close_ends_an_object_that_is_connecting(
+    pki: Pki, server: IngestServer
+) -> None:
+    """Test nothing is sent once the client is closed."""
+    # The first object of a client, which loads the credentials first.
+    client = pki.client(server.url())
+    first = asyncio.ensure_future(client.put("first.m4s", b"x", "video/mp4"))
+    await asyncio.sleep(0)
+    await client.close()
+    assert await first == PutResult(0, 1, "Closed")
+    # An object that has the credentials and needs a new connection.
+    server.statuses["refused"] = [503]
+    client = pki.client(server.url())
+    assert (await client.put("refused.m4s", b"x", "video/mp4")).status == 503
+    held = len(server.requests)
+    late = asyncio.ensure_future(client.put("late.m4s", b"x", "video/mp4"))
+    for _ in range(2):
+        await asyncio.sleep(0)
+    await client.close()
+    assert await late == PutResult(0, 1, "Closed")
+    assert len(server.requests) == held
+    with pytest.raises(IngestError, match="closed"):
+        await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)
+
+
+async def test_cancelled_caller_is_not_taken_for_a_close(
+    pki: Pki, server: IngestServer
+) -> None:
+    """Test a put that is cancelled as the client closes stays cancelled."""
+    server.statuses["slow"] = [HANG]
+    client = pki.client(server.url())
+    waiting = asyncio.ensure_future(client.put("slow.m4s", b"data", "video/mp4"))
+    await wait_until(lambda: len(server.requests) == 1)
+    waiting.cancel()
+    await client.close()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
 
 
 async def test_credentials_that_do_not_load(
