@@ -165,9 +165,10 @@ other services, and uploads each clip a hub commands with a
 :class:`~pyhap.media.clip_upload.ClipUploader`: sealed under the Camera Key,
 to the publishing point the hub provisioned, while the hub still pulls the
 recording. This needs the ``Recording`` extra, without it the camera raises
-``ImportError`` when it is built. The camera has one sensor and does not
-override ``handle_recording_stream``. Only cameras with ``multi_tier`` were
-tried with home hubs.
+``ImportError`` when it is built. The camera has one sensor, and an
+override of ``handle_recording_stream`` has to yield the packets of the
+default: the clips are cut from what the default records. Only cameras with
+``multi_tier`` were tried with home hubs.
 
 * A clip whose upload fails is dropped and reported to the hub as a failed
   session, with a warning in the log. Nothing is kept or sent again later.

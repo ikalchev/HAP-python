@@ -214,17 +214,6 @@ async def test_upload_refuses_a_look_alike(driver: AccessoryDriver) -> None:
         Camera(options_of({"upload": look_alike}), driver, "Cam")
 
 
-async def test_upload_refuses_an_own_recording(driver: AccessoryDriver) -> None:
-    """Verify a camera that records itself cannot upload: its clips stay empty."""
-
-    class OwnRecording(Camera):
-        async def handle_recording_stream(self, stream_id: int) -> Any:
-            yield None
-
-    with pytest.raises(ValueError, match="do not override handle_recording_stream"):
-        OwnRecording(options_of({"upload": recording_delegate()}), driver, "Cam")
-
-
 async def test_upload_refuses_a_second_sensor(
     stream_camera: Callable[..., Camera],
 ) -> None:

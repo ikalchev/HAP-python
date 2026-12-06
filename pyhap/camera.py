@@ -854,13 +854,6 @@ class Camera(Accessory):
             raise TypeError(
                 "The upload of the recording option takes a ClipRecordingMediaDelegate"
             )
-        if type(self).handle_recording_stream is not Camera.handle_recording_stream:
-            # The clips are cut from what the delegate records, an own
-            # recording would bypass it and every clip would stay empty.
-            raise ValueError(
-                "The upload of the recording option makes the recordings, "
-                "do not override handle_recording_stream"
-            )
         if len(options.get("sensors") or ()) > 1:
             # A clip names its sensor, and the delegate records one channel.
             raise ValueError(
@@ -1446,7 +1439,9 @@ class Camera(Accessory):
         Override to yield :class:`pyhap.hds_recording.RecordingPacket` objects,
         the first being the MP4 initialization segment. The default records
         with the ``delegate`` or the ``upload`` of the ``recording`` option,
-        without one it yields nothing (no recording).
+        without one it yields nothing (no recording). A camera with
+        ``upload`` cuts its clips from what the default records: an override
+        has to yield the default's packets, or the clips stay empty.
         """
         delegate = self._recording_media
         selected = self._selected_recording_config
