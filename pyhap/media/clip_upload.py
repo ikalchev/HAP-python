@@ -55,6 +55,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from . import cmaf, ingest
 from .clip_buffer import (
+    ENDED_BEHIND,
     ENDED_NEW_RECORDING,
     ENDED_RECORDING,
     ENDED_STOPPED,
@@ -176,6 +177,12 @@ class ClipUploader:
 
     One connection per set of credentials is kept and used by every clip
     that runs.
+
+    A clip that is recorded faster than it is uploaded keeps the fragments
+    that wait, up to the ``max_bytes`` of its
+    :class:`~pyhap.media.clip_buffer.ClipBuffer`, 128 MiB by default. Past
+    that the clip has lost fragments: it is dropped and its session is
+    reported as failed.
 
     :param controller: The camera's buffer controller.
     :param user_agent: The ``User-Agent`` of the uploads, see
@@ -403,6 +410,10 @@ class ClipUploader:
                 cmaf.SEGMENT_CONTENT_TYPE,
             )
             session.durations.append(fragment.duration)
+        if clip.reason == ENDED_BEHIND:
+            # The fragments that waited are gone: not the clip the hub asked
+            # for, so it must not be closed as if it were.
+            raise _UploadFailed("the upload fell behind the recording")
         if run.session is not None:
             await self._finish(sink, run)
         if clip.reason not in _WHOLE:

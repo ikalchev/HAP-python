@@ -339,6 +339,55 @@ async def test_clip_that_ends_early_is_finished(
     assert "Clip 7 ended early: no fragment in time" in caplog.text
 
 
+async def test_clip_that_fell_behind_is_reported_failed(
+    bench: Bench, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify a clip that lost fragments it could not send in time fails."""
+    buffer = recording_of(2, max_bytes=5000)
+    clip = buffer.clip(T0)
+    bench.sink.gates["segment_1001"] = gate = asyncio.Event()
+    bench.uploader.upload(upload_of(), clip)
+    await wait_until(lambda: bench.sink.held == ["session_7/video/segment_1001.m4s"])
+    # More than the clip may keep while its first fragment is on its way.
+    for index in range(2, 6):
+        buffer.add(T0 + seconds(2.0 * index), 2.0, payload(index))
+    assert clip.reason == "the reader fell behind"
+    gate.set()
+    await bench.idle()
+    assert bench.events() == [("started", 7), ("failed", 7, UPLOAD_ERROR)]
+    # No closing playlist says the clip is whole.
+    assert bench.sink.paths().count(f"session_7/{PLAYLIST}") == 1
+    assert bench.sink.paths()[-1] == "session_7/video/segment_1001.m4s"
+    assert "Dropping clip 7, its upload failed: the upload fell behind" in caplog.text
+    assert "Traceback" not in caplog.text
+
+
+async def test_clip_that_fell_behind_after_a_cut_fails_its_last_part(
+    bench: Bench,
+) -> None:
+    """Verify the part of a cut clip that was complete stays complete."""
+    uploader = bench.make(max_clip_seconds=2.0)
+    buffer = recording_of(2, max_bytes=5000)
+    clip = buffer.clip(T0)
+    bench.sink.gates["session_101/video/segment_1001"] = gate = asyncio.Event()
+    uploader.upload(upload_of(), clip)
+    await wait_until(lambda: ("put", "session_7/video/segment_1001.m4s") in bench.log)
+    buffer.add(T0 + seconds(4.0), 2.0, payload(2))
+    await wait_until(lambda: len(bench.sink.held) == 1)
+    for index in range(3, 6):
+        buffer.add(T0 + seconds(2.0 * index), 2.0, payload(index))
+    assert clip.reason == "the reader fell behind"
+    gate.set()
+    await bench.idle(uploader)
+    assert bench.events() == [
+        ("started", 7),
+        ("stopped", 7),
+        ("continued", 7, 101, T0 + seconds(2.0)),
+        ("started", 101),
+        ("failed", 101, UPLOAD_ERROR),
+    ]
+
+
 # --- The five minute cut -----------------------------------------------------
 
 
