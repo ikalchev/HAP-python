@@ -281,6 +281,8 @@ async def test_start_older_than_the_buffer(caplog: pytest.LogCaptureFixture) -> 
     with caplog.at_level(logging.INFO, logger=clip_buffer.__name__):
         clip = buffer.clip(at(1.0))
     assert "5.0 s older than the buffer" in caplog.text
+    # The start lies in this recording: not taken for one that is gone.
+    assert "before the recording" not in caplog.text
     clip.stop(at(12.0))
     assert await read(clip) == [4, 5, 6]
 
@@ -377,6 +379,66 @@ async def test_clip_of_an_ended_recording() -> None:
     late = buffer.clip(at(4.0))
     assert await read(late) == [3]
     assert late.reason == "the recording ended"
+
+
+def next_recording(buffer: ClipBuffer, count: int = 1) -> None:
+    """End the recording and begin one that starts 11 s after the first did."""
+    buffer.end()
+    buffer.begin(b"next")
+    for index in range(count):
+        buffer.add(at(11.0 + 2 * index), 2.0, b"next")
+
+
+@pytest.mark.parametrize("running", [True, False])
+async def test_start_of_the_recording_before(
+    running: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify a late start for the recording before gets none of the next one."""
+    buffer = filled(3)
+    next_recording(buffer)
+    if not running:
+        buffer.end()
+    with caplog.at_level(logging.INFO, logger=clip_buffer.__name__):
+        clip = buffer.clip(at(2.0))
+    assert "9.0 s before the recording began" in caplog.text
+    assert (clip.reason, clip.init) == ("its recording is gone", b"")
+    assert buffer.clips == ()
+    if running:
+        buffer.add(at(13.0), 2.0, b"next")
+    clip.stop(at(6.0))
+    assert await read(clip) == []
+    assert clip.reason == "its recording is gone"
+
+
+async def test_start_before_the_first_fragment_of_the_next_recording() -> None:
+    """Verify a late start is told apart once the next recording has a fragment."""
+    buffer = filled(3)
+    next_recording(buffer, count=0)
+    late = buffer.clip(at(2.0))
+    ahead = buffer.clip(at(13.0))
+    reading = asyncio.ensure_future(read(late))
+    await settle()
+    assert not reading.done()
+    buffer.add(at(11.0), 2.0, b"next")
+    assert await reading == []
+    assert late.reason == "its recording is gone"
+    # A clip of the new recording is not touched.
+    assert buffer.clips == (ahead,)
+    buffer.add(at(13.0), 2.0, b"next")
+    ahead.stop(at(15.0))
+    assert await read(ahead) == [2]
+
+
+async def test_start_just_before_the_recording(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify a start a rounding error before the recording is the recording's."""
+    buffer = filled(3)
+    with caplog.at_level(logging.INFO, logger=clip_buffer.__name__):
+        clip = buffer.clip(at(-0.2))
+    assert "before the recording" not in caplog.text
+    clip.stop(at(4.0))
+    assert await read(clip) == [1, 2]
 
 
 async def test_new_recording_ends_the_clips_of_the_old() -> None:

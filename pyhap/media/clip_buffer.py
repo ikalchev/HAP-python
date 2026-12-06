@@ -71,6 +71,7 @@ ENDED_STOPPED = "stopped"
 ENDED_RECORDING = "the recording ended"
 ENDED_NEW_RECORDING = "a new recording began"
 ENDED_NO_RECORDING = "no recording"
+ENDED_OTHER_RECORDING = "its recording is gone"
 ENDED_TIMEOUT = "no fragment in time"
 ENDED_BEHIND = "the reader fell behind"
 ENDED_CLOSED = "closed"
@@ -381,6 +382,8 @@ class ClipBuffer:
         self._fragments: deque[ClipFragment] = deque()
         self._bytes = 0
         self._count = 0
+        # Where the recording's first fragment began.
+        self._origin: int | None = None
         self._recording = False
         self._clips: set[Clip] = set()
 
@@ -416,6 +419,7 @@ class ClipBuffer:
         self._fragments.clear()
         self._bytes = 0
         self._count = 0
+        self._origin = None
         self._recording = True
 
     def add(self, start: int, duration: float, data: bytes) -> ClipFragment:
@@ -433,6 +437,12 @@ class ClipBuffer:
         self._fragments.append(fragment)
         self._bytes += len(fragment.data)
         self._trim()
+        if self._origin is None:
+            self._origin = start
+            # A clip that waited for the recording's first fragment.
+            for clip in list(self._clips):
+                if self._other_recording(clip.start):
+                    clip.close(ENDED_OTHER_RECORDING)
         for clip in list(self._clips):
             clip._offer(fragment)
         return fragment
@@ -455,6 +465,7 @@ class ClipBuffer:
             self._init = None
             self._fragments.clear()
             self._bytes = 0
+            self._origin = None
 
     def close(self) -> None:
         """End the recording and its clips now and drop the fragments."""
@@ -484,13 +495,19 @@ class ClipBuffer:
 
         With a start older than the buffer the clip starts at the oldest
         fragment held; without a start, at the newest. Without a recording
-        the clip is empty: a hub starts a clip of fragments it got.
+        the clip is empty: a hub starts a clip of fragments it got. So is a
+        clip whose start lies before the newest recording began: it names a
+        recording that is gone, and gets none of the newest one.
 
         :param start: A 64-bit NTP timestamp.
         """
         if self._init is None:
             clip = Clip(self, start, b"")
             clip._finish(ENDED_NO_RECORDING)
+            return clip
+        if self._other_recording(start):
+            clip = Clip(self, start, b"")
+            clip._finish(ENDED_OTHER_RECORDING)
             return clip
         clip = Clip(self, start, self._init)
         self._clips.add(clip)
@@ -510,6 +527,19 @@ class ClipBuffer:
         if not self._recording:
             clip._end_input(ENDED_RECORDING)
         return clip
+
+    def _other_recording(self, start: int | None) -> bool:
+        """Whether a clip start lies before the recording's first fragment."""
+        if start is None or self._origin is None:
+            return False
+        early = (self._origin - start) / NTP_SECOND
+        if early <= self.tolerance:
+            return False
+        logger.info(
+            "Clip start is %.1f s before the recording began, its recording is gone",
+            early,
+        )
+        return True
 
     def _holding(self, time: int) -> ClipFragment | None:
         """The fragment a time falls into, an edge counting for the later one."""

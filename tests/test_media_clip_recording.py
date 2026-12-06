@@ -491,6 +491,21 @@ async def test_clip_without_a_recording_is_handed_out_empty() -> None:
     assert delegate.running == ()
 
 
+async def test_late_start_for_the_recording_before_is_handed_out_empty() -> None:
+    """Verify a start that names the recording before gets none of the next."""
+    buffer = recording_of(3)
+    buffer.end()
+    buffer.begin(INIT)
+    buffer.add(T0 + seconds(11.0), 2.0, b"next")
+    handed: list[Clip] = []
+    delegate = ClipBufferDelegate(buffer, lambda _upload, clip: handed.append(clip))
+    await delegate.handle_upload_start(upload(start=T0 + seconds(2.0)))
+    buffer.add(T0 + seconds(13.0), 2.0, b"next")
+    assert handed[0].reason == "its recording is gone"
+    assert await fragments_of(handed[0]) == []
+    assert delegate.running == ()
+
+
 async def test_verdicts_reach_the_fragments(caplog: pytest.LogCaptureFixture) -> None:
     """Verify a verdict is noted on its fragment and changes no clip."""
     buffer = recording_of(2)
