@@ -216,6 +216,8 @@ class Clip:
 
     def _offer(self, fragment: ClipFragment) -> None:
         """Take a fragment of the clip's recording, in order."""
+        if self._input_closed:
+            return
         if not self._first_seen:
             edge = _edge(fragment, self._buffer.tolerance)
             if self.start is not None and fragment.end - edge <= self.start:
@@ -235,7 +237,6 @@ class Clip:
         if self._input_closed or self.ended:
             return
         self._input_closed = True
-        self._buffer._forget(self)
         self._put(_End(reason))
 
     def _put(self, item: ClipFragment | _Wake | _End) -> None:
@@ -385,6 +386,7 @@ class ClipBuffer:
         # Where the recording's first fragment began.
         self._origin: int | None = None
         self._recording = False
+        # Every clip that has not ended, also those that get no more fragments.
         self._clips: set[Clip] = set()
 
     @property
@@ -405,7 +407,7 @@ class ClipBuffer:
     @property
     def clips(self) -> tuple[Clip, ...]:
         """The clips that still get fragments."""
-        return tuple(self._clips)
+        return tuple(clip for clip in self._clips if not clip._input_closed)
 
     def begin(self, init: bytes) -> None:
         """A recording begins with the initialization segment ``init``.
@@ -440,7 +442,7 @@ class ClipBuffer:
         if self._origin is None:
             self._origin = start
             # A clip that waited for the recording's first fragment.
-            for clip in list(self._clips):
+            for clip in self.clips:
                 if self._other_recording(clip.start):
                     clip.close(ENDED_OTHER_RECORDING)
         for clip in list(self._clips):
@@ -468,7 +470,11 @@ class ClipBuffer:
             self._origin = None
 
     def close(self) -> None:
-        """End the recording and its clips now and drop the fragments."""
+        """End the recording and every clip now and drop the fragments.
+
+        That includes the clips of a recording that has ended, which may
+        still deliver what they hold or wait for their stop.
+        """
         for clip in list(self._clips):
             clip.close()
         self._recording = False

@@ -511,6 +511,32 @@ async def test_close_ends_a_waiting_reader() -> None:
     assert (buffer.init, buffer.fragments, buffer.recording) == (None, (), False)
 
 
+async def test_close_ends_the_clips_of_an_ended_recording() -> None:
+    """Verify closing the buffer ends clips whose recording has ended before."""
+    buffer = filled(3, stop_grace=5.0)
+    waiting = buffer.clip(at(0.0))
+    unread = buffer.clip(at(2.0))
+    reading = asyncio.ensure_future(read(waiting))
+    buffer.end()
+    await settle()
+    # One waits for its stop, the other for a reader: neither gets more.
+    assert not reading.done()
+    assert buffer.clips == ()
+    buffer.close()
+    assert await reading == [1, 2]
+    assert (waiting.reason, unread.reason) == ("closed", "closed")
+    assert await read(unread) == []
+
+
+async def test_clip_of_the_recording_before_keeps_what_it_got() -> None:
+    """Verify the next recording's fragments do not end a clip still being read."""
+    buffer = filled(3)
+    clip = buffer.clip(at(0.0))
+    next_recording(buffer, count=2)
+    assert await read(clip) == [1, 2, 3]
+    assert clip.reason == "the recording ended"
+
+
 async def test_close_during_the_stop_grace() -> None:
     """Verify closing a clip that waits for its stop does not deliver more."""
     buffer = filled(2, stop_grace=5.0)
