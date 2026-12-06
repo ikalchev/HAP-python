@@ -50,6 +50,7 @@ import asyncio
 from collections.abc import AsyncGenerator, Callable, Coroutine
 import contextlib
 from dataclasses import dataclass, field
+import functools
 import logging
 import math
 from typing import TYPE_CHECKING, Any, Protocol
@@ -214,6 +215,10 @@ class ClipUploader:
     :param sensor_id: The sensor the clips come from, stated in their
         multivariant playlist. ``None`` leaves it out.
     :param max_clip_seconds: The longest clip.
+    :param timeout: Seconds one attempt to send an object may take, on top
+        of the time its body takes at 1 Mbit/s, see
+        :class:`~pyhap.media.ingest.IngestClient`. ``None`` is the default
+        of the client. Not used with a ``sink_factory``.
     :param sink_factory: Makes the connection for a set of credentials and
         a ``User-Agent``, by default an
         :class:`~pyhap.media.ingest.IngestClient`.
@@ -228,6 +233,7 @@ class ClipUploader:
         user_agent: str | Callable[[], str],
         sensor_id: uuid.UUID | None = None,
         max_clip_seconds: float = MAX_CLIP_SECONDS,
+        timeout: float | None = None,
         sink_factory: Callable[[UploadCredentials, str], ClipSink] | None = None,
     ) -> None:
         if max_clip_seconds <= 0:
@@ -235,6 +241,8 @@ class ClipUploader:
         if sink_factory is None:
             ingest.require_http2()
             sink_factory = _ingest_client
+            if timeout is not None:
+                sink_factory = functools.partial(_ingest_client, timeout=timeout)
         self.controller = controller
         self.sensor_id = sensor_id
         self.max_clip_seconds = max_clip_seconds
@@ -629,13 +637,18 @@ class ClipUploader:
             logger.exception("Could not report the failed clip %d", number)
 
 
-def _ingest_client(credentials: UploadCredentials, user_agent: str) -> ClipSink:
+def _ingest_client(
+    credentials: UploadCredentials,
+    user_agent: str,
+    timeout: float = ingest.DEFAULT_TIMEOUT,
+) -> ClipSink:
     """The connection to the publishing point of ``credentials``."""
     return ingest.IngestClient(
         credentials.publishing_point,
         credentials.client_key,
         credentials.certificate,
         user_agent=user_agent,
+        timeout=timeout,
         certificate_chain=[credentials.authority] if credentials.authority else [],
         server_authorities=list(credentials.server_authorities),
     )

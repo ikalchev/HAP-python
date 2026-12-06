@@ -67,6 +67,10 @@ logger = logging.getLogger(__name__)
 #: connection.
 MAX_RETRIES = 2
 DEFAULT_TIMEOUT = 30.0
+# Bits per second. An attempt gets the time its body takes at this rate on
+# top of the client's timeout: a fragment of some megabytes does not fit
+# into a fixed time on a slow uplink.
+SLOW_UPLINK = 1_000_000
 DEFAULT_CONNECT_TIMEOUT = 10.0
 DEFAULT_RETRY_DELAY = 1.0
 # The time between two segments of a clip is a few seconds; keep the
@@ -250,7 +254,10 @@ class IngestClient:
             certificate, DER, sent along with it.
         :param server_authorities: The certificate authorities the publishing
             point is verified against, DER. Empty: the system's.
-        :param timeout: Seconds one attempt to send an object may take.
+        :param timeout: Seconds one attempt to send an object may take, on
+            top of the time its body takes at 1 Mbit/s. Also the longest
+            wait for the publishing point while the object is sent and for
+            its answer.
         :param connect_timeout: Seconds connecting may take.
         :param retry_delay: Seconds to wait before an object is sent again.
         :raises ValueError: If the publishing point is not a plain ``https``
@@ -449,7 +456,7 @@ class IngestClient:
                     ).as_dict()
                 },
             )
-            async with asyncio.timeout(self._timeout):
+            async with asyncio.timeout(self._timeout + len(body) * 8 / SLOW_UPLINK):
                 response = await connection.transport.handle_async_request(request)
                 try:
                     if response.extensions.get("http_version") == _HTTP_2:

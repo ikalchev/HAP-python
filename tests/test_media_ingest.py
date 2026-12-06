@@ -473,6 +473,31 @@ async def test_timeout_is_retried(pki: Pki, server: IngestServer, clock: Clock) 
     assert server.connections == 3
 
 
+async def test_time_for_an_object_grows_with_its_size(
+    server: IngestServer, client: IngestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test a large object gets the time its body takes on a slow uplink."""
+    budgets: list[float] = []
+    timeout = asyncio.timeout
+
+    def recorded(delay: float | None) -> asyncio.Timeout:
+        assert delay is not None
+        budgets.append(delay)
+        return timeout(delay)
+
+    monkeypatch.setattr(asyncio, "timeout", recorded)
+    megabyte = bytes(1_000_000)
+    assert (await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)).ok
+    assert (await client.put("s/segment_1001.m4s", megabyte, "video/mp4")).ok
+    monkeypatch.undo()
+    # 8 s for a megabyte at 1 Mbit/s, next to nothing for a playlist.
+    assert budgets == [
+        pytest.approx(DEFAULT_TIMEOUT, abs=0.001),
+        pytest.approx(DEFAULT_TIMEOUT + 8.0),
+    ]
+    assert budgets[0] >= DEFAULT_TIMEOUT
+
+
 async def test_no_answer_in_time(pki: Pki, server: IngestServer) -> None:
     """Test an object that never gets an answer ends with the error's name."""
     server.statuses["segment"] = [HANG]
