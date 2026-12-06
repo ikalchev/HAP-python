@@ -777,6 +777,38 @@ async def test_abort_right_after_a_clip_was_taken(bench: Bench) -> None:
     assert bench.sinks == []
 
 
+async def test_close_right_after_abort_says_nothing(bench: Bench) -> None:
+    """Verify the clips an unpairing dropped stay dropped when the camera stops."""
+    sink = bench.sink
+    sink.gates["segment_1002"] = asyncio.Event()
+    clip = recording_of(3).clip(T0)
+    bench.uploader.upload(upload_of(7), clip)
+    await wait_until(lambda: ("put", "session_7/video/segment_1001.m4s") in bench.log)
+    bench.uploader.upload(upload_of(8), recording_of(1).clip(T0))
+    sent = list(bench.log)
+    bench.uploader.abort()
+    await bench.uploader.close()
+    # Nothing went out under the void credentials, no event names a clip.
+    assert bench.log == sent
+    assert bench.events() == [("started", 7)]
+    assert clip.ended
+    assert bench.uploader.running == 0
+    assert sink.closed == 1
+
+
+async def test_abort_while_the_uploader_closes(bench: Bench) -> None:
+    """Verify an unpairing ends a closing playlist that is on its way."""
+    sink = bench.sink
+    await closing_playlist_on_its_way(bench)
+    closing = asyncio.ensure_future(bench.uploader.close())
+    await wait_until(lambda: sink.held.count(f"session_7/{PLAYLIST}") == 2)
+    bench.uploader.abort()
+    await closing
+    assert bench.events() == [("started", 7)]
+    assert sink.paths().count(f"session_7/{PLAYLIST}") == 1
+    assert sink.closed == 1
+
+
 async def test_abort_closes_an_idle_connection(bench: Bench) -> None:
     bench.uploader.upload(upload_of(), stopped_clip(recording_of(1), 1))
     await bench.idle()

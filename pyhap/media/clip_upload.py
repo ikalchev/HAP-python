@@ -102,6 +102,10 @@ CLOSE_TIMEOUT = 5.0
 
 # How a clip ends that holds all the hub asked for.
 _WHOLE = (ENDED_STOPPED, ENDED_RECORDING, ENDED_NEW_RECORDING)
+# Why the uploader cancelled the task of a clip: it closes and the session
+# ends with what was sent, or the credentials are void and nothing is said.
+_CLOSING = "closing"
+_DROPPED = "dropped"
 
 
 class ClipSink(Protocol):
@@ -154,6 +158,8 @@ class _Run:
     session: _Session | None = None
     # Whether the controller knows how the session of ``upload`` ended.
     settled: bool = False
+    # Why the uploader cancelled the task, kept from when it did.
+    cancelled: str | None = None
 
 
 @dataclass
@@ -254,6 +260,9 @@ class ClipUploader:
         usable.
         """
         for task, run in self._runs.items():
+            if run.cancelled == _DROPPED:
+                continue
+            run.cancelled = _DROPPED
             # A task that has not run yet never gets to close its clip.
             run.clip.close()
             task.cancel()
@@ -283,6 +292,10 @@ class ClipUploader:
             self._closed = True
             runs = dict(self._runs)
             for task, run in runs.items():
+                if run.cancelled is not None:
+                    # Dropped and on its way out, nothing is said about it.
+                    continue
+                run.cancelled = _CLOSING
                 # A task that has not run yet never gets to close its clip.
                 run.clip.close()
                 task.cancel()
@@ -298,7 +311,7 @@ class ClipUploader:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         for run in runs.values():
-            if not run.settled:
+            if run.cancelled == _CLOSING and not run.settled:
                 # The hub has the number of a session that never started, or
                 # of a clip whose task never ran.
                 run.settled = True
@@ -374,7 +387,7 @@ class ClipUploader:
                 run.settled = True
                 self._report_failed(run.upload.number)
         except asyncio.CancelledError:
-            if self._closed and lease is not None:
+            if run.cancelled == _CLOSING and lease is not None:
                 await self._end_early(lease.sink, run)
             raise
         except Exception as err:  # noqa: BLE001
