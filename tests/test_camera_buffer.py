@@ -284,6 +284,8 @@ class Hub:
                 controller, char, value, timed=timed, response=False
             )
             assert status == 0
+        # The save the writes scheduled: a write does not wait for it.
+        await _drain()
 
 
 @pytest.fixture(name="hub")
