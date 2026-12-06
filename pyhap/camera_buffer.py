@@ -664,8 +664,8 @@ class BufferController:
     no event and saves nothing.
 
     Only a pairing with admin rights may write the certificate request, the
-    client certificate, the Camera Key, the publishing point, an upload
-    command and an event command, and read the publishing point: whoever
+    client certificate, the Camera Key, the publishing point and the three
+    commands (upload, activity, event), and read the publishing point: whoever
     provisions the camera gets its clips. Hubs were seen to write with an
     admin pairing.
 
@@ -766,6 +766,7 @@ class BufferController:
         # The driver refuses the write of anybody else before it is stored.
         for char in (
             self._upload_char,
+            self._activity_char,
             self._event_char,
             self._publishing_point_char,
             self._key_char,

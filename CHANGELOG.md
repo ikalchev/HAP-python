@@ -66,7 +66,11 @@ Sections
   point in the accessory's stored state, raises Needs Update when the set is
   incomplete or the certificate enters its last week, and hands the hub's
   verdicts and upload commands to a `BufferDelegate`. An upload command is
-  refused without a delegate or a complete set of credentials.
+  refused without a delegate or a complete set of credentials. Only a
+  pairing with admin rights may provision the camera, write its commands
+  and read the publishing point. The stored clip session number runs ahead
+  of the numbers in use, so a camera that restarts skips some and uses none
+  twice. A motion event alone does not write the state file.
   `Camera.buffer_controller` is the camera's controller.
 - `pyhap.media.clip_recording` and `pyhap.media.clip_buffer`: the recordings
   of a camera that uploads its clips itself. `ClipRecordingMediaDelegate`

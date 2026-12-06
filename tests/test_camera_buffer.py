@@ -632,6 +632,7 @@ async def test_only_an_admin_provisions_the_camera(
         (controller._certificate_char, b""),
         (controller._csr_char, item(1, b"n" * 32)),
         (controller._upload_char, _upload_value(b"session", 1)),
+        (controller._activity_char, _activity_value()),
         (controller._event_char, item(1, b"\x02")),
     ):
         status, answer = await _write(controller, char, value, client=USER)

@@ -37,8 +37,8 @@ messages, its exceptions and the ``repr`` of its objects. They are stored in
 the accessory's state file, and the driver's debug log of a controller's
 requests shows every written value as it arrived, these included.
 
-Only a pairing with admin rights may provision the camera, command an upload
-and read the publishing point. The write of any other pairing is refused
+Only a pairing with admin rights may provision the camera, write its
+commands and read the publishing point. The write of any other pairing is refused
 with status -70401 before it reaches the controller, its read of the
 publishing point with -70411.
 
