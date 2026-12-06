@@ -1062,3 +1062,12 @@ def test_default_connection_is_an_ingest_client(
             {"user_agent": AGENT, "certificate_chain": [], "server_authorities": []},
         ),
     ]
+
+
+def test_closing_playlist_has_time_for_a_new_connection() -> None:
+    """Verify the time to close a clip covers connecting anew.
+
+    The object that was on its way when the uploader closed was cancelled,
+    which costs its connection.
+    """
+    assert clip_upload.CLOSE_TIMEOUT > ingest.DEFAULT_CONNECT_TIMEOUT

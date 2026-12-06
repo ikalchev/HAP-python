@@ -101,7 +101,9 @@ RENDITION = "video"
 # hub was seen to read the event.
 UPLOAD_ERROR = 1
 # Seconds a clip gets to send its closing playlist when the uploader closes.
-CLOSE_TIMEOUT = 5.0
+# The object that was on its way took its connection along, so this covers
+# connecting anew.
+CLOSE_TIMEOUT = ingest.DEFAULT_CONNECT_TIMEOUT + 5.0
 
 
 # How a clip ends that holds all the hub asked for.

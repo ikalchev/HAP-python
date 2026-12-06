@@ -324,6 +324,9 @@ class IngestClient:
         :data:`MAX_RETRIES` times. Any other answer is returned as it came,
         a redirect included. A failed certificate check is not retried.
 
+        A call that is cancelled takes its connection along: objects that
+        are on it are finished there, the next one makes a new connection.
+
         :param path: Where the object goes below the publishing point, for
             example ``session_7/high/segment_1001.m4s``. Segments of
             letters, digits, ``.``, ``_`` and ``-``, separated by ``/``.
@@ -463,6 +466,8 @@ class IngestClient:
         finally:
             connection.active -= 1
             if not 0 < status < _SERVER_ERROR:
+                # Also after a cancellation: it leaves the stream open and
+                # may have cut off a write, the connection cannot be trusted.
                 self._retire(connection)
             if connection.retired and not connection.active:
                 await _close(connection)

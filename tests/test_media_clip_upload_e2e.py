@@ -24,6 +24,7 @@ from .test_media_clip_upload import (
     upload_of,
 )
 from .test_media_ingest import (
+    HANG,
     PATH_SECRET,
     QUERY_SECRET,
     IngestServer,
@@ -136,3 +137,28 @@ async def test_refused_segment_fails_the_clip(
     assert "video/segment_1002.m4s (2032 bytes) was answered 403" in caplog.text
     assert PATH_SECRET not in caplog.text
     assert QUERY_SECRET not in caplog.text
+
+
+async def test_close_while_a_segment_is_on_its_way(
+    pki: Pki, server: IngestServer
+) -> None:
+    """Verify a clip is closed over a new connection when the uploader closes."""
+    server.statuses["segment_1002"] = [HANG]
+    controller = Controller([])
+    uploader = ClipUploader(cast(BufferController, controller), user_agent=AGENT)
+    clip = recording_of(3).clip(T0)
+    uploader.upload(upload_of(7, credentials_of(pki, server)), clip)
+    await wait_until(
+        lambda: any("segment_1002" in request.path for request in server.requests)
+    )
+    assert server.connections == 1
+    await uploader.close()
+    assert controller.log == [("started", 7), ("stopped", 7)]
+    assert clip.ended
+    # The segment that got no answer is not part of the clip.
+    last = server.requests[-1]
+    assert last.path.startswith(f"/v1/{PATH_SECRET}/session_7/video/index.m3u8")
+    assert last.body == cmaf.media_playlist("video", KEY, 6, [2.0]).encode()
+    # Its connection was not used again.
+    assert server.connections == 2
+    await wait_until(lambda: all(t.is_closing() for t in server.transports))

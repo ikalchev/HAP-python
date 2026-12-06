@@ -499,6 +499,28 @@ async def test_other_objects_survive_a_retry(pki: Pki, server: IngestServer) -> 
             await slow
 
 
+async def test_cancelled_object_takes_its_connection_along(
+    server: IngestServer, client: IngestClient
+) -> None:
+    """Test the connection of a cancelled object is not used again.
+
+    The request is not reset when it is cancelled, and a cancellation in
+    the middle of a write leaves a connection that fails the next object.
+    """
+    server.statuses["slow"] = [HANG]
+    assert (await client.put("first.m4s", b"x", "video/mp4")).ok
+    slow = asyncio.ensure_future(client.put("slow.m4s", b"s", "video/mp4"))
+    await wait_until(lambda: len(server.requests) == 2)
+    slow.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await slow
+    result = await client.put("next.m4s", b"x", "video/mp4")
+    assert (result.status, result.attempts) == (201, 1)
+    assert server.connections == 2
+    # The connection that was left is closed, not kept half used.
+    await wait_until(server.transports[0].is_closing)
+
+
 async def test_answer_over_another_protocol_is_not_trusted(
     server: IngestServer, client: IngestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
