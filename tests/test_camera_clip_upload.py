@@ -560,7 +560,9 @@ async def test_unpairing_drops_the_uploads(rig: Rig, hub: Hub) -> None:
     await wait_until(lambda: len(rig.sink.objects) == 4)
     delegate = cast(ClipBufferDelegate, rig.controller.delegate)
     (clip,) = delegate.running
-    rig.camera.reset_accessory_state()
+    # The hub's pairing is the only one: removing it unpairs the camera.
+    (client,) = rig.camera.driver.state.paired_clients
+    rig.camera.driver.unpair(client)
     assert rig.controller.credentials is None
     assert clip.ended
     await rig.idle()
