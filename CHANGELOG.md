@@ -36,9 +36,12 @@ Sections
   media playlist and sealed initialization segment at the clip's first
   fragment, each sealed fragment as it arrives, the closing playlist at the
   hub's Stop. A clip whose upload fails is dropped and reported as a failed
-  session. A clip on its way when the camera is stopped ends with the
-  fragments already sent. A clip holds at most five minutes: the camera ends
-  a longer one and carries on in a new clip under a new session number
+  session, and so is one whose upload falls behind its recording by more
+  than the clip buffer holds. A clip on its way when the camera is stopped
+  ends with the fragments already sent, one that had not started is reported
+  as failed. At most eight clips are uploaded at once. A clip holds at most
+  five minutes: the camera ends a longer one and carries on in a new clip
+  under a new session number
   (`BufferController.continue_upload`, `BufferUpload.continues`), and a
   hub's own cut joins that clip instead of starting another. Needs the
   `Recording` extra, without it the camera raises `ImportError` when it is

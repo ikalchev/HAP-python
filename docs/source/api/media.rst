@@ -93,6 +93,8 @@ Clip packaging
 
 .. autofunction:: pyhap.media.cmaf.media_playlist
 
+.. autofunction:: pyhap.media.cmaf.segment_seconds
+
 .. autofunction:: pyhap.media.cmaf.segment_name
 
 .. autofunction:: pyhap.media.cmaf.init_name
@@ -164,6 +166,24 @@ Clip buffer
 
 .. autodata:: pyhap.media.clip_buffer.TOLERANCE
 
+The values of :attr:`Clip.reason <pyhap.media.clip_buffer.Clip.reason>`:
+
+.. autodata:: pyhap.media.clip_buffer.ENDED_STOPPED
+
+.. autodata:: pyhap.media.clip_buffer.ENDED_RECORDING
+
+.. autodata:: pyhap.media.clip_buffer.ENDED_NEW_RECORDING
+
+.. autodata:: pyhap.media.clip_buffer.ENDED_NO_RECORDING
+
+.. autodata:: pyhap.media.clip_buffer.ENDED_OTHER_RECORDING
+
+.. autodata:: pyhap.media.clip_buffer.ENDED_TIMEOUT
+
+.. autodata:: pyhap.media.clip_buffer.ENDED_BEHIND
+
+.. autodata:: pyhap.media.clip_buffer.ENDED_CLOSED
+
 Clip uploader
 =============
 
@@ -178,6 +198,8 @@ Clip uploader
 
 .. autodata:: pyhap.media.clip_upload.MAX_CLIP_SECONDS
 
+.. autodata:: pyhap.media.clip_upload.MAX_UPLOADS
+
 .. autodata:: pyhap.media.clip_upload.CLOSE_TIMEOUT
 
 .. autodata:: pyhap.media.clip_upload.MIN_TARGET_DURATION
@@ -188,8 +210,8 @@ Clip uploader
 
 .. autodata:: pyhap.media.clip_upload.UPLOAD_ERROR
 
-Clip upload
-===========
+Publishing point client
+=======================
 
 .. automodule:: pyhap.media.ingest
    :no-members:
@@ -206,6 +228,12 @@ Clip upload
 .. autofunction:: pyhap.media.ingest.require_http2
 
 .. autodata:: pyhap.media.ingest.MAX_RETRIES
+
+.. autodata:: pyhap.media.ingest.DEFAULT_TIMEOUT
+
+.. autodata:: pyhap.media.ingest.SLOW_UPLINK
+
+.. autodata:: pyhap.media.ingest.KEEPALIVE
 
 WebRTC
 ======
