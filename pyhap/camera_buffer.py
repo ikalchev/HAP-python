@@ -793,8 +793,8 @@ class BufferController:
         self._named.clear()
         self._continued.clear()
         self._motion = False
-        if self.camera.aid is not None:
-            self.camera.driver.accessory_state(self.camera.aid).pop(STATE_KEY, None)
+        if (aid := self._stored_aid()) is not None:
+            self.camera.driver.accessory_state(aid).pop(STATE_KEY, None)
             self.camera._schedule_save("camera")
         self._show(notify=False)
         self._arm_renewal_check()
@@ -823,7 +823,12 @@ class BufferController:
         also not across restarts or for a new publishing point: the service
         takes numbers with gaps (observed), and a number used again could
         hit a clip that is there already.
+
+        :raises RuntimeError: Before the camera is on a driver that has
+            loaded its state file: the numbers used are not known yet.
         """
+        if self._stored_aid() is None:
+            raise RuntimeError("The camera's stored state is not loaded yet")
         held = self._provisioned
         number = held.next_session
         held.next_session = number + 1
@@ -891,11 +896,22 @@ class BufferController:
         """Session ``number`` is over: no Start joins it anymore."""
         self._continued = [u for u in self._continued if u.number != number]
 
+    def _stored_aid(self) -> int | None:
+        """The aid the camera's stored state is under, once it can be used.
+
+        None before the camera has its aid, and before its driver has an
+        accessory: the driver loads its state file when it is given one. A
+        save before that replaces the file with a state that was never
+        loaded, pairings included.
+        """
+        camera = self.camera
+        return None if camera.driver.accessory is None else camera.aid
+
     def _stored(self) -> dict[str, Any]:
         """The stored state to read, empty if there is none."""
-        if self.camera.aid is None:
+        if (aid := self._stored_aid()) is None:
             return {}
-        stored = self.camera.driver.accessory_state(self.camera.aid).get(STATE_KEY)
+        stored = self.camera.driver.accessory_state(aid).get(STATE_KEY)
         return stored if isinstance(stored, dict) else {}
 
     def _load(self) -> _Provisioned:  # noqa: C901
@@ -948,7 +964,7 @@ class BufferController:
 
     def _save(self) -> None:
         """Put the state into the accessory's stored state and save it."""
-        if self.camera.aid is None:
+        if (aid := self._stored_aid()) is None:
             return
         held = self._provisioned
         stored: dict[str, Any] = {
@@ -975,7 +991,7 @@ class BufferController:
             )
         if held.publishing_point is not None:
             stored["publishing_point"] = held.publishing_point_value
-        self.camera.driver.accessory_state(self.camera.aid)[STATE_KEY] = stored
+        self.camera.driver.accessory_state(aid)[STATE_KEY] = stored
         self.camera._schedule_save("camera")
 
     def _show(self, notify: bool = True) -> None:
@@ -1024,6 +1040,9 @@ class BufferController:
 
     async def _write(self, char: Characteristic, value: Any) -> Any:
         """Answer a write of one of the services' characteristics."""
+        if self._stored_aid() is None:
+            # Nothing is taken or answered ahead of the stored state.
+            raise HapStatusError(HAP_SERVER_STATUS.RESOURCE_BUSY)
         return await self._handlers[char](value)
 
     async def _set_csr(self, value: Any) -> str:
@@ -1267,6 +1286,9 @@ class BufferController:
         active: bool | None = None,
         error: int | None = None,
     ) -> None:
+        if self._stored_aid() is None:
+            # The queue it belongs to is not loaded yet.
+            return
         held = self._provisioned
         held.event_sequence += 1
         held.events.append(

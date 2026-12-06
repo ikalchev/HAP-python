@@ -20,6 +20,7 @@ from cryptography.x509.oid import NameOID
 import pytest
 
 from pyhap import camera_buffer as cb, hksv3
+from pyhap.accessory import Bridge
 from pyhap.accessory_driver import AccessoryDriver
 from pyhap.camera import Camera
 from pyhap.characteristic import Characteristic
@@ -636,13 +637,12 @@ async def test_certificate_request_names_the_first_sensor(
 ) -> None:
     camera = stream_camera()
     controller = cb.BufferController(camera)
-    # A bridged camera, written without its bridge.
-    answer = await client_write(
-        controller._csr_char, to_base64_str(item(1, b"n" * 32)), CLIENT
-    )
-    request = x509.load_der_x509_csr(
-        dict(hksv3.decode_items(base64_to_bytes(answer)))[1]
-    )
+    bridge = Bridge(camera.driver, "Bridge")
+    bridge.add_accessory(camera)
+    camera.driver.add_accessory(bridge)
+    _, answer = await _write(controller, controller._csr_char, item(1, b"n" * 32))
+    assert answer is not None
+    request = x509.load_der_x509_csr(dict(hksv3.decode_items(answer))[1])
     expected = str(STREAM_SENSOR.sensor_uuid).upper()
     assert request.subject.rfc4514_string() == f"CN={expected}"
 
@@ -1587,10 +1587,11 @@ async def test_certificate_of_a_lost_key_is_dropped(
 
 
 @pytest.mark.parametrize("stored", [[], "x", {"events": 5}])
-async def test_unusable_stored_state(driver: AccessoryDriver, stored: Any) -> None:
+async def test_unusable_stored_state(
+    tmp_path: pathlib.Path, driver: AccessoryDriver, stored: Any
+) -> None:
     driver.accessory_state(1)[cb.STATE_KEY] = stored
-    camera = Camera(_options(), driver, "Cam", aid=1)
-    controller = cb.BufferController(camera)
+    controller = _restart(tmp_path, driver)
     assert controller.needs_update
     assert controller.next_session_number() == 1
 
@@ -1706,16 +1707,72 @@ async def test_camera_before_its_driver_loaded_the_state(
 ) -> None:
     """A camera built before add_accessory gets its state when it is added."""
     await hub.provision(controller)
+    assert [controller.next_session_number() for _ in range(2)] == [1, 2]
     controller.camera.driver.persist()
     driver = _driver(tmp_path)
     camera = Camera(_options(), driver, "Cam")
     restored = cb.BufferController(camera)
     assert camera.aid is None
     assert restored.needs_update
-    assert restored.next_session_number() == 1
+    assert restored.credentials is None
+    # No number before the numbers used are known.
+    with pytest.raises(RuntimeError, match="not loaded"):
+        restored.next_session_number()
     driver.add_accessory(camera)
     assert not restored.needs_update
     assert restored.credentials is not None
+    assert restored.next_session_number() == 3
+    restored.close()
+
+
+@pytest.mark.parametrize("bridged", [False, True])
+async def test_nothing_is_saved_before_the_driver_loaded_the_state(
+    tmp_path: pathlib.Path, controller: cb.BufferController, hub: Hub, bridged: bool
+) -> None:
+    """Verify a camera that reports before it is added keeps the stored state.
+
+    A save ahead of the driver's load would replace the state file, and the
+    pairings with it.
+    """
+    await hub.provision(controller)
+    first: Any = controller.camera.driver
+    if bridged:
+        # The entry a bridged camera with this aid would have.
+        first.accessory_state(2)[cb.STATE_KEY] = first.accessory_state(1)[cb.STATE_KEY]
+    first.persist()
+    path = tmp_path / "accessory.state"
+    before = path.read_bytes()
+    first.async_persist.reset_mock()
+
+    driver = _driver(tmp_path)
+    assert not driver.state.paired
+    top: Any
+    if bridged:
+        top = Bridge(driver, "Bridge")
+        camera = Camera(_options(), driver, "Cam")
+        restored = cb.BufferController(camera)
+        top.add_accessory(camera)
+    else:
+        top = camera = Camera(_options(), driver, "Cam", aid=1)
+        restored = cb.BufferController(camera)
+    camera.set_motion_detected(True)
+    restored.session_failed(1, 16)
+    restored.reset()
+    with pytest.raises(HapStatusError) as refused:
+        await client_write(
+            restored._csr_char, to_base64_str(item(1, bytes(32))), CLIENT
+        )
+    assert refused.value.status == HAP_SERVER_STATUS.RESOURCE_BUSY
+    await _drain()
+    first.async_persist.assert_not_called()
+    assert not any(driver.state.accessory_states.values())
+    assert restored._provisioned == cb._Provisioned()
+
+    driver.add_accessory(top)
+    assert path.read_bytes() == before
+    assert driver.state.paired
+    assert restored.credentials is not None
+    assert not restored.needs_update
     restored.close()
 
 
