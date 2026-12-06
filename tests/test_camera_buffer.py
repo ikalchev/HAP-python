@@ -115,6 +115,12 @@ async def _drain() -> None:
         await asyncio.sleep(0)
 
 
+async def _wait_until(predicate: Callable[[], bool]) -> None:
+    """Poll a predicate on the event loop."""
+    while not predicate():
+        await asyncio.sleep(0.01)
+
+
 async def _write(
     controller: cb.BufferController,
     char: Characteristic,
@@ -1325,30 +1331,138 @@ async def test_failed_start_hook_refuses_the_upload(
     assert _clip_id(answer) == 2
 
 
+class GatedStart:
+    """A start hook that waits for the test to let it return."""
+
+    def __init__(self, delegate: AsyncMock, failure: Exception | None = None) -> None:
+        self.running = asyncio.Event()
+        self.gate = asyncio.Event()
+        self.failure = failure
+        delegate.handle_upload_start.side_effect = self.run
+
+    async def run(self, _upload: cb.BufferUpload) -> None:
+        self.running.set()
+        await self.gate.wait()
+        if self.failure is not None:
+            raise self.failure
+
+
+def _seen_commands(controller: cb.BufferController) -> list[Any]:
+    """The upload commands the controller has begun to answer, as they come."""
+    seen: list[Any] = []
+    handlers: Any = controller._handlers
+    answer = handlers[controller._upload_char]
+
+    async def note(value: Any) -> Any:
+        seen.append(value)
+        return await answer(value)
+
+    handlers[controller._upload_char] = note
+    return seen
+
+
 async def test_slow_start_hook_refuses_the_upload(
     driver: AccessoryDriver, delegate: AsyncMock, hub: Hub
 ) -> None:
-    controller = _build(driver, delegate, hook_timeout=0.02)[1]
+    controller = _build(driver, delegate, hook_timeout=0.01)[1]
     await hub.provision(controller)
-    started = asyncio.Event()
-
-    async def hang(_upload: cb.BufferUpload) -> None:
-        started.set()
-        await asyncio.Event().wait()
-
-    delegate.handle_upload_start.side_effect = hang
+    # The hook never returns, so only the timeout ends the write.
+    GatedStart(delegate)
     session = os.urandom(8)
     char = controller._upload_char
-    first = asyncio.ensure_future(_write(controller, char, _upload_value(session, 1)))
-    await started.wait()
-    # The same Start again while the hook runs does not run it twice.
-    again = await _write(controller, char, _upload_value(session, 1))
-    assert (again[0], _clip_id(again[1])) == (0, 1)
-    assert delegate.handle_upload_start.await_count == 1
-    status, _ = await first
-    assert status == HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE
+    status, answer = await _write(controller, char, _upload_value(session, 1))
+    assert (status, answer) == (HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE, None)
     assert controller._provisioned.next_session == 2
     assert not controller._uploads
+    assert not controller._starting
+
+
+@pytest.mark.parametrize(
+    ("failure", "status"),
+    [
+        (None, 0),
+        (OSError("no room"), HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE),
+        (
+            HapStatusError(HAP_SERVER_STATUS.RESOURCE_BUSY),
+            HAP_SERVER_STATUS.RESOURCE_BUSY,
+        ),
+    ],
+)
+async def test_repeated_start_is_answered_like_the_first(
+    controller: cb.BufferController,
+    delegate: AsyncMock,
+    hub: Hub,
+    failure: Exception | None,
+    status: int,
+) -> None:
+    """Verify a Start repeated while its clip is being started waits for it.
+
+    Answered at once it would name a Clip ID for a clip that may be refused.
+    """
+    await hub.provision(controller)
+    hook = GatedStart(delegate, failure)
+    seen = _seen_commands(controller)
+    value = _upload_value(os.urandom(8), 1)
+    char = controller._upload_char
+    first = asyncio.ensure_future(_write(controller, char, value))
+    await hook.running.wait()
+    again = asyncio.ensure_future(_write(controller, char, value))
+    await _wait_until(lambda: len(seen) == 2)
+    assert not again.done()
+    hook.gate.set()
+    answers = [await first, await again]
+    assert [answer[0] for answer in answers] == [status, status]
+    if failure is None:
+        assert [_clip_id(answer[1]) for answer in answers] == [1, 1]
+    else:
+        assert not controller._uploads
+    assert delegate.handle_upload_start.await_count == 1
+    assert not controller._starting
+    assert controller._provisioned.next_session == 2
+
+
+@pytest.mark.parametrize("through_driver", [True, False])
+async def test_cancelled_start_leaves_no_clip(
+    controller: cb.BufferController,
+    delegate: AsyncMock,
+    hub: Hub,
+    through_driver: bool,
+) -> None:
+    """Verify a Start whose connection closes while the hook runs is forgotten.
+
+    The hub's next Start for the session must start the clip, not be
+    answered the Clip ID of one that never started.
+    """
+    await hub.provision(controller)
+    hook = GatedStart(delegate)
+    seen = _seen_commands(controller)
+    session = os.urandom(8)
+    char = controller._upload_char
+    value = _upload_value(session, 1)
+    write: Any = (
+        _write(controller, char, value)
+        if through_driver
+        else controller._set_upload(to_base64_str(value))
+    )
+    first = asyncio.ensure_future(write)
+    await hook.running.wait()
+    # A Start repeated meanwhile is refused with it.
+    again = asyncio.ensure_future(_write(controller, char, value))
+    await _wait_until(lambda: len(seen) == 1 + through_driver)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    await _wait_until(lambda: not controller._uploads)
+    assert not controller._named
+    assert not controller._starting
+    status, answer = await again
+    assert (status, answer) == (HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE, None)
+    # A Stop finds nothing, the next Start is a clip of its own.
+    assert await _command(controller, _upload_value(session, 3)) == 0
+    hook.gate.set()
+    assert await _command(controller, value) == 2
+    assert delegate.handle_upload_start.await_count == 2
+    assert session in controller._uploads
 
 
 async def test_upload_sessions_are_bounded(

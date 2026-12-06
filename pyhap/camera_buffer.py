@@ -678,6 +678,8 @@ class BufferController:
         self._named: dict[bytes, BufferUpload] = {}
         # Clips the camera carried on by itself that no hub session joined.
         self._continued: list[BufferUpload] = []
+        # The outcome of each Start whose hook has not returned yet.
+        self._starting: dict[bytes, asyncio.Future[None]] = {}
         self._motion = False
         # The aid whose stored state is held, None while none is.
         self._loaded_aid: int | None = None
@@ -804,6 +806,7 @@ class BufferController:
         self._uploads.clear()
         self._named.clear()
         self._continued.clear()
+        self._starting.clear()
         self._show(notify=False)
         self._arm_renewal_check()
         if self.credentials is not None:
@@ -833,6 +836,7 @@ class BufferController:
         self._uploads.clear()
         self._named.clear()
         self._continued.clear()
+        self._starting.clear()
         self._motion = False
         self._loaded_aid = aid = self._stored_aid()
         if aid is not None:
@@ -1222,7 +1226,10 @@ class BufferController:
             logger.warning("Ignoring an unknown Buffer Upload Command")
             raise _invalid()
         if (known := self._uploads.get(command.session_id)) is not None:
-            # A repeated Start is the clip that runs already.
+            # A repeated Start is the clip that runs already. One that comes
+            # while the first is being started is answered like the first.
+            if (starting := self._starting.get(command.session_id)) is not None:
+                await asyncio.shield(starting)
             return to_base64_str(encode_clip_id(known.number))
         if (
             command.command == BufferUploadCommandType.START
@@ -1248,18 +1255,30 @@ class BufferController:
         # Known before the hook runs, a repeated Start must not start it twice.
         self._uploads[command.session_id] = upload
         self._named[command.session_id] = upload
+        started: asyncio.Future[None] = self.camera.driver.loop.create_future()
+        self._starting[command.session_id] = started
+        refusal = HapStatusError(HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE)
         try:
             await self._hook(self.delegate.handle_upload_start(upload))
-        except Exception as err:
-            if self._named.get(command.session_id) is upload:
-                del self._uploads[command.session_id]
-                del self._named[command.session_id]
-            if isinstance(err, HapStatusError):
-                raise
+            started.set_result(None)
+        except HapStatusError as err:
+            refusal = err
+            raise
+        except Exception:
             logger.warning("The buffer delegate failed an upload", exc_info=True)
-            raise HapStatusError(
-                HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE
-            ) from None
+            raise refusal from None
+        finally:
+            # Also for a write that is cancelled while the hook runs: a
+            # clip that did not start must not answer the hub's next Start.
+            if self._starting.get(command.session_id) is started:
+                del self._starting[command.session_id]
+            if not started.done():
+                if self._named.get(command.session_id) is upload:
+                    del self._uploads[command.session_id]
+                    del self._named[command.session_id]
+                started.set_exception(refusal)
+                # Nobody may be waiting for it.
+                started.exception()
         self._trim_uploads()
         return to_base64_str(encode_clip_id(number))
 
