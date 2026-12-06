@@ -11,7 +11,7 @@ import pytest
 from pyhap.media import clip_buffer
 from pyhap.media.clip_buffer import Clip, ClipBuffer, ClipFragment
 
-from .clip_media import T0, seconds
+from .clip_media import T0, catch_timers, seconds
 
 pytestmark = pytest.mark.timeout(10)
 
@@ -475,6 +475,106 @@ async def test_clip_nobody_reads_is_bounded() -> None:
     assert clip.reason == "the reader fell behind"
     assert buffer.clips == ()
     assert await read(clip) == []
+
+
+async def test_clip_cut_from_a_full_buffer_has_room() -> None:
+    """Verify the fragments a clip is cut with do not count as its backlog."""
+    buffer = filled(10, max_bytes=100)
+    clip = buffer.clip(at(0.0))
+    reading = asyncio.ensure_future(read(clip))
+    # The next fragments arrive before the reader takes its first step.
+    for index in range(10, 20):
+        add(buffer, index)
+    assert not clip.ended
+    clip.stop(at(40.0))
+    assert await reading == list(range(1, 21))
+    # Beyond that the clip is bounded as any other.
+    unread = buffer.clip(at(20.0))
+    for index in range(20, 30):
+        add(buffer, index)
+    assert not unread.ended
+    add(buffer, 30)
+    assert unread.reason == "the reader fell behind"
+
+
+async def test_bound_counts_what_arrived_after_the_cut() -> None:
+    """Verify reading the fragments of the cut frees no room for later ones."""
+    buffer = filled(3, max_bytes=30)
+    clip = buffer.clip(at(0.0))
+    fragments = aiter(clip)
+    for index in range(3, 6):
+        add(buffer, index)
+    assert [(await anext(fragments)).index for _ in range(3)] == [1, 2, 3]
+    # The reader holds the fourth back, the next three fill the bound.
+    add(buffer, 6)
+    assert not clip.ended
+    add(buffer, 7)
+    assert clip.reason == "the reader fell behind"
+    await fragments.aclose()
+
+
+@pytest.mark.parametrize("how", ["end", "begin", "stop", "cut"])
+async def test_clip_nobody_reads_is_dropped(
+    how: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify a clip without a reader ends a while after its last fragment."""
+    timers = catch_timers(monkeypatch)
+    buffer = filled(2, fragment_timeout=7.0)
+    if how == "cut":
+        buffer.end()
+    clip = buffer.clip(at(0.0))
+    if how == "end":
+        buffer.end()
+    elif how == "begin":
+        buffer.begin(b"next")
+    elif how == "stop":
+        clip.stop(None)
+    assert [timer.delay for timer in timers] == [7.0]
+    assert not clip.ended
+    with caplog.at_level(logging.WARNING, logger=clip_buffer.__name__):
+        assert timers[0].fire()
+    assert "nobody read for 7.0 s" in caplog.text
+    assert clip.reason == "the reader fell behind"
+    assert await read(clip) == []
+    # The buffer has let go of it.
+    buffer.close()
+    assert clip.reason == "the reader fell behind"
+
+
+async def test_clip_that_is_read_is_not_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify a reader that comes in time gets the clip, however long it takes."""
+    timers = catch_timers(monkeypatch)
+    buffer = filled(2, stop_grace=0.0)
+    clip = buffer.clip(at(0.0))
+    buffer.end()
+    fragments = aiter(clip)
+    assert not timers[0].fire()
+    assert [item.index async for item in fragments] == [1, 2]
+    assert clip.reason == "the recording ended"
+    # A clip that is read when its recording ends waits for nobody.
+    buffer = filled(2, stop_grace=0.0)
+    clip = buffer.clip(at(0.0))
+    reading = asyncio.ensure_future(read(clip))
+    await settle()
+    buffer.end()
+    assert len(timers) == 1
+    assert await reading == [1, 2]
+
+
+async def test_closing_an_unread_clip_cancels_its_timer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify a clip that is closed leaves no timer behind."""
+    timers = catch_timers(monkeypatch)
+    buffer = filled(2)
+    clip = buffer.clip(at(0.0))
+    buffer.end()
+    assert not timers[0].cancelled
+    clip.close()
+    assert timers[0].cancelled
+    assert clip.reason == "closed"
 
 
 async def test_reader_that_gives_up() -> None:

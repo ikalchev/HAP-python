@@ -134,6 +134,12 @@ class Clip:
     for it, then ends with the fragment it held back. A clip that is not
     read to its end is ended with :meth:`close`.
 
+    A clip keeps the fragments it has not delivered. A clip nobody reads
+    ends as one whose reader fell behind: when it holds more than the
+    buffer's ``max_bytes`` on top of the fragments it was cut with, or the
+    buffer's ``fragment_timeout`` after no more fragments come to it. That
+    bounds one clip, see :class:`ClipBuffer` for all of them.
+
     :ivar start: The 64-bit NTP timestamp the clip starts at, ``None`` to
         start with the newest fragment.
     """
@@ -149,10 +155,13 @@ class Clip:
         self._queue: deque[ClipFragment | _Wake | _End] = deque()
         self._ready = asyncio.Event()
         self._pending_bytes = 0
+        # Fragments queued that the buffer held when the clip was cut.
+        self._cut_with = 0
         self._first_seen = False
         self._input_closed = False
         self._reason: str | None = None
         self._iterating = False
+        self._unread: asyncio.TimerHandle | None = None
 
     @property
     def init(self) -> bytes:
@@ -210,12 +219,17 @@ class Clip:
         if self._iterating:
             raise RuntimeError("A clip is iterated once")
         self._iterating = True
+        self._cancel_unread()
         return self._fragments()
 
     # --- Input, from the buffer ------------------------------------------------
 
-    def _offer(self, fragment: ClipFragment) -> None:
-        """Take a fragment of the clip's recording, in order."""
+    def _offer(self, fragment: ClipFragment, *, cut: bool = False) -> None:
+        """Take a fragment of the clip's recording, in order.
+
+        ``cut`` says the buffer held it when the clip was cut. Such a
+        fragment is no backlog of the reader, the bound counts from there.
+        """
         if self._input_closed:
             return
         if not self._first_seen:
@@ -224,12 +238,15 @@ class Clip:
                 # Ends before the clip starts.
                 return
             self._first_seen = True
-        self._pending_bytes += len(fragment.data)
-        if self._pending_bytes > self._buffer.max_bytes:
-            # Nobody reads the clip, do not keep its recording for ever.
-            self._finish(ENDED_BEHIND)
-            self._ready.set()
-            return
+        if cut:
+            self._cut_with += 1
+        else:
+            self._pending_bytes += len(fragment.data)
+            if self._pending_bytes > self._buffer.max_bytes:
+                # Nobody reads the clip, do not keep its recording for ever.
+                self._finish(ENDED_BEHIND)
+                self._ready.set()
+                return
         self._put(fragment)
 
     def _end_input(self, reason: str) -> None:
@@ -238,6 +255,30 @@ class Clip:
             return
         self._input_closed = True
         self._put(_End(reason))
+        if not self._iterating:
+            self._await_reader()
+
+    def _await_reader(self) -> None:
+        """Give a reader the fragment timeout to come, then drop the clip."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # No loop, no reader: there is nothing to wait for.
+            return
+        self._unread = loop.call_later(self._buffer.fragment_timeout, self._abandon)
+
+    def _abandon(self) -> None:
+        self._unread = None
+        logger.warning(
+            "Dropping a clip nobody read for %.1f s after its last fragment",
+            self._buffer.fragment_timeout,
+        )
+        self.close(ENDED_BEHIND)
+
+    def _cancel_unread(self) -> None:
+        unread, self._unread = self._unread, None
+        if unread is not None:
+            unread.cancel()
 
     def _put(self, item: ClipFragment | _Wake | _End) -> None:
         self._queue.append(item)
@@ -248,6 +289,7 @@ class Clip:
             item for item in self._queue if not isinstance(item, ClipFragment)
         )
         self._pending_bytes = 0
+        self._cut_with = 0
 
     # --- Output ----------------------------------------------------------------
 
@@ -274,6 +316,7 @@ class Clip:
         if self._reason is None:
             self._reason = reason
             self._input_closed = True
+            self._cancel_unread()
             self._drop_pending()
             self._buffer._forget(self)
 
@@ -290,7 +333,10 @@ class Clip:
                 return _End(ENDED_TIMEOUT)
         item = self._queue.popleft()
         if isinstance(item, ClipFragment):
-            self._pending_bytes -= len(item.data)
+            if self._cut_with:
+                self._cut_with -= 1
+            else:
+                self._pending_bytes -= len(item.data)
         return item
 
     async def _await_stop(self) -> None:
@@ -351,10 +397,21 @@ class ClipBuffer:
     newest ``max_seconds`` and ``max_bytes`` of a recording, always its
     newest fragment.
 
+    The limits bound the buffer and each clip, not the clips together. A
+    clip holds the fragments its reader has not taken: those it was cut
+    with and at most ``max_bytes`` more. Every clip that is still read adds
+    to that, also the clips of recordings that have ended. Whoever takes
+    the clips, e.g. the ``on_clip`` of a
+    :class:`~pyhap.media.clip_recording.ClipBufferDelegate`, owns the
+    total: it reads each clip or closes it, and decides how many it reads
+    at once.
+
     :ivar max_seconds: Seconds of a recording the buffer keeps.
     :ivar max_bytes: Bytes of a recording the buffer keeps. Also what a clip
-        nobody reads may hold before it ends.
-    :ivar fragment_timeout: Seconds a clip waits for the next fragment.
+        nobody reads may hold, on top of the fragments it was cut with,
+        before it ends.
+    :ivar fragment_timeout: Seconds a clip waits for the next fragment, and
+        for a reader once no more fragments come.
     :ivar stop_grace: Seconds a clip waits for its stop once its recording
         has ended, before it delivers the fragment it holds. 0 to not wait.
     :ivar tolerance: Seconds a time may be off a fragment's edge and still
@@ -529,7 +586,7 @@ class ClipBuffer:
                 (fragments[0].start - start) / NTP_SECOND,
             )
         for fragment in fragments:
-            clip._offer(fragment)
+            clip._offer(fragment, cut=True)
         if not self._recording:
             clip._end_input(ENDED_RECORDING)
         return clip

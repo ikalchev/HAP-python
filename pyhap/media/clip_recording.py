@@ -262,6 +262,11 @@ class ClipBufferDelegate:
     which ends where the hub stops the clip. ``on_clip`` starts whatever
     reads the clip and returns; if it raises, the hub's command is refused.
 
+    A clip keeps the fragments that are not read yet, and the buffer bounds
+    each clip only. ``on_clip`` owns the total: it has every clip read or
+    closed. A clip nobody reads is dropped, see
+    :class:`~pyhap.media.clip_buffer.Clip`.
+
     :param clips: The fragments of the camera's recordings, e.g.
         :attr:`ClipRecordingMediaDelegate.clips`.
     :param on_clip: Called in the event loop for each clip.

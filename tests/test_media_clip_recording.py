@@ -40,6 +40,7 @@ from .clip_media import (
     NTP_SECOND,
     T0,
     TIMESCALE,
+    catch_timers,
     fragment,
     seconds,
 )
@@ -576,6 +577,23 @@ async def test_refused_clip_is_closed() -> None:
     assert handed[0].reason == "closed"
     assert delegate.running == ()
     assert buffer.clips == ()
+
+
+async def test_clip_nobody_takes_does_not_stay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify a clip whose on_clip never reads it is dropped after its recording."""
+    timers = catch_timers(monkeypatch)
+    buffer = recording_of(3)
+    delegate = ClipBufferDelegate(buffer, lambda _upload, _clip: None)
+    await delegate.handle_upload_start(upload())
+    (clip,) = delegate.running
+    buffer.end()
+    buffer.expire()
+    assert delegate.running == (clip,)
+    assert timers[0].fire()
+    assert clip.reason == "the reader fell behind"
+    assert delegate.running == ()
 
 
 async def test_clip_without_a_recording_is_handed_out_empty() -> None:

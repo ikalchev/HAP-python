@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+from collections.abc import Callable
 import sys
+from typing import Any
+
+import pytest
 
 from .webrtc_helpers import load_vectors
 
@@ -45,6 +50,45 @@ def fragment(
 def seconds(value: float) -> int:
     """Seconds as 64-bit NTP time."""
     return round(value * NTP_SECOND)
+
+
+class Timer:
+    """A timer of the event loop that a test runs by hand."""
+
+    def __init__(
+        self, delay: float, callback: Callable[..., object], args: tuple[Any, ...]
+    ) -> None:
+        self.delay = delay
+        self.cancelled = False
+        self._callback = callback
+        self._args = args
+
+    def cancel(self) -> None:
+        """Cancel the timer, as the code that set it does."""
+        self.cancelled = True
+
+    def fire(self) -> bool:
+        """Run the timer as the loop would when it is due, unless cancelled."""
+        if self.cancelled:
+            return False
+        self._callback(*self._args)
+        return True
+
+
+def catch_timers(monkeypatch: pytest.MonkeyPatch) -> list[Timer]:
+    """Catch the timers set with ``call_later`` on the running loop.
+
+    None of them runs on its own, so the test decides what is due. That
+    includes ``asyncio.sleep``: wait with ``sleep(0)`` only.
+    """
+    timers: list[Timer] = []
+
+    def call_later(delay: float, callback: Callable[..., object], *args: Any) -> Timer:
+        timers.append(Timer(delay, callback, args))
+        return timers[-1]
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "call_later", call_later)
+    return timers
 
 
 # Stands in for ffmpeg: the init segment, then for each input read a fragment
