@@ -564,8 +564,8 @@ class BufferDelegate(Protocol):
         ...
 
 
-class _WriteDelegate(CharacteristicDelegate):
-    """Answers the hub's writes through the controller."""
+class _CharDelegate(CharacteristicDelegate):
+    """Answers the hub's reads and writes through the controller."""
 
     def __init__(self, controller: BufferController) -> None:
         self._controller = controller
@@ -573,6 +573,8 @@ class _WriteDelegate(CharacteristicDelegate):
     async def on_get(self, context: CharReadContext) -> Any:
         controller = self._controller
         char = context.characteristic
+        # A camera that joined its bridge since shows what is stored for it.
+        controller._sync()
         if char is controller._publishing_point_char and not (
             controller.camera.driver.state.is_admin(context.client_uuid)
         ):
@@ -671,6 +673,8 @@ class BufferController:
         # Clips the camera carried on by itself that no hub session joined.
         self._continued: list[BufferUpload] = []
         self._motion = False
+        # The aid whose stored state is held, None while none is.
+        self._loaded_aid: int | None = None
         self._renewal_timer: asyncio.TimerHandle | None = None
         self._closed = False
 
@@ -697,7 +701,7 @@ class BufferController:
         self._status_char = certificates.get_characteristic(
             "CameraClientCertificateStatus"
         )
-        write_delegate = _WriteDelegate(self)
+        char_delegate = _CharDelegate(self)
         self._handlers = {
             self._upload_char: self._set_upload,
             self._activity_char: self._set_activity,
@@ -707,8 +711,13 @@ class BufferController:
             self._csr_char: self._set_csr,
             self._certificate_char: self._set_certificate,
         }
-        for char in self._handlers:
-            char.delegate = write_delegate
+        for char in (
+            *self._handlers,
+            self._sequence_char,
+            self._key_id_char,
+            self._status_char,
+        ):
+            char.delegate = char_delegate
         # Whoever provisions the camera gets its clips, so only an admin may.
         # The driver refuses the write of anybody else before it is stored.
         for char in (
@@ -728,6 +737,7 @@ class BufferController:
     @property
     def needs_update(self) -> bool:
         """Whether the camera asks the hub for new credentials."""
+        self._sync()
         held = self._provisioned
         if (
             held.certificate is None
@@ -742,6 +752,7 @@ class BufferController:
     @property
     def credentials(self) -> UploadCredentials | None:
         """The credentials of the next clip, None until the set is complete."""
+        self._sync()
         held = self._provisioned
         if (
             held.client_key is None
@@ -763,12 +774,14 @@ class BufferController:
     @property
     def key_number(self) -> int | None:
         """The number of the Camera Key held, if any."""
+        self._sync()
         key = self._provisioned.camera_key
         return None if key is None else key.number
 
     @property
     def event_sequence_number(self) -> int:
         """The sequence number of the newest event."""
+        self._sync()
         return self._provisioned.event_sequence
 
     def restore(self) -> None:
@@ -776,12 +789,31 @@ class BufferController:
 
         The camera calls this when its driver loaded the state file.
         """
-        self._provisioned = self._load()
+        self._adopt(self._stored_aid())
+
+    def _adopt(self, aid: int | None) -> None:
+        """Hold the stored state of ``aid``, nothing without one."""
+        self._loaded_aid = aid
+        self._provisioned = self._load(aid)
         self._uploads.clear()
         self._named.clear()
         self._continued.clear()
         self._show(notify=False)
         self._arm_renewal_check()
+
+    def _sync(self) -> int | None:
+        """The aid whose stored state is held, loaded first if it is not.
+
+        None while there is no stored state to use, see :meth:`_stored_aid`.
+        A camera gets its aid when it joins a bridge. If that bridge is on
+        its driver already nobody restores the camera, so whatever reads or
+        changes the state comes through here first. A save without it would
+        replace the stored credentials and session number by empty ones.
+        """
+        aid = self._stored_aid()
+        if aid is not None and aid != self._loaded_aid:
+            self._adopt(aid)
+        return aid
 
     def reset(self) -> None:
         """Forget everything the hub provisioned, without notifying.
@@ -793,7 +825,8 @@ class BufferController:
         self._named.clear()
         self._continued.clear()
         self._motion = False
-        if (aid := self._stored_aid()) is not None:
+        self._loaded_aid = aid = self._stored_aid()
+        if aid is not None:
             self.camera.driver.accessory_state(aid).pop(STATE_KEY, None)
             self.camera._schedule_save("camera")
         self._show(notify=False)
@@ -812,6 +845,7 @@ class BufferController:
         Runs by itself when the certificate enters its last
         :data:`RENEWAL_WINDOW`.
         """
+        self._sync()
         self._show()
         self._arm_renewal_check()
 
@@ -827,7 +861,7 @@ class BufferController:
         :raises RuntimeError: Before the camera is on a driver that has
             loaded its state file: the numbers used are not known yet.
         """
-        if self._stored_aid() is None:
+        if self._sync() is None:
             raise RuntimeError("The camera's stored state is not loaded yet")
         held = self._provisioned
         number = held.next_session
@@ -907,20 +941,19 @@ class BufferController:
         camera = self.camera
         return None if camera.driver.accessory is None else camera.aid
 
-    def _stored(self) -> dict[str, Any]:
-        """The stored state to read, empty if there is none."""
-        if (aid := self._stored_aid()) is None:
+    def _stored(self, aid: int | None) -> dict[str, Any]:
+        """The stored state of ``aid`` to read, empty if there is none."""
+        if aid is None:
             return {}
         stored = self.camera.driver.accessory_state(aid).get(STATE_KEY)
         return stored if isinstance(stored, dict) else {}
 
-    def _load(self) -> _Provisioned:  # noqa: C901
-        """The stored state, without whatever of it is damaged."""
-        stored = self._stored()
+    def _load(self, aid: int | None) -> _Provisioned:  # noqa: C901
+        """The stored state of ``aid``, without whatever of it is damaged."""
+        stored = self._stored(aid)
         held = _Provisioned()
         if not stored:
             return held
-        aid = self.camera.aid
         # A damaged state file must not fail the accessory. What does not
         # load is asked for again with Needs Update.
         try:
@@ -964,7 +997,8 @@ class BufferController:
 
     def _save(self) -> None:
         """Put the state into the accessory's stored state and save it."""
-        if (aid := self._stored_aid()) is None:
+        # Never over a stored state that was not loaded.
+        if (aid := self._sync()) is None:
             return
         held = self._provisioned
         stored: dict[str, Any] = {
@@ -1040,7 +1074,7 @@ class BufferController:
 
     async def _write(self, char: Characteristic, value: Any) -> Any:
         """Answer a write of one of the services' characteristics."""
-        if self._stored_aid() is None:
+        if self._sync() is None:
             # Nothing is taken or answered ahead of the stored state.
             raise HapStatusError(HAP_SERVER_STATUS.RESOURCE_BUSY)
         return await self._handlers[char](value)
@@ -1286,7 +1320,7 @@ class BufferController:
         active: bool | None = None,
         error: int | None = None,
     ) -> None:
-        if self._stored_aid() is None:
+        if self._sync() is None:
             # The queue it belongs to is not loaded yet.
             return
         held = self._provisioned

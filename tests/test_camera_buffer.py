@@ -1776,6 +1776,97 @@ async def test_nothing_is_saved_before_the_driver_loaded_the_state(
     restored.close()
 
 
+def _bridged(
+    driver: AccessoryDriver, camera_first: bool
+) -> tuple[Camera, cb.BufferController]:
+    """A camera on a bridge, added before or after the bridge is on its driver."""
+    bridge = Bridge(driver, "Bridge")
+    if not camera_first:
+        driver.add_accessory(bridge)
+    camera = Camera(_options(), driver, "Cam")
+    controller = cb.BufferController(camera, AsyncMock(spec=cb.BufferDelegate))
+    bridge.add_accessory(camera)
+    if camera_first:
+        driver.add_accessory(bridge)
+    return camera, controller
+
+
+async def test_camera_added_to_a_bridge_that_is_on_its_driver(
+    tmp_path: pathlib.Path, driver: AccessoryDriver, hub: Hub
+) -> None:
+    """Verify a camera that gets its aid after the driver's load is restored.
+
+    Nobody restores such a camera, and its first save would replace what
+    is stored for it.
+    """
+    camera, controller = _bridged(driver, camera_first=True)
+    await hub.provision(controller)
+    before = controller.credentials
+    assert before is not None
+    assert [controller.next_session_number() for _ in range(5)] == [1, 2, 3, 4, 5]
+    controller.motion_changed(True)
+    driver.persist()
+    aid = camera.aid
+    assert aid == 2
+    stored = dict(driver.accessory_state(aid)[cb.STATE_KEY])
+    controller.close()
+
+    driver = _driver(tmp_path)
+    camera, restored = _bridged(driver, camera_first=False)
+    assert camera.aid == aid
+    assert driver.accessory_state(aid)[cb.STATE_KEY] == stored
+    # A hub reads what is stored, whatever it reads first.
+    assert await _read(restored, restored._status_char) == UP_TO_DATE
+    assert await _read(restored, restored._sequence_char) == 1
+    assert base64_to_bytes(await _read(restored, restored._key_id_char)) == (
+        b"\x01\x08" + hub.key_number.to_bytes(8, "little")
+    )
+    after = restored.credentials
+    assert after is not None
+    assert after.client_key.private_numbers() == before.client_key.private_numbers()
+    assert (after.camera_key, after.publishing_point) == (hub.camera_key, URL)
+    assert restored._renewal_timer is not None
+    # No number is used again and a save keeps what was stored.
+    assert restored.next_session_number() >= 6
+    restored.session_started(6)
+    kept = driver.accessory_state(aid)[cb.STATE_KEY]
+    for name in ("client_key", "certificate", "camera_key", "publishing_point"):
+        assert kept[name] == stored[name], name
+    assert [event[0] for event in kept["events"]] == [1, 2]
+    restored.close()
+
+
+@pytest.mark.parametrize("first", ["property", "write", "event", "number"])
+async def test_late_bridged_camera_loads_before_anything_else(
+    tmp_path: pathlib.Path, driver: AccessoryDriver, hub: Hub, first: str
+) -> None:
+    """Verify whatever comes first finds the stored state of the camera."""
+    camera, controller = _bridged(driver, camera_first=True)
+    await hub.provision(controller)
+    assert controller.next_session_number() == 1
+    driver.persist()
+    stored = dict(driver.accessory_state(2)[cb.STATE_KEY])
+    controller.close()
+
+    driver = _driver(tmp_path)
+    camera, restored = _bridged(driver, camera_first=False)
+    if first == "property":
+        assert not restored.needs_update
+    elif first == "write":
+        value = _upload_value(b"session", 1)
+        status, answer = await _write(restored, restored._upload_char, value)
+        assert (status, _clip_id(answer)) == (0, 2)
+    elif first == "event":
+        restored.session_started(1)
+    else:
+        assert restored.next_session_number() == 2
+    assert restored.credentials is not None
+    kept = driver.accessory_state(2)[cb.STATE_KEY]
+    assert kept["client_key"] == stored["client_key"]
+    assert kept["next_session"] >= stored["next_session"]
+    restored.close()
+
+
 def test_event_of_an_unknown_type_has_no_body() -> None:
     assert cb.BufferEvent(1, 9).encode() == b"\x01\x08\x01" + bytes(7) + b"\x02\x01\x09"
 
