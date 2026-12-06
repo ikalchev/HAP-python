@@ -226,25 +226,49 @@ async def test_no_packets_without_an_init_segment() -> None:
     assert delegate.clips.init is None
 
 
-async def test_fragments_expire_after_the_retention() -> None:
-    """Verify an ended recording is dropped later, unless the next one began."""
-    delegate = delegate_of(retention=0.05)
+async def test_fragments_expire_after_the_retention(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify an ended recording is dropped by its own timer, not an older one."""
+    timers = catch_timers(monkeypatch)
+    delegate = delegate_of(retention=30.0)
     origin: Callable[[], float | None] = lambda: ORIGIN  # noqa: E731
     assert len([p async for p in delegate._packets(reader_of(INIT), origin)]) == 2
+    assert [timer.delay for timer in timers] == [30.0]
     assert delegate.clips.init == INIT
-    # The next recording begins before the first expires and is kept.
+    # The next recording begins and ends before the first is due to expire.
+    second = reader_of(INIT, fragment(0))
+    assert len([p async for p in delegate._packets(second, origin)]) == 3
+    assert not delegate.clips.recording
+    assert [timer.delay for timer in timers] == [30.0, 30.0]
+    # The time of the first recording is up: the second one stays.
+    timers[0].fire()
+    assert len(delegate.clips.fragments) == 1
+    # Its own time drops it.
+    assert timers[1].fire()
+    assert (delegate.clips.init, delegate.clips.fragments) == (None, ())
+
+
+async def test_running_recording_does_not_expire(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify nothing is dropped while a recording runs."""
+    timers = catch_timers(monkeypatch)
+    delegate = delegate_of()
     live = asyncio.StreamReader()
     live.feed_data(INIT + fragment(0))
-    stream = delegate._packets(live, origin)
+    stream = delegate._packets(live, lambda: ORIGIN)
     await anext(stream)
     await anext(stream)
-    await asyncio.sleep(0.1)
+    assert timers == []
+    delegate.clips.expire()
     assert len(delegate.clips.fragments) == 1
     await stream.aclose()
-    assert not delegate.clips.recording
+    assert [timer.delay for timer in timers] == [clip_recording.CLIP_RETENTION]
     assert len(delegate.clips.fragments) == 1
-    await asyncio.sleep(0.1)
-    assert (delegate.clips.init, delegate.clips.fragments) == (None, ())
+    # Closing the delegate leaves no timer behind.
+    await delegate.close()
+    assert timers[0].cancelled
 
 
 async def test_close_ends_the_clips() -> None:
