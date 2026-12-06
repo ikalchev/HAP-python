@@ -156,7 +156,7 @@ class _Session:
         if fragment.end - self.start > round(max_seconds * NTP_SECOND):
             return False
         # The closing playlist states the target of the opening one.
-        return round(fragment.duration) <= self.target
+        return cmaf.segment_seconds(fragment.duration) <= self.target
 
 
 @dataclass

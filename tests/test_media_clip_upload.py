@@ -516,6 +516,28 @@ async def test_fragment_longer_than_the_target_starts_a_clip(bench: Bench) -> No
     )
 
 
+async def test_fragment_half_a_second_over_the_target_starts_a_clip(
+    bench: Bench,
+) -> None:
+    """Verify a fragment the playlist counts as too long is not taken."""
+    buffer = ClipBuffer(stop_grace=0.05)
+    buffer.begin(INIT)
+    buffer.add(T0, 2.0, payload(0))
+    buffer.add(T0 + seconds(2.0), 6.5, payload(1))
+    bench.uploader.upload(upload_of(), stopped_clip(buffer, 1, 8.5))
+    await bench.idle()
+    assert bench.events() == [
+        ("started", 7),
+        ("stopped", 7),
+        ("continued", 7, 101, T0 + seconds(2.0)),
+        ("started", 101),
+        ("stopped", 101),
+    ]
+    assert bench.sink.body(f"session_101/{PLAYLIST}") == (
+        cmaf.media_playlist("video", KEY, 7, [6.5]).encode()
+    )
+
+
 def test_clip_needs_a_length(bench: Bench) -> None:
     with pytest.raises(ValueError, match="needs a length"):
         bench.make(max_clip_seconds=0)
