@@ -137,6 +137,42 @@ def test_verdicts_are_kept_per_fragment() -> None:
     assert buffer.fragments[1].activity == 2
 
 
+async def test_verdict_between_a_long_and_a_short_fragment() -> None:
+    """Verify every time of a recording falls into one of its fragments."""
+    buffer = ClipBuffer()
+    buffer.begin(INIT)
+    buffer.add(at(0.0), 4.0, b"a")
+    # As short as after a picture a live viewer asked for.
+    buffer.add(at(4.0), 0.3, b"b")
+    buffer.add(at(4.3), 4.0, b"c")
+    expected = {
+        3.74: 1,
+        3.76: 2,
+        3.8: 2,
+        3.84: 2,
+        3.86: 2,
+        4.0: 2,
+        4.14: 2,
+        4.16: 3,
+        4.2: 3,
+    }
+    for time, index in expected.items():
+        fragment = buffer.judge(at(time), 1)
+        assert fragment is not None, time
+        assert fragment.index == index, time
+        # A clip starts with the fragment a verdict of that time lands on.
+        clip = buffer.clip(at(time))
+        clip.stop(None)
+        assert (await read(clip))[0] == index, time
+    # No gap anywhere from the first edge to the last.
+    found = [
+        buffer.judge(time, 1) for time in range(at(-0.25), at(8.05), seconds(0.01))
+    ]
+    indexes = [fragment.index for fragment in found if fragment is not None]
+    assert len(indexes) == len(found)
+    assert indexes == sorted(indexes)
+
+
 async def test_stop_after_a_fragment() -> None:
     """Verify a clip runs to the fragment that ends at the stop."""
     buffer = filled(2)

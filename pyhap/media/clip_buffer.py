@@ -637,10 +637,15 @@ class ClipBuffer:
 
     def _holding(self, time: int) -> ClipFragment | None:
         """The fragment a time falls into, an edge counting for the later one."""
+        before: int | None = None
         for fragment in self._fragments:
             edge = _edge(fragment, self.tolerance)
-            if fragment.start - edge <= time < fragment.end - edge:
+            # Both sides of a boundary use the edge of its earlier fragment,
+            # so no time falls between a long fragment and a short one.
+            first = fragment.start - (edge if before is None else before)
+            if first <= time < fragment.end - edge:
                 return fragment
+            before = edge
         return None
 
     def _trim(self) -> None:
