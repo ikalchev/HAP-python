@@ -899,14 +899,19 @@ class BufferController:
         run:
 
         * A Stop for the hub's session whose time lies after ``start`` ends
-          the new clip. One at or before ``start`` changes nothing, that
-          part is complete. A Stop the hub wrote before the cut is the new
-          clip's too.
+          the new clip. A Stop the hub wrote before the camera cut the clip
+          is the new clip's too.
         * A hub cuts a long recording too: it writes Stop for the running
-          clip and Start under a new Session ID at the same instant. Such a
-          Start at or after ``start`` does not begin another clip while the
-          new one has no Stop. It joins the new one and is answered its
-          Clip ID, and the Stop for that Session ID ends it.
+          clip and Start under a new Session ID at the same instant. A Stop
+          at ``start``, a quarter of a second either way, is that cut: it
+          changes nothing, the part before is complete. The Start at
+          ``start`` then does not begin another clip while the new one has
+          no Stop. It joins the new one and is answered its Clip ID, and
+          the Stop for that Session ID ends it. A Start without a time
+          joins as well, one for a later time begins a clip of its own.
+        * A Stop whose time lies before ``start`` by more than that says
+          the clip ended before the camera cut it. It ends the new clip
+          too, which no Start joins then.
 
         Report the end of the new clip with :meth:`session_stopped` or
         :meth:`session_failed`: a clip that has ended is not joined.
@@ -938,10 +943,12 @@ class BufferController:
         for follow in reversed(self._continued):
             if follow._stopped:
                 continue
+            # Only the Start of the hub's own cut. One for a later time is
+            # another clip: joined, it would get what came since the cut.
             if (
                 start is None
                 or follow.start is None
-                or start >= follow.start - CUT_TOLERANCE
+                or abs(start - follow.start) <= CUT_TOLERANCE
             ):
                 self._continued.remove(follow)
                 return follow
@@ -1309,10 +1316,22 @@ class BufferController:
             ):
                 upload = upload.continues
             if upload is not newest:
+                # At the cut it is the hub's own cut, whose Start joins the
+                # newest part. Before the cut the clip ended there, and the
+                # newest part would carry on with nobody to stop it.
+                if (
+                    newest.start is not None
+                    and command.stop < newest.start - CUT_TOLERANCE
+                ):
+                    await self._stop(newest, command)
                 return upload.number
-        if upload._stopped:
-            # A repeated Stop changes nothing.
-            return upload.number
+        await self._stop(upload, command)
+        return upload.number
+
+    async def _stop(self, upload: BufferUpload, command: BufferUploadCommand) -> None:
+        """Stop ``upload`` as ``command`` says. A repeated Stop changes nothing."""
+        if upload._stopped or self.delegate is None:
+            return
         upload.stop = command.stop
         upload.stop_action = command.stop_action
         upload._stopped = True
@@ -1322,7 +1341,6 @@ class BufferController:
             await self._hook(self.delegate.handle_upload_stop(upload))
         except Exception:
             logger.warning("The buffer delegate failed a stop", exc_info=True)
-        return upload.number
 
     async def _hook(self, hook: Awaitable[None]) -> None:
         async with asyncio.timeout(self._hook_timeout):
