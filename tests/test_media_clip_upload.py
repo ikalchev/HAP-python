@@ -869,6 +869,41 @@ async def test_new_credentials_get_a_new_connection(bench: Bench) -> None:
     assert bench.agents == 2
 
 
+async def test_close_waits_for_a_connection_that_is_being_closed(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify close returns once every connection is closed, not before."""
+    first = bench.sink
+    release = asyncio.Event()
+    state: list[str] = []
+
+    async def slow_close() -> None:
+        state.append("closing")
+        await release.wait()
+        state.append("closed")
+
+    monkeypatch.setattr(first, "close", slow_close)
+    first.gates["segment_1002"] = gate = asyncio.Event()
+    bench.uploader.upload(upload_of(7), stopped_clip(recording_of(2), 2))
+    await wait_until(lambda: ("put", "session_7/video/segment_1001.m4s") in bench.log)
+    renewed = credentials_of("other")
+    bench.uploader.upload(upload_of(8, renewed), stopped_clip(recording_of(1), 1))
+    await wait_until(lambda: ("stopped", 8) in bench.log)
+    # Clip 7 ends and closes the connection of the replaced credentials.
+    gate.set()
+    await wait_until(lambda: state == ["closing"])
+    closing = asyncio.ensure_future(bench.uploader.close())
+    await bench.idle()
+    # Room for a close that does not wait to return.
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not closing.done()
+    release.set()
+    await closing
+    assert state == ["closing", "closed"]
+    assert bench.sinks[1].closed == 1
+
+
 async def test_failing_close_is_not_fatal(
     bench: Bench, monkeypatch: pytest.MonkeyPatch
 ) -> None:

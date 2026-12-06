@@ -272,9 +272,7 @@ class ClipUploader:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        closing = loop.create_task(self._drop_idle())
-        self._closing.add(closing)
-        closing.add_done_callback(self._closing.discard)
+        self._drop_idle_task(loop)
 
     async def close(self) -> None:
         """End the uploads and close the connections, e.g. on shutdown.
@@ -307,15 +305,17 @@ class ClipUploader:
 
     async def _shut_down(self, runs: dict[asyncio.Task[None], _Run]) -> None:
         """Wait for the cancelled uploads and close the connections."""
-        tasks = [*runs, *self._closing]
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        if runs:
+            await asyncio.gather(*runs, return_exceptions=True)
         for run in runs.values():
             if run.cancelled == _CLOSING and not run.settled:
                 # The hub has the number of a session that never started, or
                 # of a clip whose task never ran.
                 run.settled = True
                 self._report_failed(run.upload.number)
+        # The connections the uploads and an abort were closing as they ended.
+        while closing := [task for task in self._closing if not task.done()]:
+            await asyncio.gather(*closing, return_exceptions=True)
         leases, self._leases = self._leases, []
         for lease in leases:
             await _close(lease.sink)
@@ -351,6 +351,13 @@ class ClipUploader:
         self._leases.append(lease)
         lease.users += 1
         return lease
+
+    def _drop_idle_task(self, loop: asyncio.AbstractEventLoop) -> asyncio.Task[None]:
+        """Run :meth:`_drop_idle` in a task :meth:`close` waits for."""
+        closing = loop.create_task(self._drop_idle())
+        self._closing.add(closing)
+        closing.add_done_callback(self._closing.discard)
+        return closing
 
     async def _drop_idle(self) -> None:
         """Close the connections of credentials the hub has replaced."""
@@ -398,7 +405,9 @@ class ClipUploader:
                 lease.users -= 1
                 # Cancelled or not, a connection nobody needs is closed.
                 with contextlib.suppress(asyncio.CancelledError):
-                    await asyncio.shield(self._drop_idle())
+                    await asyncio.shield(
+                        self._drop_idle_task(asyncio.get_running_loop())
+                    )
 
     async def _sessions(
         self,
