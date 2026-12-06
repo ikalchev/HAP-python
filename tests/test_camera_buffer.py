@@ -124,7 +124,7 @@ async def _write(
         return 0, None
     (rep,) = result["characteristics"]
     answer = rep.get("value")
-    return rep["status"], None if answer is None else base64_to_bytes(answer)
+    return int(rep["status"]), None if answer is None else base64_to_bytes(answer)
 
 
 async def _read(controller: cb.BufferController, char: Characteristic) -> Any:
@@ -1041,6 +1041,7 @@ async def _cut_clip(
     await hub.provision(controller)
     assert await _command(controller, _upload_value(session_id, 1)) == 1
     (first,) = delegate.handle_upload_start.await_args.args
+    assert isinstance(first, cb.BufferUpload)
     return first, controller.continue_upload(first, CUT)
 
 

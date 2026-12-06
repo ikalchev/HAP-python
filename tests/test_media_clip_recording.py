@@ -563,7 +563,8 @@ class LavfiProvider:
 
 def boxes(data: bytes) -> list[tuple[bytes, bytes]]:
     """The top-level boxes of an MP4 as kind and content."""
-    found, offset = [], 0
+    found: list[tuple[bytes, bytes]] = []
+    offset = 0
     while offset < len(data):
         size = int.from_bytes(data[offset : offset + 4], "big")
         found.append((data[offset + 4 : offset + 8], data[offset + 8 : offset + size]))

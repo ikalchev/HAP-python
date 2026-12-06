@@ -409,7 +409,7 @@ class IngestClient:
                 response = await connection.transport.handle_async_request(request)
                 try:
                     if response.extensions.get("http_version") == _HTTP_2:
-                        status = response.status_code
+                        status = int(response.status_code)
                     else:
                         # Never the case with HTTP/1.1 turned off; do not
                         # trust an answer that came another way.
@@ -427,7 +427,7 @@ class IngestClient:
             # A publishing point whose path or query no request can carry.
             status, error, final = 0, "InvalidURL", True
         except (httpx.HTTPError, httpx.StreamError, TimeoutError, OSError) as err:
-            status, error = 0, type(err).__name__
+            status, error = 0, str(type(err).__name__)
             final = _certificate_refused(err)
         finally:
             connection.active -= 1
