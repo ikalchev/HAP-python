@@ -17,6 +17,9 @@ recording::
 
 The ``upload`` key of the camera's ``recording`` option does this wiring.
 
+Developer Preview: HomeKit Secure Video 17.99 is a preview, so this uploader
+is experimental and may change.
+
 A clip goes out as one session: the multivariant playlist, the opening
 media playlist and the sealed initialization segment as soon as its first
 fragment is there, then each sealed fragment as it arrives, and the closing

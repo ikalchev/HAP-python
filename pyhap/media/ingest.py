@@ -20,6 +20,9 @@ is that connection::
         ...
     await client.close()
 
+Developer Preview: HomeKit Secure Video 17.99 is a preview, so this client
+is experimental and may change.
+
 The client speaks HTTP/2 only and authenticates with the client certificate
 (mutual TLS). It sends to the host of the publishing point and nowhere else:
 it follows no redirect and uses no proxy from the environment. An object is
@@ -63,6 +66,20 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+__all__ = [
+    "DEFAULT_CONNECT_TIMEOUT",
+    "DEFAULT_RETRY_DELAY",
+    "DEFAULT_TIMEOUT",
+    "KEEPALIVE",
+    "MAX_RETRIES",
+    "SLOW_UPLINK",
+    "IngestClient",
+    "IngestError",
+    "PutResult",
+    "require_http2",
+    "user_agent",
+]
+
 #: How often an object is sent again after a ``5xx`` answer or a failed
 #: connection.
 MAX_RETRIES = 2
@@ -74,7 +91,8 @@ SLOW_UPLINK = 1_000_000
 DEFAULT_CONNECT_TIMEOUT = 10.0
 DEFAULT_RETRY_DELAY = 1.0
 # The time between two segments of a clip is a few seconds; keep the
-# connection for the next one.
+# connection for the next one. A clip uploader closes a connection that no
+# clip has used for this long.
 KEEPALIVE = 30.0
 # An answer's body is read and dropped up to this size, then cut off.
 MAX_ANSWER = 65536

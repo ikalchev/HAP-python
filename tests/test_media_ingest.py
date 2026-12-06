@@ -20,7 +20,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 import pytest
 
-from pyhap.media import MediaError
+from pyhap.media import MediaError, ingest as ingest_module
 from pyhap.media.ingest import (
     DEFAULT_TIMEOUT,
     MAX_RETRIES,
@@ -892,3 +892,17 @@ async def test_missing_extra(
 def test_user_agent(fields: tuple[str, str, str, str], expected: str) -> None:
     """Test the User-Agent form and that fields cannot break it."""
     assert user_agent(*fields) == expected
+
+
+def test_public_names() -> None:
+    """Test the module names what an application and the uploader use."""
+    names = set(ingest_module.__all__)
+    assert names >= {
+        "IngestClient",
+        "IngestError",
+        "PutResult",
+        "require_http2",
+        "user_agent",
+    }
+    assert all(hasattr(ingest_module, name) for name in names)
+    assert not [name for name in names if name.startswith("_")]
