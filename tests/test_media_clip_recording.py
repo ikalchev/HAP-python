@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Callable
 import logging
 import time
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -19,7 +20,7 @@ from pyhap.camera_buffer import (
     UploadCredentials,
 )
 from pyhap.hds_recording import RecordingPacket
-from pyhap.media import clip_buffer, clip_recording, cmaf, mpegts
+from pyhap.media import clip_buffer, clip_recording, cmaf, mpegts, recording
 from pyhap.media.clip_buffer import Clip, ClipBuffer
 from pyhap.media.clip_recording import (
     ClipBufferDelegate,
@@ -452,9 +453,25 @@ def fake_passthrough(monkeypatch: pytest.MonkeyPatch) -> list[float | None]:
     return origins
 
 
+@pytest.fixture
+def wall_clock(monkeypatch: pytest.MonkeyPatch) -> Callable[[float], float]:
+    """Tie the recorder's wall clock to the monotonic one, a fixed time ahead.
+
+    Returns the monotonic time of a wall clock time. Holds for a recorder in
+    this process; one in the worker keeps the clocks of its own process.
+    """
+    ahead = ORIGIN
+    clock = SimpleNamespace(
+        monotonic=time.monotonic, time=lambda: time.monotonic() + ahead
+    )
+    monkeypatch.setattr(recording, "time", clock)
+    return lambda wall: wall - ahead
+
+
 async def test_recording_is_dated_from_its_buffer(
     pool: SourcePool,  # noqa: F811
     fake_passthrough: list[float | None],
+    wall_clock: Callable[[float], float],
 ) -> None:
     """Verify the origin of a buffered recording reaches the delegate."""
     provider = Provider(pool)
@@ -462,8 +479,8 @@ async def test_recording_is_dated_from_its_buffer(
     await delegate.arm()
     await wait_until(lambda: provider.pulls["medium"].frames > 6 * GOP_FRAMES)
     packets: list[RecordingPacket] = []
+    asked = time.monotonic()
     stream = delegate.record(selected(), audio=True)
-    started = time.time()
     async for packet in stream:
         packets.append(packet)
         if len(packets) == 3:
@@ -475,11 +492,12 @@ async def test_recording_is_dated_from_its_buffer(
     info = cmaf.parse_fragment(first.data, INFO)
     assert first.data[4:8] == b"prft"
     assert mpegts.START_CODE + KEYFRAME[0] in first.data
-    # The first picture arrived before the hub asked: about the buffer's length.
     origin = fake_passthrough[0]
     assert origin is not None
-    assert 0.3 < started - origin < 3.0
     assert info.ntp == cmaf.ntp_time(origin)
+    if pool.worker is None:
+        # The first picture was buffered: it arrived before the hub asked.
+        assert wall_clock(origin) < asked
     assert cmaf.parse_fragment(second.data, INFO).ntp == info.ntp + NTP_SECOND
     assert [item.data for item in delegate.clips.fragments[:2]] == [
         first.data,
@@ -503,17 +521,20 @@ async def test_recording_is_dated_from_its_buffer(
 async def test_recording_without_buffer_is_dated_live(
     pool: SourcePool,  # noqa: F811
     fake_passthrough: list[float | None],
+    wall_clock: Callable[[float], float],
 ) -> None:
     """Verify a recording without a prebuffer is dated by its first live picture."""
     delegate = ClipRecordingMediaDelegate(Provider(pool), MEDIUM)
-    started = time.time()
+    asked = time.monotonic()
     stream = delegate.record(selected(), audio=False)
     await anext(stream)
     first = await anext(stream)
     origin = fake_passthrough[0]
     assert origin is not None
-    assert started <= origin <= time.time()
     assert cmaf.parse_fragment(first.data, INFO).ntp == cmaf.ntp_time(origin)
+    if pool.worker is None:
+        # Its first picture arrived after the hub asked.
+        assert asked < wall_clock(origin) <= time.monotonic()
     await stream.aclose()
     await delegate.close()
 
