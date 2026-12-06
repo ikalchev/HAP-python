@@ -19,7 +19,7 @@ create a new one (unless the choice is already obvious from the session):
   dependencies with `scripts/setup`, which runs:
 
   ```sh
-  pip install -e .[qrcode,talkback]
+  pip install -e .[qrcode,webrtc,recording]
   python3 -m pip install -r requirements_test.txt
   ```
 
