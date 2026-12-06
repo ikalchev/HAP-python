@@ -22,6 +22,7 @@ import pytest
 
 from pyhap.media import MediaError
 from pyhap.media.ingest import (
+    DEFAULT_TIMEOUT,
     MAX_RETRIES,
     IngestClient,
     IngestError,
@@ -29,11 +30,19 @@ from pyhap.media.ingest import (
     user_agent,
 )
 
-pytest.importorskip("httpx")
+from .media_peer import wait_until
+from .test_media_clip_upload import (
+    Clock,
+    clock_fixture,  # noqa: F401 - fixture
+)
+
+httpx = pytest.importorskip("httpx")
 h2_config = pytest.importorskip("h2.config")
 h2_connection = pytest.importorskip("h2.connection")
 h2_events = pytest.importorskip("h2.events")
 h2_settings = pytest.importorskip("h2.settings")
+
+pytestmark = pytest.mark.timeout(30)
 
 PATH_SECRET = "c2VjcmV0LXBhdGgtdG9rZW4"
 QUERY_SECRET = "c2VjcmV0LXF1ZXJ5LXRva2Vu"
@@ -449,11 +458,17 @@ async def test_dropped_connection_gives_up(
     assert result.error
 
 
-async def test_timeout_is_retried(pki: Pki, server: IngestServer) -> None:
+async def test_timeout_is_retried(pki: Pki, server: IngestServer, clock: Clock) -> None:
     """Test an object that gets no answer in time is sent again."""
     server.statuses["segment"] = [HANG, HANG, 201]
-    async with pki.client(server.url(), timeout=0.15) as client:
-        result = await client.put("s/segment_1001.m4s", b"data", "video/mp4")
+    async with pki.client(server.url()) as client:
+        sending = asyncio.ensure_future(
+            client.put("s/segment_1001.m4s", b"data", "video/mp4")
+        )
+        for attempt in (1, 2):
+            await wait_until(lambda: len(server.requests) == attempt)  # noqa: B023
+            clock.advance(DEFAULT_TIMEOUT + 1)
+        result = await sending
     assert (result.status, result.attempts) == (201, 3)
     assert server.connections == 3
 
@@ -472,10 +487,9 @@ async def test_other_objects_survive_a_retry(pki: Pki, server: IngestServer) -> 
     """Test a retry leaves an object on the old connection alone."""
     server.statuses["slow"] = [HANG]
     server.statuses["failing"] = [503, 201]
-    async with pki.client(server.url(), timeout=0.5) as client:
+    async with pki.client(server.url()) as client:
         slow = asyncio.ensure_future(client.put("slow.m4s", b"s", "video/mp4"))
-        while not server.requests:
-            await asyncio.sleep(0.01)
+        await wait_until(lambda: len(server.requests) == 1)
         failing = await client.put("failing.m4s", b"f", "video/mp4")
         assert (failing.status, failing.attempts) == (201, 2)
         # Still waiting on the first connection, not failed by the retry.
@@ -483,6 +497,25 @@ async def test_other_objects_survive_a_retry(pki: Pki, server: IngestServer) -> 
         slow.cancel()
         with pytest.raises(asyncio.CancelledError):
             await slow
+
+
+async def test_answer_over_another_protocol_is_not_trusted(
+    server: IngestServer, client: IngestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test an answer that did not come over HTTP/2 does not count."""
+    handle = httpx.AsyncHTTPTransport.handle_async_request
+
+    async def downgraded(transport: Any, request: Any) -> Any:
+        response = await handle(transport, request)
+        response.extensions["http_version"] = b"HTTP/1.1"
+        return response
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", downgraded)
+    result = await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)
+    assert result == PutResult(0, MAX_RETRIES + 1, "NotHttp2")
+    assert not result.ok
+    # Each attempt went over a connection of its own.
+    assert server.connections == MAX_RETRIES + 1
 
 
 async def test_wrong_host_in_certificate(pki: Pki) -> None:
@@ -656,8 +689,7 @@ async def test_close_ends_objects_on_their_way(pki: Pki, server: IngestServer) -
     server.statuses["slow"] = [HANG]
     client = pki.client(server.url(), timeout=1.5, retry_delay=0.0)
     waiting = asyncio.ensure_future(client.put("slow.m4s", b"data", "video/mp4"))
-    while not server.requests:
-        await asyncio.sleep(0.01)
+    await wait_until(lambda: len(server.requests) == 1)
     await client.close()
     result = await asyncio.wait_for(waiting, 1.0)
     assert (result.status, result.ok) == (0, False)
