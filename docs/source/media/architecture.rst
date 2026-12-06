@@ -208,6 +208,11 @@ The modules
    * - :mod:`pyhap.media.clip_upload`
      - ``ClipUploader``: packages, seals and uploads the clips, one session
        of at most five minutes each
+   * - :mod:`pyhap.media.cmaf`
+     - Clip packaging: content key, sealing, playlists, reading fragmented
+       MP4 (no I/O)
+   * - :mod:`pyhap.media.ingest`
+     - ``IngestClient``: HTTP/2 with mutual TLS to the publishing point
    * - :mod:`pyhap.media.worker`
      - ``MediaWorker``: the loop the sources run on
    * - :mod:`pyhap.media._worker`

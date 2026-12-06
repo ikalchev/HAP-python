@@ -82,8 +82,8 @@ your methods:
 * :meth:`Camera.get_snapshot <pyhap.camera.Camera.get_snapshot>` — serve a
   still image in the requested size. A controller asks for it with the
   ``/resource`` request or, on a camera with ``recording``, over the HomeKit
-  Data Stream; iOS 27 uses only the latter for a camera with the Camera Buffer
-  Management service.
+  Data Stream. Observed with iOS 27: a camera with the Camera Buffer
+  Management service is only asked the latter way.
 
 All of the media hooks may be coroutines; a controller's request waits for
 them, so they must answer quickly (see :doc:`/advanced/async`).
@@ -165,28 +165,31 @@ other services, and uploads each clip a hub commands with a
 :class:`~pyhap.media.clip_upload.ClipUploader`: sealed under the Camera Key,
 to the publishing point the hub provisioned, while the hub still pulls the
 recording. This needs the ``Recording`` extra, without it the camera raises
-``ImportError`` when it is built.
+``ImportError`` when it is built. The camera has one sensor and does not
+override ``handle_recording_stream``. Only cameras with ``multi_tier`` were
+tried with home hubs.
 
 * A clip whose upload fails is dropped and reported to the hub as a failed
   session, with a warning in the log. Nothing is kept or sent again later.
 * A clip holds at most five minutes. The camera ends a longer one itself
-  and carries on at once in a new clip. A hub cuts a recording at the same
-  length; its Start then joins the clip the camera has begun.
+  and carries on at once in a new clip. Hubs on tvOS 27 were seen to cut a
+  recording at the same length; such a Start joins the clip the camera has
+  begun.
 * Stopping the camera ends the clips on their way with the fragments
-  already sent: each gets its closing playlist, so it stays in the Home app
-  at that length. Removing the last pairing drops the uploads and what the
-  hub provisioned.
+  already sent: each gets its closing playlist. Observed with tvOS 27: such
+  a clip stays in the Home app at that length. Removing the last pairing
+  drops the uploads and what the hub provisioned.
 
 A camera with ``multi_tier`` that uploads its clips needs no ``video`` and
 ``audio`` options. Without them it has no ``CameraRTPStreamManagement``
-service and offers no H.264 at all: live view runs over the multi-tier and
+service and produces no H.264 at all: live view runs over the multi-tier and
 WebRTC services, recordings are uploaded in H.265.
 
 * Controllers that do not know the 17.99 services cannot view such a
   camera.
-* Without ``upload`` the options stay required: iOS 27 shows a camera with
-  neither the RTP stream management service nor the Camera Buffer
-  Management service as not responding.
+* Without ``upload`` the options stay required. Observed with iOS 27: a
+  camera with neither the RTP stream management service nor the Camera
+  Buffer Management service is shown as not responding.
 * Observed with home hubs on tvOS 27: they record a camera without the
   service like one with it.
 * Choose before the camera is paired. Leaving the service out changes the
@@ -202,6 +205,11 @@ It differs from the H.264 recording above:
   a fragment is as long as the channel's IRAP interval: give the channel an
   IRAP picture every few seconds. The sample entry is ``hvc1``; with
   ``hev1`` a hub ends the recording (observed with tvOS 27).
+* The Camera Recording Management service offers the H.264 recording
+  configurations all the same, and a hub selects one of them. Observed with
+  tvOS 27: hubs take the H.265 recordings of such a camera, and a camera
+  that named H.265 in the offered configuration was not recorded (observed
+  once).
 * Each fragment starts with a ``prft`` box, written by HAP-python, that
   states when the fragment begins: the wall clock time the recording's first
   picture arrived, plus the media time since. With a prebuffer that is in
@@ -236,6 +244,9 @@ and build the controller yourself:
         ...
 
     buffer = BufferController(camera, ClipBufferDelegate(recording.clips, on_clip))
+
+Such a camera keeps its ``video`` and ``audio`` options: only the ``upload``
+option lets a camera leave them out.
 
 :attr:`~pyhap.camera.Camera.recording_active` and
 :attr:`~pyhap.camera.Camera.recording_audio_active` tell whether the hub turned

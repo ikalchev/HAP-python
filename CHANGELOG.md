@@ -21,7 +21,7 @@ Sections
 ### Added
 - A camera with `multi_tier` and `webrtc` that uploads its clips
   (`"recording": {"upload": ...}`) needs no `video` and `audio` options:
-  without them it has no RTP stream management service and offers no H.264.
+  without them it has no RTP stream management service and produces no H.264.
   Observed with iOS and tvOS 27: such a camera is shown and recorded like
   one with the service. Without `upload` the options stay required. Choose
   before the camera is paired: leaving the service out changes instance IDs.
@@ -37,8 +37,8 @@ Sections
   fragment, each sealed fragment as it arrives, the closing playlist at the
   hub's Stop. A clip whose upload fails is dropped and reported as a failed
   session. A clip on its way when the camera is stopped ends with the
-  fragments already sent. A clip holds at most five minutes: the camera ends a longer one
-  and carries on in a new clip under a new session number
+  fragments already sent. A clip holds at most five minutes: the camera ends
+  a longer one and carries on in a new clip under a new session number
   (`BufferController.continue_upload`, `BufferUpload.continues`), and a
   hub's own cut joins that clip instead of starting another. Needs the
   `Recording` extra, without it the camera raises `ImportError` when it is
@@ -48,13 +48,14 @@ Sections
   stream cannot be closed. `Camera.clip_uploader` is the camera's uploader.
 - Camera snapshots over the HomeKit Data Stream: a camera with `recording`
   answers `dataSend` streams of type `ipcamera.snapshot` from
-  `get_snapshot`/`async_get_snapshot`, like the `/resource` request. iOS 27
-  asks a camera with the Camera Buffer Management service only this way.
+  `get_snapshot`/`async_get_snapshot`, like the `/resource` request.
+  Observed with iOS 27: a camera with the Camera Buffer Management service
+  is only asked this way.
 - `pyhap.media.cmaf`: packaging of the HomeKit Secure Video clips a camera
   with Camera Buffer Management uploads itself. Derives the content key from
   the Camera Key, seals segments with AES-256-GCM, builds the multivariant and
   media playlists and reads codecs, durations and the wall clock from
-  fragmented MP4. No I/O and no service wiring yet.
+  fragmented MP4. The module does no I/O.
 - `pyhap.camera_buffer`: the Camera Buffer Management, Camera Key Management
   and Camera Client Certificate Management services of HomeKit Secure Video
   17.99 (Developer Preview). A `BufferController` answers a hub's certificate
@@ -174,6 +175,12 @@ Sections
 
 ### Changed
 
+- A camera with `recording` now answers snapshot requests over the HomeKit
+  Data Stream (`ipcamera.snapshot`) with `get_snapshot`/`async_get_snapshot`.
+  Before, such a request was refused.
+- A multi-tier camera that records over HDS warns that hubs do not upload
+  its recordings when it starts (`Camera.run()`), no longer when it is
+  built: a `BufferController` may be built on the camera after it.
 - Add Python 3.14 and 3.15 to the supported versions (tox envs, CI matrix, and
   package classifiers).
 - Break the import cycle between the camera and its stream services:
