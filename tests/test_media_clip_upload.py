@@ -21,7 +21,7 @@ from pyhap.camera_buffer import (
 )
 from pyhap.media import ClipUploader, clip_upload, cmaf, ingest
 from pyhap.media.clip_buffer import Clip, ClipBuffer
-from pyhap.media.clip_upload import UPLOAD_ERROR
+from pyhap.media.clip_upload import MAX_UPLOADS, UPLOAD_ERROR
 from pyhap.media.ingest import IngestError, PutResult
 
 from .clip_media import INIT, T0, seconds
@@ -847,6 +847,29 @@ async def test_clips_share_a_connection(bench: Bench) -> None:
         ("stopped", 7),
         ("stopped", 9),
     ]
+
+
+async def test_clips_at_once_are_bounded(bench: Bench) -> None:
+    """Verify the uploader refuses a clip while it uploads as many as it may."""
+    buffer = recording_of(2)
+    bench.sink.gates["segment_1002"] = gate = asyncio.Event()
+    for number in range(1, MAX_UPLOADS + 1):
+        bench.uploader.upload(upload_of(number), stopped_clip(buffer, 2))
+    refused = buffer.clip(T0)
+    with pytest.raises(RuntimeError, match="no more clips at once"):
+        bench.uploader.upload(upload_of(MAX_UPLOADS + 1), refused)
+    assert bench.uploader.running == MAX_UPLOADS == 8
+    # The clip stays the caller's, which ends it.
+    assert not refused.ended
+    refused.close()
+    gate.set()
+    await bench.idle()
+    # There is room again once a clip has ended.
+    bench.uploader.upload(upload_of(MAX_UPLOADS + 1), stopped_clip(buffer, 1))
+    await bench.idle()
+    stopped = [event[1] for event in bench.events() if event[0] == "stopped"]
+    assert sorted(stopped) == list(range(1, MAX_UPLOADS + 2))
+    assert not [event for event in bench.events() if event[0] == "failed"]
 
 
 async def test_new_credentials_get_a_new_connection(bench: Bench) -> None:

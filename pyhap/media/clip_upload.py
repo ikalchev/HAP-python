@@ -75,6 +75,7 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "CLOSE_TIMEOUT",
     "MAX_CLIP_SECONDS",
+    "MAX_UPLOADS",
     "MIN_TARGET_DURATION",
     "PEAK_HEADROOM",
     "RENDITION",
@@ -86,6 +87,9 @@ __all__ = [
 # The longest clip, in seconds. A hub cuts a recording into clips of this
 # length too.
 MAX_CLIP_SECONDS = 300.0
+# The most clips uploaded at once. Each is an upload of its own, of the same
+# fragments where clips overlap.
+MAX_UPLOADS = 8
 # The smallest target duration a media playlist states, in seconds.
 MIN_TARGET_DURATION = 6
 # The multivariant playlist goes out before the clip is recorded. It states
@@ -243,10 +247,13 @@ class ClipUploader:
             credentials of the clip.
         :param clip: The clip. The uploader reads it to its end and closes
             it.
-        :raises RuntimeError: The uploader is closed.
+        :raises RuntimeError: The uploader is closed, or it uploads
+            :data:`MAX_UPLOADS` clips already.
         """
         if self._closed:
             raise RuntimeError("The clip uploader is closed")
+        if len(self._runs) >= MAX_UPLOADS:
+            raise RuntimeError("The clip uploader takes no more clips at once")
         run = _Run(upload, clip)
         task = asyncio.get_running_loop().create_task(self._upload(run, clip))
         self._runs[task] = run
