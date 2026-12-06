@@ -311,3 +311,14 @@ binds the port, decrypts and depacketizes, and calls
 :meth:`Camera.talkback_audio_received <pyhap.camera.Camera.talkback_audio_received>`
 with the audio payload of each packet — however your platform wants to
 consume it.
+
+To replace the entire receive path (UDP socket, SRTP, RTP parse, and
+playback), override
+:meth:`pyhap.camera.Camera.create_talkback_receiver`. It must return an
+object that implements
+:class:`pyhap.camera_talkback.TalkbackReceiverProtocol`.
+The receiver is created during ``set_endpoints`` and started after the
+stream is successfully configured (with the negotiated audio codec
+available). The default implementation returns a
+:class:`pyhap.camera_talkback.TalkbackReceiver` that calls
+:meth:`pyhap.camera.Camera.talkback_audio_received`.

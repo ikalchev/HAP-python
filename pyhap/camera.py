@@ -1933,7 +1933,13 @@ class Camera(Accessory):
     ) -> TalkbackReceiverProtocol:
         """Create the talkback audio receiver.
 
-        Override this method to provide a custom talkback receiver.
+        Override to replace the entire receive path (UDP, SRTP, RTP parse, and
+        playback), for example to hand it to an external media pipeline. The
+        returned object must implement
+        :class:`pyhap.camera_talkback.TalkbackReceiverProtocol`.
+
+        The default returns a :class:`pyhap.camera_talkback.TalkbackReceiver`
+        that calls :meth:`talkback_audio_received` for each payload.
 
         :param session_id: The session ID this audio belongs to.
         :param srtp_key_and_salt: The audio SRTP master key concatenated with the
