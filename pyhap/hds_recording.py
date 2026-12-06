@@ -248,11 +248,16 @@ class RecordingStreamManager:
             reason = self._open_gate(self)
             if reason is not None:
                 return self._reject(reason)
+        stream_id = body["streamId"]
+        # A stream is told from another by its id alone: with the id of a
+        # snapshot that runs, a close of one would end the other.
+        if isinstance(stream_id, int) and stream_id in self._snapshots:
+            return self._reject(RecordingReason.PROTOCOL_ERROR)
         # On one connection a new stream waits for the old task's cleanup, as
         # both share this manager's stream state.
         if self._task is not None and not self._task.done():
             return self._reject(RecordingReason.BUSY)
-        self._stream_id = body["streamId"]
+        self._stream_id = stream_id
         self._closed = False
         self._stopping = False
         self._task = asyncio.get_running_loop().create_task(self._stream())
@@ -291,6 +296,9 @@ class RecordingStreamManager:
         try:
             async with asyncio.timeout(SNAPSHOT_TIMEOUT):
                 image = await self._snapshot_delegate(width, height)
+            if not image:
+                # Sent as it is, it would be a snapshot that succeeded.
+                raise ValueError("The snapshot delegate returned no image")
             # A snapshot carries no dataType.
             for event in _data_events(
                 stream_id, image, self._chunk_size, 1, None, is_last=True
@@ -310,9 +318,13 @@ class RecordingStreamManager:
                 if timed_out
                 else RecordingReason.UNEXPECTED_FAILURE
             )
-            self._connection.send_event(
-                _DATA_SEND, "close", {"streamId": stream_id, "reason": reason}
-            )
+            try:
+                self._connection.send_event(
+                    _DATA_SEND, "close", {"streamId": stream_id, "reason": reason}
+                )
+            except (ConnectionError, RuntimeError):
+                # The connection is gone as well, there is nobody to tell.
+                logger.debug("Snapshot stream %s lost its connection", stream_id)
         finally:
             self._snapshots.pop(stream_id, None)
 

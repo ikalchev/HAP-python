@@ -911,6 +911,101 @@ async def test_snapshot_failure_closes_the_stream(
     assert "camera unreachable" in caplog.text
 
 
+@pytest.mark.parametrize("image", [b"", bytearray()])
+@pytest.mark.asyncio
+async def test_empty_snapshot_is_a_failed_one(
+    image: bytes, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A delegate that returns no image fails its stream, it sends no data."""
+
+    async def snapshot(_width: int, _height: int) -> bytes:
+        return image
+
+    connection, controller, transport, manager = _snapshot_connection(snapshot)
+    _open_snapshot(connection, controller, 5, 2)
+    await _snapshots_done(manager)
+    response, event = _drain_events(controller, transport)
+    assert response.status == HDSStatus.SUCCESS
+    assert (event.topic, event.message) == (
+        "close",
+        {"streamId": 5, "reason": hds_recording.RecordingReason.UNEXPECTED_FAILURE},
+    )
+    assert "Snapshot stream 5 failed" in caplog.text
+    assert "returned no image" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_failed_snapshot_on_a_dead_connection(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A failure nobody can be told of still ends the stream's task cleanly."""
+    release = asyncio.Event()
+
+    async def snapshot(_width: int, _height: int) -> bytes:
+        await release.wait()
+        raise OSError("camera unreachable")
+
+    def send_event(*_args: Any) -> None:
+        raise RuntimeError("HDS connection is not ready to send")
+
+    connection, controller, _transport, manager = _snapshot_connection(snapshot)
+    _open_snapshot(connection, controller, 5, 2)
+    task = manager._snapshots[5]
+    monkeypatch.setattr(connection, "send_event", send_event)
+    release.set()
+    await asyncio.wait([task], timeout=1)
+    assert task.done()
+    assert task.exception() is None
+    assert not manager._snapshots
+    assert "camera unreachable" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_recording_cannot_take_the_id_of_a_snapshot() -> None:
+    """A recording open with the id of a running snapshot is refused."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def snapshot(_width: int, _height: int) -> bytes:
+        started.set()
+        await release.wait()
+        return b"jpeg"
+
+    reasons = hds_recording.RecordingReason
+    connection, controller, transport, manager = _snapshot_connection(snapshot)
+    _open_snapshot(connection, controller, 5, 2)
+    await started.wait()
+    _open(connection, controller, 5, 3)
+    _open(connection, controller, 6, 4)
+    responses = [m for m in _drain_events(controller, transport) if m.kind == RESPONSE]
+    assert [m.message["status"] for m in responses] == [
+        HDSStatus.SUCCESS,
+        reasons.PROTOCOL_ERROR,
+        HDSStatus.SUCCESS,
+    ]
+    assert manager.streaming
+    # Each close ends its own stream: first the recording, the snapshot runs on.
+    _event(connection, controller, "close", {"streamId": 6, "reason": 0})
+    assert not manager.streaming
+    assert list(manager._snapshots) == [5]
+    release.set()
+    await _snapshots_done(manager)
+    assert [
+        e.message["packets"][0]["data"]
+        for e in _drain_events(controller, transport)
+        if e.topic == "data" and e.message["streamId"] == 5
+    ] == [b"jpeg"]
+    # The id is free again once the snapshot has ended.
+    await asyncio.wait([manager._task], timeout=1)
+    _open(connection, controller, 5, 5)
+    (response,) = [
+        m for m in _drain_events(controller, transport) if m.kind == RESPONSE
+    ]
+    assert response.message["status"] == HDSStatus.SUCCESS
+    manager._stop()
+    await asyncio.wait([manager._task], timeout=1)
+
+
 @pytest.mark.parametrize("how", ["close", "connection lost"])
 @pytest.mark.asyncio
 async def test_snapshot_is_cancelled(how: str) -> None:
