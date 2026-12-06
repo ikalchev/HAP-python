@@ -1078,6 +1078,30 @@ async def test_upload_started_and_stopped_at_once(
     delegate.handle_upload_stop.assert_not_awaited()
 
 
+async def test_repeated_stop_without_time_changes_nothing(
+    controller: cb.BufferController, delegate: AsyncMock, hub: Hub
+) -> None:
+    """Verify a Stop that names no time and no action stops the clip once."""
+    await hub.provision(controller)
+    session = os.urandom(8)
+    assert await _command(controller, _upload_value(session, 1)) == 1
+    for _ in range(3):
+        assert await _command(controller, _upload_value(session, 3, None)) == 1
+    (upload,) = delegate.handle_upload_stop.await_args.args
+    assert delegate.handle_upload_stop.await_count == 1
+    assert (upload.stop, upload.stop_action) == (None, None)
+    # Nor does a later Stop with a time move the end.
+    assert await _command(controller, _stop_value(session, NTP + 9)) == 1
+    assert delegate.handle_upload_stop.await_count == 1
+    assert upload.stop is None
+    # The clip that carries it on is stopped too: no Start joins it.
+    follow = controller.continue_upload(upload, NTP + 5)
+    assert await _command(controller, _upload_value(session, 3, None)) == 2
+    assert await _command(controller, _upload_value(os.urandom(8), 1, NTP + 5)) == 3
+    assert delegate.handle_upload_stop.await_count == 1
+    assert follow.continues is upload
+
+
 async def test_failed_stop_hook_still_answers(
     controller: cb.BufferController,
     delegate: AsyncMock,

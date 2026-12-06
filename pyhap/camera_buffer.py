@@ -533,6 +533,8 @@ class BufferUpload:
     stop: int | None = None
     stop_action: BufferStopAction | int | None = None
     continues: BufferUpload | None = None
+    # A Stop can come without a time and without an action.
+    _stopped: bool = field(default=False, init=False, repr=False)
 
 
 class BufferDelegate(Protocol):
@@ -921,6 +923,7 @@ class BufferController:
             stop_action=upload.stop_action,
             continues=upload,
         )
+        follow._stopped = upload._stopped
         for session_id, known in self._uploads.items():
             if known is upload:
                 self._uploads[session_id] = follow
@@ -933,7 +936,7 @@ class BufferController:
     def _join(self, start: int | None) -> BufferUpload | None:
         """The clip the camera carried on that a Start at ``start`` is for."""
         for follow in reversed(self._continued):
-            if follow.stop is not None or follow.stop_action is not None:
+            if follow._stopped:
                 continue
             if (
                 start is None
@@ -1252,6 +1255,7 @@ class BufferController:
         if command.command == BufferUploadCommandType.START_AND_STOP:
             upload.stop = command.stop
             upload.stop_action = command.stop_action
+            upload._stopped = True
         # Known before the hook runs, a repeated Start must not start it twice.
         self._uploads[command.session_id] = upload
         self._named[command.session_id] = upload
@@ -1306,11 +1310,12 @@ class BufferController:
                 upload = upload.continues
             if upload is not newest:
                 return upload.number
-        if upload.stop_action is not None or upload.stop is not None:
+        if upload._stopped:
             # A repeated Stop changes nothing.
             return upload.number
         upload.stop = command.stop
         upload.stop_action = command.stop_action
+        upload._stopped = True
         if upload in self._continued:
             self._continued.remove(upload)
         try:
