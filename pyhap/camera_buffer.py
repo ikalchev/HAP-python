@@ -45,6 +45,7 @@ from cryptography.x509.oid import NameOID
 
 from pyhap import hksv3
 from pyhap.camera_stream import DEFAULT_HOOK_TIMEOUT, check_hook_timeout
+from pyhap.characteristic import ADMIN_ONLY_WRITE, PROP_ADMIN_ONLY_ACCESS
 from pyhap.const import HAP_SERVER_STATUS
 from pyhap.context import CharReadContext, CharWriteContext
 from pyhap.delegates import CharacteristicDelegate
@@ -568,7 +569,15 @@ class _WriteDelegate(CharacteristicDelegate):
         self._controller = controller
 
     async def on_get(self, context: CharReadContext) -> Any:
-        return context.characteristic.value
+        controller = self._controller
+        char = context.characteristic
+        if char is controller._publishing_point_char and not (
+            controller.camera.driver.state.is_admin(context.client_uuid)
+        ):
+            # The address is a credential. The driver has no admin only
+            # reads, and its status for them is not a callback's to answer.
+            raise HapStatusError(HAP_SERVER_STATUS.INSUFFICIENT_AUTHORIZATION)
+        return char.value
 
     async def on_set(self, value: Any, context: CharWriteContext) -> Any:
         return await self._controller._write(context.characteristic, value)
@@ -617,6 +626,12 @@ class BufferController:
     of certificate, Camera Key and publishing point is missing and from
     :data:`RENEWAL_WINDOW` before the certificate runs out, which makes a
     hub provision the camera again.
+
+    Only a pairing with admin rights may write the certificate request, the
+    client certificate, the Camera Key, the publishing point, an upload
+    command and an event command, and read the publishing point: whoever
+    provisions the camera gets its clips. Hubs were seen to write with an
+    admin pairing.
 
     ``delegate`` gets the hub's verdicts and upload commands. Without one,
     and without a complete set of credentials, an upload command is
@@ -692,6 +707,17 @@ class BufferController:
         }
         for char in self._handlers:
             char.delegate = write_delegate
+        # Whoever provisions the camera gets its clips, so only an admin may.
+        # The driver refuses the write of anybody else before it is stored.
+        for char in (
+            self._upload_char,
+            self._event_char,
+            self._publishing_point_char,
+            self._key_char,
+            self._csr_char,
+            self._certificate_char,
+        ):
+            char.override_properties({PROP_ADMIN_ONLY_ACCESS: [ADMIN_ONLY_WRITE]})
         camera._buffer = self
         self.restore()
 

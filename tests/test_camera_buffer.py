@@ -31,7 +31,10 @@ from pyhap.util import base64_to_bytes, to_base64_str
 from tests.conftest import STREAM_SENSOR, client_write
 
 CLIENT = ("10.0.0.9", 5000)
+ADMIN = uuid.UUID("7d0d1ee9-46fe-4a56-a115-69df3f6860c1")
+USER = uuid.UUID("7d0d1ee9-46fe-4a56-a115-69df3f6860c2")
 INVALID = HAP_SERVER_STATUS.INVALID_VALUE_IN_REQUEST
+REFUSED = HAP_SERVER_STATUS.INSUFFICIENT_PRIVILEGES
 NEEDS_UPDATE = to_base64_str(b"\x01\x01\x01")
 UP_TO_DATE = to_base64_str(b"\x01\x01\x00")
 TOKEN = "3f9c2a7b5d1e4c8a9b0f1e2d3c4b5a69"
@@ -60,10 +63,28 @@ def _driver(tmp_path: pathlib.Path) -> AccessoryDriver:
     )
 
 
+def _pair(driver: AccessoryDriver, client: uuid.UUID, admin: bool = True) -> None:
+    driver.state.add_paired_client(
+        str(client).encode(), bytes(32), b"\x01" if admin else b"\x00"
+    )
+
+
+def _admin(driver: AccessoryDriver) -> uuid.UUID:
+    """An admin pairing of the driver, like a hub's. Paired if it has none."""
+    state = driver.state
+    for client in state.paired_clients:
+        if state.is_admin(client):
+            return client
+    _pair(driver, ADMIN)
+    return ADMIN
+
+
 @pytest.fixture(name="driver")
 async def driver_fixture(tmp_path: pathlib.Path) -> AsyncIterator[AccessoryDriver]:
     with patch("pyhap.accessory_driver.AccessoryDriver.async_persist"):
-        yield _driver(tmp_path)
+        driver = _driver(tmp_path)
+        _pair(driver, ADMIN)
+        yield driver
 
 
 def _build(
@@ -100,10 +121,15 @@ async def _write(
     *,
     timed: bool = False,
     response: bool = True,
+    client: uuid.UUID | None = None,
 ) -> tuple[int, bytes | None]:
-    """Write like a hub, return the status and the write response."""
+    """Write like a hub, return the status and the write response.
+
+    A hub writes with an admin pairing. ``client`` is another pairing.
+    """
     camera = controller.camera
     driver = camera.driver
+    client = client or _admin(driver)
     value = data if isinstance(data, str) else to_base64_str(data)
     query: dict[str, Any] = {
         "characteristics": [
@@ -119,7 +145,9 @@ async def _write(
         pid = int.from_bytes(os.urandom(4), "big")
         driver.prepare({"ttl": 10000, "pid": pid}, CLIENT)
         query["pid"] = pid
-    result = await driver._set_characteristics_for_controller(query, CLIENT, 9.0)
+    result = await driver._set_characteristics_for_controller(
+        query, CLIENT, 9.0, client_uuid=client
+    )
     if result is None:
         return 0, None
     (rep,) = result["characteristics"]
@@ -127,12 +155,24 @@ async def _write(
     return int(rep["status"]), None if answer is None else base64_to_bytes(answer)
 
 
-async def _read(controller: cb.BufferController, char: Characteristic) -> Any:
+async def _read_rep(
+    controller: cb.BufferController, char: Characteristic, client: uuid.UUID
+) -> dict[str, Any]:
+    """The answer to a read of one characteristic by ``client``."""
     camera = controller.camera
     response = await camera.driver._get_characteristics_for_controller(
-        [f"{camera.aid}.{camera.iid_manager.get_iid(char)}"], CLIENT, 9.0
+        [f"{camera.aid}.{camera.iid_manager.get_iid(char)}"],
+        CLIENT,
+        9.0,
+        client_uuid=client,
     )
     (rep,) = response["characteristics"]
+    return dict(rep)
+
+
+async def _read(controller: cb.BufferController, char: Characteristic) -> Any:
+    """Read like a hub, with an admin pairing."""
+    rep = await _read_rep(controller, char, _admin(controller.camera.driver))
     assert rep.get("status", 0) == 0
     return rep["value"]
 
@@ -488,6 +528,70 @@ async def test_camera_knows_its_controller(driver: AccessoryDriver) -> None:
     assert camera.buffer_controller is None
     controller = cb.BufferController(camera)
     assert camera.buffer_controller is controller
+
+
+# --- Privileges --------------------------------------------------------------
+
+
+async def test_only_an_admin_provisions_the_camera(
+    controller: cb.BufferController, delegate: AsyncMock, hub: Hub
+) -> None:
+    """Verify a pairing without admin rights changes nothing a hub wrote."""
+    driver = controller.camera.driver
+    _pair(driver, USER, admin=False)
+    await hub.provision(controller)
+    before = controller.credentials
+    assert before is not None
+    stored = dict(driver.accessory_state(1)[cb.STATE_KEY])
+    other = Hub()
+    for char, value in (
+        (
+            controller._publishing_point_char,
+            other.publishing_point_value("https://other.example/x/"),
+        ),
+        (controller._publishing_point_char, b""),
+        (controller._key_char, other.key_value()),
+        (controller._key_char, b""),
+        (controller._certificate_char, b""),
+        (controller._csr_char, item(1, b"n" * 32)),
+        (controller._upload_char, _upload_value(b"session", 1)),
+        (controller._event_char, item(1, b"\x02")),
+    ):
+        status, answer = await _write(controller, char, value, client=USER)
+        assert (status, answer) == (REFUSED, None), char.display_name
+    assert controller.credentials == before
+    assert driver.accessory_state(1)[cb.STATE_KEY] == stored
+    assert controller._key_char.value == ""
+    delegate.handle_upload_start.assert_not_awaited()
+    assert not controller.needs_update
+
+
+async def test_only_an_admin_reads_the_publishing_point(
+    controller: cb.BufferController, hub: Hub
+) -> None:
+    driver = controller.camera.driver
+    _pair(driver, USER, admin=False)
+    await hub.provision(controller)
+    char = controller._publishing_point_char
+    written = to_base64_str(hub.publishing_point_value())
+    assert await _read_rep(controller, char, ADMIN) == {
+        "aid": 1,
+        "iid": controller.camera.iid_manager.get_iid(char),
+        "status": 0,
+        "value": written,
+    }
+    rep = await _read_rep(controller, char, USER)
+    assert rep["status"] == HAP_SERVER_STATUS.INSUFFICIENT_AUTHORIZATION
+    assert "value" not in rep
+    # The accessory database lists it without its value.
+    for client, shown in ((ADMIN, True), (USER, False)):
+        database = await driver._get_accessories_for_controller(
+            CLIENT, 9.0, client_uuid=client
+        )
+        assert (written in json.dumps(database)) is shown
+    # What is no credential is for every pairing.
+    rep = await _read_rep(controller, controller._status_char, USER)
+    assert (rep["status"], rep["value"]) == (0, UP_TO_DATE)
 
 
 # --- Certificate request and certificate -------------------------------------
@@ -1475,9 +1579,8 @@ async def test_last_unpair_forgets_everything(
 ) -> None:
     camera = controller.camera
     driver = camera.driver
-    clients = [uuid.uuid4(), uuid.uuid4()]
-    for client in clients:
-        driver.state.add_paired_client(str(client).encode(), b"\x00" * 32, b"\x01")
+    clients = [uuid.uuid4(), ADMIN]
+    _pair(driver, clients[0])
     await hub.provision(controller)
     controller.motion_changed(True)
     await _write(controller, controller._upload_char, _upload_value(b"session", 1))
