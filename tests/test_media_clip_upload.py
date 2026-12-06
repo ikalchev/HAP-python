@@ -179,6 +179,27 @@ def bench_fixture() -> Bench:
     return Bench()
 
 
+class Clock:
+    """Moves the clock of the event loop ahead, so a timer is due at once."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._monkeypatch = monkeypatch
+        self._ahead = 0.0
+
+    def advance(self, seconds: float) -> None:
+        """Let ``seconds`` pass. Timers that are due run as the loop goes on."""
+        if not self._ahead:
+            loop = asyncio.get_running_loop()
+            real = loop.time
+            self._monkeypatch.setattr(loop, "time", lambda: real() + self._ahead)
+        self._ahead += seconds
+
+
+@pytest.fixture(name="clock")
+def clock_fixture(monkeypatch: pytest.MonkeyPatch) -> Clock:
+    return Clock(monkeypatch)
+
+
 def recording_of(count: int, length: float = 2.0, **options: Any) -> ClipBuffer:
     """A buffer with a running recording of ``count`` fragments."""
     options.setdefault("stop_grace", 0.05)
@@ -847,6 +868,60 @@ async def test_clips_share_a_connection(bench: Bench) -> None:
         ("stopped", 7),
         ("stopped", 9),
     ]
+
+
+async def test_idle_connection_is_closed_after_a_while(
+    bench: Bench, clock: Clock
+) -> None:
+    """Verify a connection no clip uses is not kept with its key for ever."""
+    bench.uploader.upload(upload_of(7), stopped_clip(recording_of(1), 1))
+    await bench.idle()
+    assert bench.sink.closed == 0
+    clock.advance(ingest.KEEPALIVE + 1)
+    await wait_until(lambda: bench.sink.closed == 1)
+    # The next clip connects anew.
+    bench.uploader.upload(upload_of(8), stopped_clip(recording_of(1), 1))
+    await bench.idle()
+    assert len(bench.sinks) == 2
+    assert bench.events()[-1] == ("stopped", 8)
+    await bench.uploader.close()
+    assert [sink.closed for sink in bench.sinks] == [1, 1]
+
+
+async def test_connection_in_use_is_kept(bench: Bench, clock: Clock) -> None:
+    """Verify the time a connection is kept counts from its last clip."""
+    sink = bench.sink
+    bench.uploader.upload(upload_of(7), stopped_clip(recording_of(1), 1))
+    await bench.idle()
+    clock.advance(ingest.KEEPALIVE / 2)
+    sink.gates["session_8/video/segment_1001"] = gate = asyncio.Event()
+    bench.uploader.upload(upload_of(8), stopped_clip(recording_of(1), 1))
+    await wait_until(lambda: len(sink.held) == 1)
+    clock.advance(ingest.KEEPALIVE)
+    gate.set()
+    await bench.idle()
+    assert bench.events()[-1] == ("stopped", 8)
+    clock.advance(ingest.KEEPALIVE / 2)
+    # Room for a timer that still counted from the first clip.
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert sink.closed == 0
+    assert len(bench.sinks) == 1
+    clock.advance(ingest.KEEPALIVE)
+    await wait_until(lambda: sink.closed == 1)
+
+
+async def test_close_ends_the_wait_of_an_idle_connection(
+    bench: Bench, clock: Clock
+) -> None:
+    sink = bench.sink
+    bench.uploader.upload(upload_of(7), stopped_clip(recording_of(1), 1))
+    await bench.idle()
+    lease = bench.uploader._leases[0]
+    assert lease.expiry is not None
+    await bench.uploader.close()
+    assert lease.expiry is None
+    assert sink.closed == 1
 
 
 async def test_clips_at_once_are_bounded(bench: Bench) -> None:

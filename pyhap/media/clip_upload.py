@@ -47,12 +47,12 @@ Needs the ``Recording`` extra (``httpx`` with HTTP/2).
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Coroutine
 import contextlib
 from dataclasses import dataclass, field
 import logging
 import math
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from . import cmaf, ingest
 from .clip_buffer import (
@@ -166,7 +166,7 @@ class _Run:
     cancelled: str | None = None
 
 
-@dataclass
+@dataclass(eq=False)
 class _Lease:
     """The connection of one set of credentials and the clips that use it."""
 
@@ -175,6 +175,14 @@ class _Lease:
     users: int = 0
     # Set once the credentials are gone: closed when its last clip ends.
     void: bool = False
+    # Closes the connection once no clip has used it for a while.
+    expiry: asyncio.TimerHandle | None = field(default=None, repr=False)
+
+    def keep(self) -> None:
+        """Stop the timer that closes the connection."""
+        if self.expiry is not None:
+            self.expiry.cancel()
+            self.expiry = None
 
 
 class ClipUploader:
@@ -188,7 +196,8 @@ class ClipUploader:
     it.
 
     One connection per set of credentials is kept and used by every clip
-    that runs.
+    that runs. It is closed, and the credentials are let go, once no clip
+    has used it for :data:`pyhap.media.ingest.KEEPALIVE` seconds.
 
     A clip that is recorded faster than it is uploaded keeps the fragments
     that wait, up to the ``max_bytes`` of its
@@ -279,7 +288,7 @@ class ClipUploader:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        self._drop_idle_task(loop)
+        self._track(loop, self._drop_idle())
 
     async def close(self) -> None:
         """End the uploads and close the connections, e.g. on shutdown.
@@ -325,6 +334,7 @@ class ClipUploader:
             await asyncio.gather(*closing, return_exceptions=True)
         leases, self._leases = self._leases, []
         for lease in leases:
+            lease.keep()
             await _close(lease.sink)
 
     def _done(self, task: asyncio.Task[None]) -> None:
@@ -354,17 +364,20 @@ class ClipUploader:
             )
         else:
             self._leases.remove(lease)
+            lease.keep()
         # The newest credentials last.
         self._leases.append(lease)
         lease.users += 1
         return lease
 
-    def _drop_idle_task(self, loop: asyncio.AbstractEventLoop) -> asyncio.Task[None]:
-        """Run :meth:`_drop_idle` in a task :meth:`close` waits for."""
-        closing = loop.create_task(self._drop_idle())
-        self._closing.add(closing)
-        closing.add_done_callback(self._closing.discard)
-        return closing
+    def _track(
+        self, loop: asyncio.AbstractEventLoop, closing: Coroutine[Any, Any, None]
+    ) -> asyncio.Task[None]:
+        """Run ``closing`` in a task :meth:`close` waits for."""
+        task = loop.create_task(closing)
+        self._closing.add(task)
+        task.add_done_callback(self._closing.discard)
+        return task
 
     async def _drop_idle(self) -> None:
         """Close the connections of credentials the hub has replaced."""
@@ -378,8 +391,28 @@ class ClipUploader:
         # several clips at once.
         for lease in idle:
             self._leases.remove(lease)
+            lease.keep()
+        if (
+            newest is not None
+            and newest.users <= 0
+            and newest.expiry is None
+            and not newest.void
+        ):
+            # Kept for the next clip, but not for ever: with it the client
+            # key stays loaded.
+            newest.expiry = asyncio.get_running_loop().call_later(
+                ingest.KEEPALIVE, self._expire, newest
+            )
         for lease in idle:
             await _close(lease.sink)
+
+    def _expire(self, lease: _Lease) -> None:
+        """Close a connection no clip has used for the keepalive time."""
+        lease.expiry = None
+        if lease.users > 0 or lease not in self._leases:
+            return
+        self._leases.remove(lease)
+        self._track(asyncio.get_running_loop(), _close(lease.sink))
 
     # --- One clip ----------------------------------------------------------------
 
@@ -413,7 +446,7 @@ class ClipUploader:
                 # Cancelled or not, a connection nobody needs is closed.
                 with contextlib.suppress(asyncio.CancelledError):
                     await asyncio.shield(
-                        self._drop_idle_task(asyncio.get_running_loop())
+                        self._track(asyncio.get_running_loop(), self._drop_idle())
                     )
 
     async def _sessions(
