@@ -594,12 +594,17 @@ async def test_close_ends_the_uploads(bench: Bench) -> None:
     bench.uploader.upload(upload_of(8), opening)
     waiting = recording_of(0).clip(T0)
     bench.uploader.upload(upload_of(9), waiting)
-    await asyncio.sleep(0.05)
+    await wait_until(lambda: "session_8/index.m3u8" in sink.held)
     assert bench.uploader.running == 3
     await bench.uploader.close()
     assert bench.uploader.running == 0
     # Session 8 had not started, clip 9 had no fragment yet.
-    assert bench.events() == [("started", 7), ("stopped", 7)]
+    assert bench.events() == [
+        ("started", 7),
+        ("stopped", 7),
+        ("failed", 8, UPLOAD_ERROR),
+        ("failed", 9, UPLOAD_ERROR),
+    ]
     assert sink.body(f"session_7/{PLAYLIST}") == (
         cmaf.media_playlist("video", KEY, 6, [2.0]).encode()
     )
@@ -610,6 +615,22 @@ async def test_close_ends_the_uploads(bench: Bench) -> None:
         bench.uploader.upload(upload_of(10), recording_of(1).clip(T0))
     await bench.uploader.close()
     assert sink.closed == 1
+
+
+async def test_close_right_after_a_clip_was_taken(bench: Bench) -> None:
+    """Verify a clip whose upload has not run yet is ended and reported."""
+    buffer = recording_of(2)
+    clip = buffer.clip(T0)
+    bench.uploader.upload(upload_of(), clip)
+    await bench.uploader.close()
+    assert bench.uploader.running == 0
+    assert clip.ended
+    # The recording feeds the clip no more.
+    assert buffer.clips == ()
+    assert bench.log == [("failed", 7, UPLOAD_ERROR)]
+    assert bench.sinks == []
+    await bench.uploader.close()
+    assert bench.log == [("failed", 7, UPLOAD_ERROR)]
 
 
 async def test_close_before_the_first_fragment_is_sent(bench: Bench) -> None:
@@ -741,6 +762,19 @@ async def test_abort_drops_the_uploads_silently(bench: Bench) -> None:
     assert len(bench.sinks) == 2
     await bench.uploader.close()
     assert [sink.closed for sink in bench.sinks] == [1, 1]
+
+
+async def test_abort_right_after_a_clip_was_taken(bench: Bench) -> None:
+    """Verify a clip whose upload has not run yet is ended without a word."""
+    buffer = recording_of(2)
+    clip = buffer.clip(T0)
+    bench.uploader.upload(upload_of(), clip)
+    bench.uploader.abort()
+    assert clip.ended
+    assert buffer.clips == ()
+    await bench.idle()
+    assert bench.log == []
+    assert bench.sinks == []
 
 
 async def test_abort_closes_an_idle_connection(bench: Bench) -> None:

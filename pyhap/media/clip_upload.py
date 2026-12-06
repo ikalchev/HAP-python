@@ -27,7 +27,8 @@ controller as a failed session.
 A clip that is on its way when the uploader closes, e.g. as the camera is
 stopped, ends there: its closing playlist names the fragments the
 publishing point holds. Observed with the Home app on macOS 27: without it
-the clip is listed with a length of 0:00.
+the clip is listed with a length of 0:00. A clip whose session has not
+started by then is reported as failed.
 
 A session holds at most :data:`MAX_CLIP_SECONDS`. The uploader ends a clip
 where its next fragment would end later than that after the clip's start
@@ -149,6 +150,7 @@ class _Run:
     """A clip being uploaded, the sessions it is cut into one after another."""
 
     upload: BufferUpload
+    clip: Clip
     session: _Session | None = None
     # Whether the controller knows how the session of ``upload`` ended.
     settled: bool = False
@@ -239,7 +241,7 @@ class ClipUploader:
         """
         if self._closed:
             raise RuntimeError("The clip uploader is closed")
-        run = _Run(upload)
+        run = _Run(upload, clip)
         task = asyncio.get_running_loop().create_task(self._upload(run, clip))
         self._runs[task] = run
         task.add_done_callback(self._done)
@@ -251,7 +253,9 @@ class ClipUploader:
         and the controller has forgotten its sessions. The uploader stays
         usable.
         """
-        for task in self._runs:
+        for task, run in self._runs.items():
+            # A task that has not run yet never gets to close its clip.
+            run.clip.close()
             task.cancel()
         for lease in self._leases:
             lease.void = True
@@ -270,24 +274,35 @@ class ClipUploader:
         point holds: its closing playlist is sent, for at most
         :data:`CLOSE_TIMEOUT` seconds, and the session is complete. If it
         holds no fragment or the playlist is not taken, the session is
-        reported as failed. The uploader takes no clip afterwards.
+        reported as failed, and so is a clip whose session had not started.
+        The uploader takes no clip afterwards.
 
         A call while the uploader closes waits for that to end.
         """
-        self._closed = True
         if self._shutdown is None:
-            self._shutdown = asyncio.get_running_loop().create_task(self._shut_down())
+            self._closed = True
+            runs = dict(self._runs)
+            for task, run in runs.items():
+                # A task that has not run yet never gets to close its clip.
+                run.clip.close()
+                task.cancel()
+            self._shutdown = asyncio.get_running_loop().create_task(
+                self._shut_down(runs)
+            )
         # A caller that gives up must not take the shutdown along.
         await asyncio.shield(self._shutdown)
 
-    async def _shut_down(self) -> None:
-        """End the uploads and close the connections, once."""
-        tasks = list(self._runs)
-        for task in tasks:
-            task.cancel()
-        tasks += self._closing
+    async def _shut_down(self, runs: dict[asyncio.Task[None], _Run]) -> None:
+        """Wait for the cancelled uploads and close the connections."""
+        tasks = [*runs, *self._closing]
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        for run in runs.values():
+            if not run.settled:
+                # The hub has the number of a session that never started, or
+                # of a clip whose task never ran.
+                run.settled = True
+                self._report_failed(run.upload.number)
         leases, self._leases = self._leases, []
         for lease in leases:
             await _close(lease.sink)
@@ -356,6 +371,7 @@ class ClipUploader:
                 logger.info(
                     "Clip %d has no fragment: %s", run.upload.number, clip.reason
                 )
+                run.settled = True
                 self._report_failed(run.upload.number)
         except asyncio.CancelledError:
             if self._closed and lease is not None:
