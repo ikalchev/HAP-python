@@ -14,9 +14,9 @@ MP4 bytes is the accessory's job.
 
 A controller also asks for snapshots this way: a ``dataSend`` stream of type
 ``ipcamera.snapshot`` whose open carries the image size. The accessory answers
-with the JPEG as the one piece of data of that stream. iOS 27 fetches the
-snapshots of a camera with the Camera Buffer Management service only over
-HDS, not with the ``/resource`` request.
+with the JPEG as the one piece of data of that stream. Observed with iOS 27:
+a controller asks a camera with the Camera Buffer Management service for its
+snapshots this way and does not send the ``/resource`` request.
 """
 
 from __future__ import annotations
