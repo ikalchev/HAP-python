@@ -26,6 +26,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 import datetime as dt
 import json
+import math
 import os
 import uuid
 
@@ -608,16 +609,25 @@ def ntp_time(unix_time: float) -> int:
     """The 64-bit NTP timestamp of a Unix time.
 
     Seconds since 1900 in the upper 32 bits, the fraction of a second in the
-    lower.
+    lower. The seconds wrap as those of an NTP timestamp do: the first era
+    ends on 2036-02-07 at 06:28:16 UTC, and a later time counts from there.
+
+    :raises CmafError: The time is not a finite number.
     """
-    timestamp = round((unix_time + NTP_UNIX_OFFSET) * (1 << 32))
-    if not 0 <= timestamp < 1 << 64:
-        raise CmafError("time outside the NTP era")
-    return timestamp
+    if not math.isfinite(unix_time):
+        raise CmafError("the time is not a finite number")
+    return round((unix_time + NTP_UNIX_OFFSET) * (1 << 32)) % (1 << 64)
 
 
 def unix_time(ntp: int) -> float:
-    """The Unix time of a 64-bit NTP timestamp."""
+    """The Unix time of a 64-bit NTP timestamp.
+
+    A timestamp does not tell its era. One whose first bit is clear is taken
+    for a time of the era that begins in 2036, as RFC 4330 reads it, so the
+    times from 1968 to 2104 come back as :func:`ntp_time` got them.
+    """
+    if ntp < 1 << 63:
+        ntp += 1 << 64
     return ntp / (1 << 32) - NTP_UNIX_OFFSET
 
 

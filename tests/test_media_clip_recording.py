@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import calendar
 from collections.abc import Callable
 import logging
 import time
@@ -146,6 +147,22 @@ def test_dater_without_decode_times() -> None:
     assert dated[2].data[24:32] == (4 * TIMESCALE).to_bytes(8, "big")
 
 
+def test_dater_counts_across_the_end_of_the_ntp_era() -> None:
+    """Verify fragments are dated past 2036-02-07, where the timestamp wraps."""
+    era_end = calendar.timegm((2036, 2, 7, 6, 28, 16))
+    dater = FragmentDater(INFO, lambda: era_end - 1.0)
+    dated = [dater.date(fragment(index * TIMESCALE)) for index in range(3)]
+    assert [item.start for item in dated] == [(1 << 64) - NTP_SECOND, 0, NTP_SECOND]
+    assert [cmaf.unix_time(item.start) for item in dated] == [
+        era_end - 1.0,
+        era_end,
+        era_end + 1.0,
+    ]
+    assert [cmaf.parse_fragment(item.data, INFO).ntp for item in dated] == [
+        item.start for item in dated
+    ]
+
+
 def test_dater_refuses_a_fragment_without_video() -> None:
     """Verify a fragment of the audio track alone is not dated."""
     dater = FragmentDater(INFO, lambda: ORIGIN)
@@ -187,6 +204,25 @@ async def test_packets_carry_prft_and_fill_the_buffer() -> None:
         assert packet.data.endswith(b"mdat")
     # The recording has ended; its fragments stay for late commands.
     assert not delegate.clips.recording
+    await delegate.close()
+
+
+async def test_packets_after_the_end_of_the_ntp_era() -> None:
+    """Verify a recording after 2036-02-07 loses no fragment."""
+    origin = float(calendar.timegm((2036, 2, 7, 6, 28, 17)))
+    delegate = delegate_of()
+    reader = reader_of(INIT, fragment(0), fragment(TIMESCALE))
+    packets = [p async for p in delegate._packets(reader, lambda: origin)]
+    assert [(len(p.data) > 0, p.is_last) for p in packets] == [
+        (True, False),
+        (True, False),
+        (True, False),
+        (False, True),
+    ]
+    assert [cmaf.unix_time(item.start) for item in delegate.clips.fragments] == [
+        origin,
+        origin + 1.0,
+    ]
     await delegate.close()
 
 

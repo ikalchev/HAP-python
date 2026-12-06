@@ -8,6 +8,7 @@ fragments each, with the ``mdat`` payloads dropped.
 from __future__ import annotations
 
 import base64
+import calendar
 import contextlib
 import json
 import uuid
@@ -253,10 +254,27 @@ def test_ntp_time_round_trip() -> None:
     assert cmaf.ntp_time(0) == cmaf.NTP_UNIX_OFFSET << 32
     assert cmaf.ntp_time(1796457600.5) == (4005446400 << 32) + (1 << 31)
     assert cmaf.unix_time(cmaf.ntp_time(1796457600.25)) == 1796457600.25
-    with pytest.raises(CmafError, match="NTP era"):
-        cmaf.ntp_time(-3e9)
-    with pytest.raises(CmafError, match="NTP era"):
-        cmaf.ntp_time(3e9)
+
+
+def test_ntp_time_wraps_at_the_end_of_an_era() -> None:
+    """Test a time after 2036-02-07 06:28:16 UTC counts from there again."""
+    era_end = calendar.timegm((2036, 2, 7, 6, 28, 16))
+    assert cmaf.ntp_time(era_end - 0.5) == (1 << 64) - (1 << 31)
+    assert cmaf.ntp_time(era_end) == 0
+    assert cmaf.ntp_time(era_end + 1.5) == (1 << 32) + (1 << 31)
+    # Both eras read back: a timestamp is a time between 1968 and 2104.
+    for time in (-61e6, 0.0, 1796457600.25, era_end - 0.5, era_end, 3e9, 4.2e9):
+        assert cmaf.unix_time(cmaf.ntp_time(time)) == time
+    # 1968-01-20 03:14:08 and a second before 2104-02-26 09:42:24.
+    assert cmaf.unix_time(1 << 63) == -61505152.0
+    assert cmaf.unix_time((1 << 63) - (1 << 32)) == 4233462143.0
+
+
+@pytest.mark.parametrize("time", [float("nan"), float("inf"), float("-inf")])
+def test_ntp_time_needs_a_number(time: float) -> None:
+    """Test a time that is no number is refused with CmafError."""
+    with pytest.raises(CmafError, match="finite"):
+        cmaf.ntp_time(time)
 
 
 def test_prft_box_layout() -> None:

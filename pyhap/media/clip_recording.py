@@ -152,6 +152,8 @@ class FragmentDater:
             self._first = (cmaf.ntp_time(origin), ticks)
         first_ntp, first_ticks = self._first
         start = first_ntp + (ticks - first_ticks) * NTP_SECOND // timescale
+        # A timestamp has 64 bits: past the end of an NTP era it wraps.
+        start %= 1 << 64
         prft = cmaf.prft_box(start, ticks, self._video.track_id)
         return DatedFragment(start, info.duration, prft + fragment)
 
