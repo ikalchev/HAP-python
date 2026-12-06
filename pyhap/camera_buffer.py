@@ -595,16 +595,20 @@ class _CharDelegate(CharacteristicDelegate):
 
 @dataclass
 class _Provisioned:
-    """What the hub handed the camera."""
+    """What the hub handed the camera.
 
-    client_key: ec.EllipticCurvePrivateKey | None = None
+    The key and the values as written stay out of the ``repr``: a traceback
+    that shows local variables must not show the publishing point.
+    """
+
+    client_key: ec.EllipticCurvePrivateKey | None = field(default=None, repr=False)
     certificate: ClientCertificate | None = None
     # The value as the hub wrote it, a hub reads back what it wrote.
-    certificate_value: str = ""
+    certificate_value: str = field(default="", repr=False)
     not_valid_after: dt.datetime | None = None
     camera_key: CameraKey | None = None
     publishing_point: PublishingPoint | None = None
-    publishing_point_value: str = ""
+    publishing_point_value: str = field(default="", repr=False)
     next_session: int = 1
     # The stored session number: no number from it on was handed out.
     reserved: int = 1

@@ -1945,8 +1945,11 @@ async def test_secrets_stay_out_of_logs_and_messages(
             repr(credentials),
             repr(controller._provisioned.camera_key),
             repr(controller._provisioned.publishing_point),
+            repr(controller._provisioned),
+            repr(restored._provisioned),
         ]
     )
+    assert "PublishingPoint(host='ingest.example'" in repr(controller._provisioned)
     for secret in secrets:
         assert secret not in shown, secret[:6]
     # The logger of this module said something at all.
