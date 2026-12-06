@@ -35,7 +35,9 @@ the full list):
      - What it adds
    * - ``video``, ``audio``
      - The classic ``CameraRTPStreamManagement`` service: live view over
-       RTP/SRTP, negotiated per session.
+       RTP/SRTP, negotiated per session. Optional for a camera with
+       ``multi_tier`` that uploads its clips, see
+       :ref:`media-clip-recording`.
    * - ``recording``
      - HomeKit Secure Video recording: the controller configures what to
        record, and the camera uploads fragments over the HomeKit Data Stream.
@@ -172,6 +174,23 @@ recording. This needs the ``Recording`` extra, without it the camera raises
   already sent: each gets its closing playlist, so it stays in the Home app
   at that length. Removing the last pairing drops the uploads and what the
   hub provisioned.
+
+A camera with ``multi_tier`` that uploads its clips needs no ``video`` and
+``audio`` options. Without them it has no ``CameraRTPStreamManagement``
+service and offers no H.264 at all: live view runs over the multi-tier and
+WebRTC services, recordings are uploaded in H.265.
+
+* Controllers that do not know the 17.99 services cannot view such a
+  camera.
+* Without ``upload`` the options stay required: iOS 27 shows a camera with
+  neither the RTP stream management service nor the Camera Buffer
+  Management service as not responding.
+* Observed with home hubs on tvOS 27: they record a camera without the
+  service like one with it.
+* Choose before the camera is paired. Leaving the service out changes the
+  instance IDs of the services after it, and when it was taken from a
+  paired camera, the hubs stopped recording that camera and did not start
+  again when the service came back (observed once).
 
 It differs from the H.264 recording above:
 

@@ -19,6 +19,12 @@ Sections
 ## [Unreleased]
 
 ### Added
+- A camera with `multi_tier` and `webrtc` that uploads its clips
+  (`"recording": {"upload": ...}`) needs no `video` and `audio` options:
+  without them it has no RTP stream management service and offers no H.264.
+  Observed with iOS and tvOS 27: such a camera is shown and recorded like
+  one with the service. Without `upload` the options stay required. Choose
+  before the camera is paired: leaving the service out changes instance IDs.
 - Camera option `"recording": {"upload": recording}`: a camera uploads the
   HomeKit Secure Video clips a home hub commands itself (HomeKit Secure Video
   17.99, Developer Preview). `recording` is a `ClipRecordingMediaDelegate`;

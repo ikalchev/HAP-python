@@ -191,7 +191,8 @@ STREAM_SENSOR = hksv3.SensorConfiguration(
     ],
 )
 STREAM_CAMERA_AID = 2
-# The classic RTP stream management service the 17.99 services need.
+# The RTP stream management service the 17.99 services need, unless the
+# camera uploads its clips.
 STREAM_VIDEO = {
     "codec": {"profiles": [b"\x01"], "levels": [b"\x02"]},
     "resolutions": [[640, 360, 30]],

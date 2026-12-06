@@ -683,6 +683,15 @@ class Camera(Accessory):
               needs the ``Recording`` extra, without it the camera raises
               ``ImportError``. Anything but such a delegate raises
               ``TypeError``, another ``delegate`` beside it ``ValueError``.
+              A camera with ``multi_tier`` that uploads its clips needs no
+              ``video`` and ``audio``: without them it has no RTP stream
+              management service and offers no H.264, so controllers that
+              do not know the 17.99 services cannot view it. Observed with
+              home hubs on tvOS 27: they record such a camera like one with
+              the service. Choose before the camera is paired: when the
+              service was taken from a paired camera, the hubs stopped
+              recording it and did not start again when it came back
+              (observed once).
             - start_stream_cmd - string specifying the command to be executed to start
               the stream. The string can contain the keywords, corresponding to the
               video and audio configuration that was negotiated between the camera
@@ -700,11 +709,13 @@ class Camera(Accessory):
               17.99, experimental. Adds a Camera Multi-Tier RTP Stream
               Management service per sensor, offering the sensor's video
               encodings as H.265 tiers. Needs ``webrtc``, ``sensors``,
-              ``global_operating_mode``, ``recording``, ``video`` and
-              ``audio``: iOS 27 shows a camera without the classic RTP stream
-              management service as not responding. Its services come before
-              the RTP stream management services, which then get a new
-              ``unique_id``. For a paired camera this changes instance IDs.
+              ``global_operating_mode`` and ``recording``, and either
+              ``video`` and ``audio`` or the ``upload`` of ``recording``:
+              iOS 27 shows a camera with neither the RTP stream management
+              service nor the Camera Buffer Management service as not
+              responding. Its services come before the RTP stream
+              management services, which then get a new ``unique_id``. For
+              a paired camera this changes instance IDs.
               Observed with iOS and tvOS 27: the hub does not upload the
               recordings it gets over HDS from a camera with this service, so
               they do not appear in the Home app. The camera is expected to
@@ -805,7 +816,7 @@ class Camera(Accessory):
         self._buffer: BufferController | None = None
         self._stream_status_scheduled = False
         if options.get("multi_tier") is not None or options.get("webrtc") is not None:
-            self._setup_stream_controllers(options)
+            self._setup_stream_controllers(options, uploads=clip_upload is not None)
         if options.get("video"):
             self._setup_stream_management(options)
         # Classic HomeKit Secure Video recording (HDS + fragmented MP4).
@@ -958,23 +969,31 @@ class Camera(Accessory):
         setup_endpoints.read_back_response = True
         return management
 
-    def _setup_stream_controllers(self, options: dict[str, Any]) -> None:
-        """Add the multi-tier and WebRTC controllers of each sensor (17.99)."""
+    def _setup_stream_controllers(
+        self, options: dict[str, Any], *, uploads: bool = False
+    ) -> None:
+        """Add the multi-tier and WebRTC controllers of each sensor (17.99).
+
+        :param uploads: Whether the camera uploads its clips, and so has
+            the Camera Buffer Management service.
+        """
         if options.get("multi_tier") is None or options.get("webrtc") is None:
             raise ValueError(
                 "multi_tier and webrtc need each other, without WebRTC "
                 "controllers cannot view remotely"
             )
-        if (
-            not options.get("video")
-            or not options.get("audio")
-            or options.get("stream_count", 1) < 1
+        video, audio = options.get("video"), options.get("audio")
+        if not uploads and (
+            not video or not audio or options.get("stream_count", 1) < 1
         ):
             raise ValueError(
-                "multi_tier and webrtc need the video and audio options, iOS 27 "
-                "shows a camera without the classic RTP stream management "
-                "service as not responding"
+                "multi_tier and webrtc need the video and audio options or the "
+                "upload of the recording option, iOS 27 shows a camera with "
+                "neither the RTP stream management service nor the Camera "
+                "Buffer Management service as not responding"
             )
+        if video and not audio:
+            raise ValueError("The video option needs the audio option")
         if (
             not self._sensors
             or options.get("global_operating_mode") is None

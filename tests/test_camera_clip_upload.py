@@ -6,12 +6,13 @@ import asyncio
 from collections.abc import Callable
 import os
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
 
 from pyhap import camera_buffer as cb
 from pyhap.accessory_driver import AccessoryDriver
-from pyhap.camera import Camera
+from pyhap.camera import SETUP_TYPES, Camera
 from pyhap.const import __version__
 from pyhap.media import (
     ClipBufferDelegate,
@@ -35,6 +36,10 @@ from .test_camera_buffer import (
     _write,
     driver_fixture,  # noqa: F401 - fixture
     hub_fixture,  # noqa: F401 - fixture
+)
+from .test_camera_multi_tier import (
+    _setup as setup_multi_tier,
+    _streaming_control as multi_tier_control,
 )
 from .test_media_clip_upload import Sink, payload
 from .test_media_recording_delegate import MEDIUM
@@ -220,6 +225,78 @@ async def test_multi_tier_warning_is_for_cameras_that_do_not_upload(
     assert warning not in caplog.text
     stream_camera(recording={"delegate": recording_delegate()})
     assert warning in caplog.text
+
+
+# --- Without the RTP stream management service -------------------------------
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"video": None, "audio": None}, {"video": None}, {"stream_count": 0}],
+)
+async def test_uploading_camera_needs_no_rtp_service(
+    stream_camera: Callable[..., Camera], options: dict[str, Any]
+) -> None:
+    camera = stream_camera(recording={"upload": recording_delegate()}, **options)
+    assert camera.get_service("CameraRTPStreamManagement") is None
+    assert camera.streaming_status is None
+    assert len(camera._multi_tier) == len(camera._webrtc) == 1
+    names = [service.display_name for service in camera.services]
+    assert names[-3:] == list(SERVICES)
+    assert camera.to_HAP()["services"]
+
+
+async def test_instance_ids_without_the_rtp_service(
+    stream_camera: Callable[..., Camera],
+) -> None:
+    """Verify leaving the service out changes the instance IDs after it."""
+    with_rtp = stream_camera(recording={"upload": recording_delegate()})
+    without = stream_camera(
+        recording={"upload": recording_delegate()}, video=None, audio=None
+    )
+
+    def instance_ids(camera: Camera) -> dict[str | None, int | None]:
+        return {
+            service.display_name: camera.iid_manager.get_iid(service)
+            for service in camera.services
+        }
+
+    before, after = instance_ids(with_rtp), instance_ids(without)
+    before.pop("CameraRTPStreamManagement")
+    assert before.keys() == after.keys()
+    assert before != after
+
+
+@pytest.mark.parametrize("recording", [True, {"delegate": None}])
+async def test_camera_that_does_not_upload_needs_the_rtp_service(
+    stream_camera: Callable[..., Camera], recording: Any
+) -> None:
+    if isinstance(recording, dict):
+        recording = {"delegate": recording_delegate()}
+    with pytest.raises(ValueError, match="or the upload of the recording option"):
+        stream_camera(recording=recording, video=None, audio=None)
+
+
+@pytest.mark.parametrize("audio", [None, {}])
+async def test_video_without_audio_is_refused(
+    stream_camera: Callable[..., Camera], audio: Any
+) -> None:
+    with pytest.raises(ValueError, match="video option needs the audio option"):
+        stream_camera(recording={"upload": recording_delegate()}, audio=audio)
+
+
+async def test_multi_tier_streams_without_the_rtp_service(
+    stream_camera: Callable[..., Camera], multi_tier_delegate: AsyncMock
+) -> None:
+    camera = stream_camera(
+        recording={"upload": recording_delegate()}, video=None, audio=None
+    )
+    answer = await setup_multi_tier(camera)
+    assert answer[SETUP_TYPES["STATUS"]] == b"\x00"
+    assert await multi_tier_control(camera) == 0
+    multi_tier_delegate.handle_start.assert_awaited_once()
+    await camera.stop()
+    multi_tier_delegate.handle_end.assert_awaited_once()
 
 
 # --- Clips -------------------------------------------------------------------
