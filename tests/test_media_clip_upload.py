@@ -104,11 +104,15 @@ class Sink:
     refused: dict[str, PutResult] = field(default_factory=dict)
     errors: dict[str, Exception] = field(default_factory=dict)
     gates: dict[str, asyncio.Event] = field(default_factory=dict)
+    # The objects that came to a closed gate, one entry for each time.
+    held: list[str] = field(default_factory=list)
     closed: int = 0
 
     async def put(self, path: str, body: bytes, content_type: str) -> PutResult:
-        for part, gate in self.gates.items():
-            if part in path:
+        # A test may add a gate while an object waits at another.
+        for part, gate in list(self.gates.items()):
+            if part in path and not gate.is_set():
+                self.held.append(path)
                 await gate.wait()
         for part, error in self.errors.items():
             if part in path:
@@ -569,21 +573,70 @@ async def test_close_before_the_first_fragment_is_sent(bench: Bench) -> None:
     assert bench.sink.paths().count(f"session_7/{PLAYLIST}") == 1
 
 
+async def closing_playlist_on_its_way(bench: Bench) -> asyncio.Event:
+    """Start clip 7 and return the gate its closing playlist waits at."""
+    sink = bench.sink
+    sink.gates["segment_1002"] = segment = asyncio.Event()
+    bench.uploader.upload(upload_of(), stopped_clip(recording_of(2), 2))
+    await wait_until(lambda: ("put", "session_7/video/segment_1001.m4s") in bench.log)
+    # After the opening playlist, so only the closing one waits.
+    gate = sink.gates[PLAYLIST] = asyncio.Event()
+    segment.set()
+    await wait_until(lambda: sink.held.count(f"session_7/{PLAYLIST}") == 1)
+    assert bench.uploader.running == 1
+    assert bench.events() == [("started", 7)]
+    return gate
+
+
 async def test_close_while_the_closing_playlist_is_sent(bench: Bench) -> None:
     """Verify a clip the hub stopped is still completed on shutdown."""
     sink = bench.sink
-    bench.uploader.upload(upload_of(), stopped_clip(recording_of(2), 2))
-    await wait_until(lambda: ("put", "session_7/video/segment_1002.m4s") in bench.log)
-    gate = sink.gates[PLAYLIST] = asyncio.Event()
-    await asyncio.sleep(0.05)
+    gate = await closing_playlist_on_its_way(bench)
     closing = asyncio.ensure_future(bench.uploader.close())
-    await asyncio.sleep(0.05)
+    # The playlist that was cut off is sent again.
+    await wait_until(lambda: sink.held.count(f"session_7/{PLAYLIST}") == 2)
     gate.set()
     await closing
     assert bench.events() == [("started", 7), ("stopped", 7)]
     assert sink.body(f"session_7/{PLAYLIST}") == (
         cmaf.media_playlist("video", KEY, 6, [2.0, 2.0]).encode()
     )
+
+
+async def test_close_twice_at_once_ends_the_uploads_once(bench: Bench) -> None:
+    """Verify a second close waits for the first and costs no clip."""
+    sink = bench.sink
+    gate = await closing_playlist_on_its_way(bench)
+    first = asyncio.ensure_future(bench.uploader.close())
+    await wait_until(lambda: sink.held.count(f"session_7/{PLAYLIST}") == 2)
+    second = asyncio.ensure_future(bench.uploader.close())
+    # The second close has run as far as it gets.
+    await asyncio.sleep(0)
+    assert not first.done()
+    assert not second.done()
+    gate.set()
+    await second
+    assert first.done()
+    assert bench.events() == [("started", 7), ("stopped", 7)]
+    assert sink.paths().count(f"session_7/{PLAYLIST}") == 2
+    assert sink.closed == 1
+    await bench.uploader.close()
+    assert sink.closed == 1
+
+
+async def test_close_goes_on_when_its_caller_gives_up(bench: Bench) -> None:
+    """Verify a cancelled close still ends the clip and the connection."""
+    sink = bench.sink
+    gate = await closing_playlist_on_its_way(bench)
+    first = asyncio.ensure_future(bench.uploader.close())
+    await wait_until(lambda: sink.held.count(f"session_7/{PLAYLIST}") == 2)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    gate.set()
+    await bench.uploader.close()
+    assert bench.events() == [("started", 7), ("stopped", 7)]
+    assert sink.closed == 1
 
 
 async def test_close_reports_a_refused_closing_playlist(

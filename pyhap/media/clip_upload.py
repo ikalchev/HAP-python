@@ -214,6 +214,7 @@ class ClipUploader:
         self._leases: list[_Lease] = []
         self._closing: set[asyncio.Task[None]] = set()
         self._closed = False
+        self._shutdown: asyncio.Task[None] | None = None
 
     @property
     def running(self) -> int:
@@ -263,8 +264,17 @@ class ClipUploader:
         :data:`CLOSE_TIMEOUT` seconds, and the session is complete. If it
         holds no fragment or the playlist is not taken, the session is
         reported as failed. The uploader takes no clip afterwards.
+
+        A call while the uploader closes waits for that to end.
         """
         self._closed = True
+        if self._shutdown is None:
+            self._shutdown = asyncio.get_running_loop().create_task(self._shut_down())
+        # A caller that gives up must not take the shutdown along.
+        await asyncio.shield(self._shutdown)
+
+    async def _shut_down(self) -> None:
+        """End the uploads and close the connections, once."""
         tasks = list(self._runs)
         for task in tasks:
             task.cancel()
