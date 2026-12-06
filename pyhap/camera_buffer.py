@@ -108,8 +108,10 @@ MAX_UPLOAD_SESSIONS = 64
 # a rounding error. A time this close to where the camera cut a clip, in
 # 64-bit NTP time, counts as the cut: a quarter of a second.
 CUT_TOLERANCE = 1 << 30
-# Longest nonce a certificate request write may carry. Hubs send 32 bytes.
-_MAX_NONCE_SIZE = 255
+# Bytes of the nonce of a certificate request write, as hubs send it. The
+# camera signs it with its client key, so nothing longer is taken: a longer
+# value could be a message of another protocol that key is used in.
+_NONCE_SIZE = 32
 # The certificate is checked again at least this often, in seconds.
 _RENEWAL_CHECK_INTERVAL = 6 * 3600.0
 # Seconds between 1900 (NTP) and 1970 (Unix).
@@ -201,10 +203,10 @@ def ntp_to_unix(timestamp: int) -> float:
 def decode_csr_request(data: bytes) -> bytes:
     """The nonce of a Camera Client CSR write.
 
-    :raises ValueError: Without a nonce, or one of an unusable size.
+    :raises ValueError: Without a nonce, or one that is not 32 bytes long.
     """
     nonce = _required(_fields(data), 1)
-    if not 0 < len(nonce) <= _MAX_NONCE_SIZE:
+    if len(nonce) != _NONCE_SIZE:
         raise ValueError("Invalid nonce size")
     return nonce
 

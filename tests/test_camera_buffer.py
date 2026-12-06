@@ -303,9 +303,13 @@ def _clip_id(answer: bytes | None) -> int:
 
 def test_csr_request_and_response() -> None:
     assert cb.decode_csr_request(item(1, b"n" * 32)) == b"n" * 32
-    for data in (b"", item(2, b"n"), item(1, b"")):
+    for data in (b"", item(2, b"n" * 32), item(1, b"")):
         with pytest.raises(ValueError):
             cb.decode_csr_request(data)
+    # Only the size a hub sends is signed.
+    for size in (1, 31, 33, 64, 130, 255):
+        with pytest.raises(ValueError, match="nonce size"):
+            cb.decode_csr_request(item(1, b"n" * size))
     # A request is longer than one TLV fragment.
     answer = cb.encode_csr_response(b"r" * 300, b"s" * 64)
     assert (
@@ -650,6 +654,23 @@ async def test_malformed_certificate_request(
     status, answer = await _write(controller, controller._csr_char, data)
     assert (status, answer) == (INVALID, None)
     assert controller._provisioned.client_key is None
+
+
+async def test_certificate_request_signs_a_nonce_only(
+    controller: cb.BufferController, hub: Hub
+) -> None:
+    """Verify the client key signs nothing that could be another message."""
+    await hub.provision(controller)
+    handshake = b" " * 64 + b"TLS 1.3, client CertificateVerify\x00" + bytes(32)
+    with patch.object(cb, "sign_nonce", wraps=cb.sign_nonce) as sign:
+        for value in (handshake, bytes(31), bytes(33)):
+            status, answer = await _write(
+                controller, controller._csr_char, item(1, value)
+            )
+            assert (status, answer) == (INVALID, None)
+        sign.assert_not_called()
+        await hub.request(controller)
+        sign.assert_called_once()
 
 
 async def test_provisioning(controller: cb.BufferController, hub: Hub) -> None:
