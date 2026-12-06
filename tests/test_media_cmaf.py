@@ -126,6 +126,15 @@ def test_start_time_text() -> None:
     assert cmaf.start_time_text(0) == "1970-01-01T00:00:00.000Z"
 
 
+@pytest.mark.parametrize("start", [1e20, -1e12, float("nan"), float("inf")])
+def test_start_time_text_needs_a_date(start: float) -> None:
+    """Test a time no calendar holds is refused with CmafError."""
+    with pytest.raises(CmafError, match="no date"):
+        cmaf.start_time_text(start)
+    with pytest.raises(CmafError, match="no date"):
+        cmaf.multivariant_playlist([RENDITION], KEY, start)
+
+
 def test_multivariant_playlist() -> None:
     """Test the multivariant playlist of one rendition."""
     playlist = cmaf.multivariant_playlist([RENDITION], KEY, 1796457330.235, SENSOR)
@@ -213,6 +222,25 @@ def test_media_playlist_checks_the_target_duration() -> None:
         cmaf.media_playlist("high", KEY, 5, [4.0, 5.6])
 
 
+@pytest.mark.parametrize("target", [4, 5, 6, 7])
+def test_half_a_second_rounds_up_for_every_target(target: int) -> None:
+    """Test a segment half a second over is too long, for even and odd targets."""
+    cmaf.media_playlist("high", KEY, target, [target + 0.49])
+    with pytest.raises(CmafError, match="target duration"):
+        cmaf.media_playlist("high", KEY, target, [1.0, target + 0.5])
+    assert cmaf.segment_seconds(target + 0.5) == target + 1
+    assert cmaf.segment_seconds(target + 0.49) == target
+
+
+@pytest.mark.parametrize("duration", [float("nan"), float("inf"), -1.0])
+def test_media_playlist_needs_segment_lengths(duration: float) -> None:
+    """Test a length that is no time is refused with CmafError."""
+    with pytest.raises(CmafError, match="not a time"):
+        cmaf.media_playlist("high", KEY, 6, [4.0, duration])
+    with pytest.raises(CmafError, match="not a time"):
+        cmaf.segment_seconds(duration)
+
+
 def test_parse_init_hevc_aac() -> None:
     """Test the tracks of ffmpeg's HEVC and AAC initialization segment."""
     init, _ = media("hevc_aac")
@@ -289,6 +317,9 @@ def test_prft_box_layout() -> None:
         cmaf.prft_box(1 << 64, 0)
     with pytest.raises(CmafError, match="out of range"):
         cmaf.prft_box(ntp, -1)
+    for track_id in (-1, 1 << 32):
+        with pytest.raises(CmafError, match="track ID out of range"):
+            cmaf.prft_box(ntp, 0, track_id)
 
 
 def test_prft_box_is_read_back() -> None:
@@ -507,3 +538,5 @@ def test_names() -> None:
     assert cmaf.segment_name(0) == "segment_1001.m4s"
     assert cmaf.segment_name(9) == "segment_1010.m4s"
     assert cmaf.init_name("high") == "high.init"
+    with pytest.raises(CmafError, match="count from 0"):
+        cmaf.segment_name(-1)

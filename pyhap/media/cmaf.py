@@ -183,8 +183,14 @@ def unseal_text(key: ContentKey, value: str) -> str:
 
 
 def start_time_text(start: float) -> str:
-    """Format a clip's start, Unix seconds, for the sealed start time line."""
-    moment = dt.datetime.fromtimestamp(start, dt.UTC)
+    """Format a clip's start, Unix seconds, for the sealed start time line.
+
+    :raises CmafError: The time is no date.
+    """
+    try:
+        moment = dt.datetime.fromtimestamp(start, dt.UTC)
+    except (OverflowError, OSError, ValueError) as err:
+        raise CmafError("the start time is no date") from err
     return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
@@ -216,7 +222,22 @@ class Rendition:
 
 def segment_name(index: int) -> str:
     """Name the media segment at ``index``, counted from 0."""
+    if index < 0:
+        raise CmafError("the segments count from 0")
     return f"segment_{FIRST_SEGMENT_NUMBER + index}.m4s"
+
+
+def segment_seconds(duration: float) -> int:
+    """The length of a segment as a target duration counts it.
+
+    Whole seconds, rounded to the nearest and a half up (RFC 8216, section
+    4.3.3.1). A segment fits a target duration that is not smaller.
+
+    :raises CmafError: The length is not a time.
+    """
+    if not math.isfinite(duration) or duration < 0:
+        raise CmafError("the length of a segment is not a time")
+    return math.floor(duration + 0.5)
 
 
 def init_name(rendition: str) -> str:
@@ -288,9 +309,10 @@ def media_playlist(
     :param target_duration: The longest segment in whole seconds. State the
         same number in the opening and the closing playlist.
     :param durations: The length of each segment sent, in seconds.
+    :raises CmafError: A segment is longer than the target duration, see
+        :func:`segment_seconds`.
     """
-    longest = max(durations or (), default=0.0)
-    if round(longest) > target_duration:
+    if any(segment_seconds(duration) > target_duration for duration in durations or ()):
         raise CmafError("a segment is longer than the target duration")
     lines = [
         "#EXTM3U",
@@ -646,6 +668,8 @@ def prft_box(ntp: int, media_time: int, track_id: int = 1) -> bytes:
     """
     if not 0 <= ntp < 1 << 64 or not 0 <= media_time < 1 << 64:
         raise CmafError("prft time out of range")
+    if not 0 <= track_id < 1 << 32:
+        raise CmafError("prft track ID out of range")
     body = (
         (1 << 24 | PRFT_FLAGS).to_bytes(4, "big")
         + track_id.to_bytes(4, "big")
