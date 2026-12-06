@@ -12,7 +12,7 @@ from pathlib import Path
 import ssl
 import sys
 import tempfile
-from typing import Any
+from typing import Any, cast
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -656,6 +656,44 @@ def test_credentials_are_checked(pki: Pki) -> None:
         pki.client("https://example.invalid/", server_authorities=[b"junk"])
     with pytest.raises(ValueError):
         pki.client("https://example.invalid/", certificate_chain=[b"junk"])
+
+
+class _PublicKey:
+    """A public key that is equal to itself only, as older libraries had it."""
+
+    def __init__(self, key: ec.EllipticCurvePublicKey) -> None:
+        self._key = key
+
+    def public_bytes(self, *args: Any) -> bytes:
+        return self._key.public_bytes(*args)
+
+
+class _PrivateKey:
+    def __init__(self, key: ec.EllipticCurvePrivateKey) -> None:
+        self._key = key
+
+    def public_key(self) -> _PublicKey:
+        return _PublicKey(self._key.public_key())
+
+
+def test_client_key_is_compared_by_its_encoding(pki: Pki) -> None:
+    """Test the key check does not need key objects that compare by value."""
+    key = cast(ec.EllipticCurvePrivateKey, _PrivateKey(pki.client_key))
+    client = IngestClient(
+        "https://example.invalid/", key, der(pki.client_certificate), user_agent=AGENT
+    )
+    assert client.host == "example.invalid"
+    other = cast(
+        ec.EllipticCurvePrivateKey,
+        _PrivateKey(ec.generate_private_key(ec.SECP256R1())),
+    )
+    with pytest.raises(ValueError, match="not for the client key"):
+        IngestClient(
+            "https://example.invalid/",
+            other,
+            der(pki.client_certificate),
+            user_agent=AGENT,
+        )
 
 
 async def test_secrets_stay_out_of_logs_and_results(

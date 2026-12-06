@@ -169,6 +169,14 @@ def require_http2() -> None:
     _httpx()
 
 
+def _public_bytes(key: Any) -> bytes:
+    """Return a public key in the one encoding two equal keys share."""
+    encoded: bytes = key.public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    return encoded
+
+
 def _prepare(
     client_key: ec.EllipticCurvePrivateKey,
     certificates: Sequence[bytes],
@@ -276,10 +284,11 @@ class IngestClient:
         self._server_authorities = tuple(server_authorities)
         for der in (*self._certificates, *self._server_authorities):
             x509.load_der_x509_certificate(der)
-        if (
+        # By their encoding: older releases of cryptography compare keys by
+        # identity.
+        if _public_bytes(
             x509.load_der_x509_certificate(client_certificate).public_key()
-            != client_key.public_key()
-        ):
+        ) != _public_bytes(client_key.public_key()):
             raise ValueError("the client certificate is not for the client key")
         self._user_agent = user_agent
         self._timeout = timeout
