@@ -27,6 +27,7 @@ from pyhap.characteristic import Characteristic
 from pyhap.const import HAP_SERVER_STATUS
 from pyhap.encoder import AccessoryEncoder
 from pyhap.errors import HapStatusError
+from pyhap.media import ingest
 from pyhap.state import State
 from pyhap.util import base64_to_bytes, to_base64_str
 from tests.conftest import STREAM_SENSOR, client_write
@@ -395,6 +396,45 @@ def test_publishing_point_value() -> None:
         with pytest.raises(ValueError) as error:
             cb.PublishingPoint.decode(bad)
         assert TOKEN not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("url", "taken"),
+    [
+        (URL, True),
+        (f"https://ingest.example:8443/{TOKEN}?key=value", True),
+        (f"https://[2001:db8::1]:8443/{TOKEN}/", True),
+        (f"https://user@ingest.example/{TOKEN}/", False),
+        (f"https://user:secret@ingest.example/{TOKEN}/", False),
+        (f"https://:secret@ingest.example/{TOKEN}/", False),
+        (f"https://ingest.example/{TOKEN}/#fragment", False),
+        (f"https://ingest.example:65536/{TOKEN}/", False),
+        (f"https://ingest.example:port/{TOKEN}/", False),
+        (f"https://ingest.example:-1/{TOKEN}/", False),
+        (f"http://ingest.example/{TOKEN}/", False),
+        (f"https:///{TOKEN}/", False),
+    ],
+)
+def test_publishing_point_is_an_address_the_upload_takes(
+    hub: Hub, url: str, taken: bool
+) -> None:
+    """Verify a camera never looks provisioned with an address it cannot use."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    try:
+        ingest.IngestClient(url, key, hub.issue(key.public_key()), user_agent="test")
+    except ValueError as error:
+        assert "plain https address" in str(error)
+        assert not taken
+    else:
+        assert taken
+    data = item(1, url.encode())
+    if taken:
+        assert cb.PublishingPoint.decode(data).url == url
+        return
+    with pytest.raises(ValueError) as refused:
+        cb.PublishingPoint.decode(data)
+    assert TOKEN not in str(refused.value)
+    assert "secret" not in str(refused.value)
 
 
 def test_buffer_activity() -> None:
@@ -932,14 +972,21 @@ async def test_refused_publishing_points(
     assert (await _write(controller, char, good))[0] == 0
     for bad in (
         hub.publishing_point_value(URL.replace("https", "http")),
+        hub.publishing_point_value(URL.replace("//", "//user:secret@")),
+        hub.publishing_point_value(URL + "#fragment"),
+        hub.publishing_point_value(URL.replace(".example", ".example:65536")),
         item(1, URL.encode()) + item(2, item(1, b"no authority")),
         item(2, item(1, hub.authority)),
         "%%%",
     ):
         assert (await _write(controller, char, bad))[0] == INVALID
         assert base64_to_bytes(await _read(controller, char)) == good
-    assert caplog.text.count("Refusing a Camera Recording Publishing Point") == 3
+    assert caplog.text.count("Refusing a Camera Recording Publishing Point") == 6
     assert TOKEN not in caplog.text
+    assert "secret" not in caplog.text
+    assert controller._provisioned.publishing_point == cb.PublishingPoint(
+        URL, (hub.authority, hub.authority)
+    )
 
 
 # --- Renewal -----------------------------------------------------------------

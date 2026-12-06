@@ -285,9 +285,10 @@ def encode_key_id(number: int) -> bytes:
 class PublishingPoint:
     """The value of Camera Recording Publishing Point.
 
-    ``url`` is the HTTPS address the clips are uploaded below. Its path
-    names the camera's place at the service, so it is kept out of the
-    ``repr``. ``server_authorities`` are the DER certificates the service's
+    ``url`` is the HTTPS address the clips are uploaded below, without
+    user information and without a fragment. Its path names the camera's
+    place at the service, so it is kept out of the ``repr``.
+    ``server_authorities`` are the DER certificates the service's
     certificate must chain to.
     """
 
@@ -317,7 +318,16 @@ def _https_url(data: bytes) -> str:
     try:
         url = data.decode()
         parts = urllib.parse.urlsplit(url)
-        if parts.scheme == "https" and parts.hostname:
+        # What the upload takes, see pyhap.media.ingest: an address it
+        # refuses must not look provisioned. Reading the port checks it.
+        if (
+            parts.scheme == "https"
+            and parts.hostname
+            and parts.username is None
+            and parts.password is None
+            and not parts.fragment
+            and (parts.port is None or parts.port >= 0)
+        ):
             return url
     except ValueError:
         pass
