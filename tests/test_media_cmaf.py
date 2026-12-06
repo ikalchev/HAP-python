@@ -11,11 +11,10 @@ import base64
 import calendar
 import contextlib
 import json
+from types import SimpleNamespace
 import uuid
 
-from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 import pytest
 
 from pyhap.media import cmaf
@@ -30,6 +29,28 @@ KEY = cmaf.content_key(CAMERA_KEY, KEY_NUMBER)
 SENSOR = uuid.UUID("6f1b0d1e-4c2a-4b7e-9d0f-2a1b3c4d5e06")
 CODECS = "hvc1.1.6.L150.B0,mp4a.40.2"
 RENDITION = Rendition("high", CODECS, 5000000, 4500000, 3840, 2160)
+
+# Known answers for the made-up Camera Key above, none of them computed with
+# the code under test or the library it uses. The content key is HKDF-SHA256
+# written out with hmac as RFC 5869 has it, and the same from the openssl
+# command line. The sealed values are AES-256-GCM written out as NIST SP
+# 800-38D has it, on an AES that gives the FIPS 197 and GCM test vectors.
+CONTENT_KEY = "bc6ca5e67f07754fd51de3d56c9e9af2f8343636248ae1f1cd74fe09df84a317"
+FIXED_IV = bytes.fromhex("a0a1a2a3a4a5a6a7a8a9aaabacadaeaf")
+SEGMENT = b"moof and mdat of a made-up segment"
+SEALED_SEGMENT = (
+    "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf"
+    "c5143bb826fcc4a5e323730d3691ab2be37652a2e0f83bf689a4ccba416b940720e1"
+    "126787ca8d4b7227e05f0a01b81a850b"
+)
+START_TEXT = "2026-01-15T18:30:05.321Z"
+SEALED_TEXT_DOCUMENT = (
+    '{"method":"AES-256-GCM",'
+    '"iv":"oKGio6SlpqeoqaqrrK2urw==",'
+    '"ciphertext":"mktm6Cutm+zye0Ndeov3ffknR+Gyrm+B",'
+    '"tag":"tDataWVElQc7CrSl1Kdyqg==",'
+    '"kid":"3a94c1f07be24000"}'
+)
 
 
 def media(name: str) -> tuple[bytes, list[bytes]]:
@@ -49,17 +70,41 @@ def box(kind: bytes, *parts: bytes) -> bytes:
 
 def test_content_key() -> None:
     """Test the content key is derived from the Camera Key and named by its number."""
-    expected = HKDF(
-        algorithm=hashes.SHA256(),
-        length=32,
-        salt=b"",
-        info=b"HomeKit 1.0 CMAF Content",
-    ).derive(CAMERA_KEY)
-    assert KEY.key == expected != CAMERA_KEY
+    assert KEY.key.hex() == CONTENT_KEY
     assert KEY.key_id == 0x3A94C1F07BE24000
     assert KEY.uri == "hksv3:3a94c1f07be24000.key"
     assert cmaf.content_key(CAMERA_KEY, 1).uri == "hksv3:14000.key"
-    assert expected.hex() not in repr(KEY)
+    # The key number names the key, it does not enter the derivation.
+    assert cmaf.content_key(CAMERA_KEY, 1).key.hex() == CONTENT_KEY
+    assert CONTENT_KEY not in repr(KEY)
+
+
+@pytest.fixture
+def fixed_iv(monkeypatch: pytest.MonkeyPatch) -> bytes:
+    """Seal with the IV of the known answers instead of a random one."""
+
+    def urandom(size: int) -> bytes:
+        assert size == len(FIXED_IV)
+        return FIXED_IV
+
+    monkeypatch.setattr(cmaf, "os", SimpleNamespace(urandom=urandom))
+    return FIXED_IV
+
+
+def test_sealed_segment_known_answer(fixed_iv: bytes) -> None:
+    """Test a segment is sealed to the bytes an independent AES-256-GCM gives."""
+    sealed = bytes.fromhex(SEALED_SEGMENT)
+    assert cmaf.unseal(KEY, sealed) == SEGMENT
+    assert cmaf.seal(KEY, SEGMENT) == sealed
+    assert sealed[:16] == fixed_iv
+
+
+def test_sealed_text_known_answer(fixed_iv: bytes) -> None:
+    """Test a session data value is the document an independent seal gives."""
+    value = base64.b64encode(SEALED_TEXT_DOCUMENT.encode()).decode()
+    assert cmaf.unseal_text(KEY, value) == START_TEXT
+    assert cmaf.seal_text(KEY, START_TEXT) == value
+    assert base64.b64decode(json.loads(SEALED_TEXT_DOCUMENT)["iv"]) == fixed_iv
 
 
 def test_content_key_rejects_bad_input() -> None:
