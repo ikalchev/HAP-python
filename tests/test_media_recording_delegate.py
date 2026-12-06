@@ -310,14 +310,17 @@ async def test_camera_without_delegate_records_nothing(
 
 
 @pytest.mark.parametrize("delegate", [True, False])
-def test_warns_about_hds_recordings_with_multi_tier(
+async def test_warns_about_hds_recordings_with_multi_tier(
+    stream_driver: AccessoryDriver,
     stream_camera: Callable[..., Camera],
     caplog: pytest.LogCaptureFixture,
     delegate: bool,
 ) -> None:
-    """Verify a multi-tier camera that records over HDS warns once."""
+    """Verify a multi-tier camera that records over HDS warns when it starts."""
     options = {"recording": {"delegate": FakeDelegate()}} if delegate else {}
-    stream_camera(**options)
+    camera = bridged(stream_driver, stream_camera(**options))
+    await camera.run()
+    await camera.stop()
     warnings = [r for r in caplog.records if "do not upload HDS" in r.getMessage()]
     assert len(warnings) == (1 if delegate else 0)
 

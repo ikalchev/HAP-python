@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+import dataclasses
 import os
 from typing import Any, cast
 from unittest.mock import AsyncMock
+import uuid
 
 import pytest
 
-from pyhap import camera_buffer as cb
+from pyhap import camera_buffer as cb, hksv_recording
 from pyhap.accessory_driver import AccessoryDriver
 from pyhap.camera import SETUP_TYPES, Camera
 from pyhap.const import __version__
@@ -23,9 +25,11 @@ from pyhap.media import (
     ingest,
 )
 from pyhap.media.clip_upload import UPLOAD_ERROR
+from pyhap.util import base64_to_bytes
 
 from .clip_media import INIT, T0, seconds
 from .conftest import STREAM_SENSOR
+from .media_hap import bridged
 from .media_peer import wait_until
 from .test_camera_buffer import (
     TOKEN,
@@ -43,6 +47,10 @@ from .test_camera_multi_tier import (
 )
 from .test_media_clip_upload import Sink, payload
 from .test_media_recording_delegate import MEDIUM
+
+# The upload needs the Recording extra.
+pytest.importorskip("httpx")
+pytest.importorskip("h2")
 
 pytestmark = pytest.mark.timeout(30)
 
@@ -198,6 +206,36 @@ async def test_upload_refuses_another_object(
         Camera(options_of({"upload": upload}), driver, "Cam")
 
 
+async def test_upload_refuses_a_look_alike(driver: AccessoryDriver) -> None:
+    """Verify an object that only looks like the delegate is refused."""
+    real = recording_delegate()
+    look_alike = type("LookAlike", (), {"clips": real.clips, "record": real.record})()
+    with pytest.raises(TypeError, match="takes a ClipRecordingMediaDelegate"):
+        Camera(options_of({"upload": look_alike}), driver, "Cam")
+
+
+async def test_upload_refuses_an_own_recording(driver: AccessoryDriver) -> None:
+    """Verify a camera that records itself cannot upload: its clips stay empty."""
+
+    class OwnRecording(Camera):
+        async def handle_recording_stream(self, stream_id: int) -> Any:
+            yield None
+
+    with pytest.raises(ValueError, match="do not override handle_recording_stream"):
+        OwnRecording(options_of({"upload": recording_delegate()}), driver, "Cam")
+
+
+async def test_upload_refuses_a_second_sensor(
+    stream_camera: Callable[..., Camera],
+) -> None:
+    second = dataclasses.replace(STREAM_SENSOR, sensor_uuid=uuid.uuid4())
+    with pytest.raises(ValueError, match="a camera with one sensor"):
+        stream_camera(
+            recording={"upload": recording_delegate()},
+            sensors=[STREAM_SENSOR, second],
+        )
+
+
 async def test_upload_refuses_another_delegate(driver: AccessoryDriver) -> None:
     options = options_of(
         {"upload": recording_delegate(), "delegate": recording_delegate()}
@@ -217,14 +255,23 @@ async def test_upload_needs_the_recording_extra(
         Camera(options_of({"upload": recording_delegate()}), driver, "Cam")
 
 
+@pytest.mark.parametrize("wiring", ["upload", "by hand", "none"])
 async def test_multi_tier_warning_is_for_cameras_that_do_not_upload(
-    stream_camera: Callable[..., Camera], caplog: pytest.LogCaptureFixture
+    stream_driver: AccessoryDriver,
+    stream_camera: Callable[..., Camera],
+    caplog: pytest.LogCaptureFixture,
+    wiring: str,
 ) -> None:
+    """Verify the warning also knows a controller built on the camera by hand."""
     warning = "do not upload HDS recordings of a camera with multi-tier streams"
-    stream_camera(recording={"upload": recording_delegate()})
-    assert warning not in caplog.text
-    stream_camera(recording={"delegate": recording_delegate()})
-    assert warning in caplog.text
+    key = "upload" if wiring == "upload" else "delegate"
+    camera = stream_camera(recording={key: recording_delegate()})
+    if wiring == "by hand":
+        cb.BufferController(camera)
+    bridged(stream_driver, camera)
+    await camera.run()
+    await camera.stop()
+    assert (warning in caplog.text) == (wiring == "none")
 
 
 # --- Without the RTP stream management service -------------------------------
@@ -244,6 +291,21 @@ async def test_uploading_camera_needs_no_rtp_service(
     names = [service.display_name for service in camera.services]
     assert names[-3:] == list(SERVICES)
     assert camera.to_HAP()["services"]
+
+
+async def test_recording_configuration_without_the_rtp_service(
+    stream_camera: Callable[..., Camera],
+) -> None:
+    """Verify the camera still offers the H.264 configuration hubs select."""
+    camera = stream_camera(
+        recording={"upload": recording_delegate()}, video=None, audio=None
+    )
+    service = camera.get_service("CameraRecordingManagement")
+    assert service is not None
+    offered = service.get_characteristic("SupportedVideoRecordingConfiguration")
+    (video,) = hksv_recording.decode_supported_video(base64_to_bytes(offered.value))
+    assert video.codec_type == hksv_recording.VideoCodecType.H264
+    assert video.attributes == [hksv_recording.VideoAttributes(1920, 1080, 30)]
 
 
 async def test_instance_ids_without_the_rtp_service(
@@ -333,6 +395,11 @@ async def test_hub_commands_upload_a_clip(rig: Rig, hub: Hub) -> None:
     assert credentials is not None
     assert credentials == rig.controller.credentials
     assert TOKEN in credentials.publishing_point
+
+
+async def test_camera_cuts_at_five_minutes(rig: Rig) -> None:
+    """Verify the camera's uploader is built with the documented clip length."""
+    assert rig.uploader.max_clip_seconds == clip_upload.MAX_CLIP_SECONDS == 300.0
 
 
 async def test_camera_cut_is_joined_by_the_hubs_cut(rig: Rig, hub: Hub) -> None:
