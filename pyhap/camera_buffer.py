@@ -1031,13 +1031,27 @@ class BufferController:
             logger.warning("Ignoring the stored event queue of aid %s", aid)
         return held
 
-    def _save(self) -> None:
-        """Put the state into the accessory's stored state and save it."""
+    def _paired(self) -> bool:
+        """Whether the camera has a pairing, and so a stored state to keep.
+
+        The stored state is gone with the last pairing. Nothing may put it
+        back before the next one: a new home must not get the old one's.
+        """
+        return self.camera.driver.state.paired
+
+    def _save(self, write: bool = True) -> None:
+        """Put the state into the accessory's stored state and save it.
+
+        Without ``write`` the state file is not written for it: the change
+        is saved with whatever saves the state next.
+        """
         # Never over a stored state that was not loaded.
-        if (aid := self._sync()) is None:
+        if (aid := self._sync()) is None or not self._paired():
             return
         held = self._provisioned
-        held.reserved = max(held.reserved, held.next_session + _SESSION_RESERVE)
+        if write:
+            # The mark only moves with a save that puts it on disk.
+            held.reserved = max(held.reserved, held.next_session + _SESSION_RESERVE)
         stored: dict[str, Any] = {
             "next_session": held.reserved,
             "event_sequence": held.event_sequence,
@@ -1063,7 +1077,8 @@ class BufferController:
         if held.publishing_point is not None:
             stored["publishing_point"] = held.publishing_point_value
         self.camera.driver.accessory_state(aid)[STATE_KEY] = stored
-        self.camera._schedule_save("camera")
+        if write:
+            self.camera._schedule_save("camera")
 
     def _show(self, notify: bool = True) -> None:
         """Put the state into the readable characteristics.
@@ -1355,7 +1370,10 @@ class BufferController:
     def motion_changed(self, active: bool) -> None:
         """Queue a motion event if the motion state changed.
 
-        The camera calls this with what Motion Detected reads.
+        The camera calls this with what Motion Detected reads. A motion
+        event does not write the state file: it is saved with the next
+        session event or whatever else saves the state. Like every event
+        it is dropped while the camera has no pairing.
         """
         active = bool(active)
         if active != self._motion:
@@ -1385,8 +1403,9 @@ class BufferController:
         active: bool | None = None,
         error: int | None = None,
     ) -> None:
-        if self._sync() is None:
-            # The queue it belongs to is not loaded yet.
+        if self._sync() is None or not self._paired():
+            # The queue it belongs to is not loaded yet, or gone with the
+            # last pairing: the next home must not find the event.
             return
         held = self._provisioned
         held.event_sequence += 1
@@ -1394,7 +1413,8 @@ class BufferController:
             BufferEvent(held.event_sequence, kind, session, active, error)
         )
         del held.events[:-MAX_EVENTS]
-        self._save()
+        # A busy scene must not write the state file with every motion edge.
+        self._save(write=kind != BufferEventType.MOTION)
         self._sequence_char.set_value(held.event_sequence & 0xFFFFFFFF)
 
     async def _set_event_command(self, value: Any) -> str:

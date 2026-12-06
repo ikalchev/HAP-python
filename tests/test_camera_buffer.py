@@ -1641,6 +1641,64 @@ async def test_motion_of_the_camera_is_queued(controller: cb.BufferController) -
     ]
 
 
+async def test_motion_alone_writes_no_state_file(
+    controller: cb.BufferController, hub: Hub
+) -> None:
+    """Verify a motion event waits for the next save of the state."""
+    await hub.provision(controller)
+    camera = controller.camera
+    driver: Any = camera.driver
+    await _drain()
+    saved = driver.async_persist.call_count
+    for edge in range(50):
+        camera.set_motion_detected(edge % 2 == 0)
+        await _drain()
+    assert len(controller._provisioned.events) == 50
+    assert controller._sequence_char.value == 50
+    assert driver.async_persist.call_count == saved
+    # The queue is in the stored state for the next save all the same.
+    stored = driver.accessory_state(1)[cb.STATE_KEY]
+    assert (stored["event_sequence"], len(stored["events"])) == (50, 50)
+    controller.session_started(1)
+    await _drain()
+    assert driver.async_persist.call_count == saved + 1
+
+
+async def test_no_event_without_a_pairing(
+    controller: cb.BufferController, hub: Hub
+) -> None:
+    """Verify nothing is queued or stored for a camera that is not paired."""
+    await hub.provision(controller)
+    camera = controller.camera
+    driver: Any = camera.driver
+    assert await _command(controller, _upload_value(b"session", 1)) == 1
+    driver.unpair(ADMIN)
+    await _drain()
+    assert not driver.state.paired
+    driver.async_persist.reset_mock()
+    with patch.object(Characteristic, "notify", autospec=True) as notify:
+        # What an upload that ends with the pairing reports, and a busy scene.
+        controller.session_failed(1, 16)
+        controller.session_started(2)
+        controller.session_stopped(2)
+        camera.set_motion_detected(True)
+        controller.motion_changed(False)
+        assert controller._sequence_char not in [
+            call.args[0] for call in notify.call_args_list
+        ]
+    await _drain()
+    assert controller._provisioned == cb._Provisioned()
+    assert controller.event_sequence_number == 0
+    assert controller._sequence_char.value == 0
+    assert not any(driver.state.accessory_states.values())
+    driver.async_persist.assert_not_called()
+    # The next home starts with an empty queue.
+    await Hub().provision(controller)
+    assert await _events(controller, _event_command(1)) == []
+    controller.motion_changed(True)
+    assert controller.event_sequence_number == 1
+
+
 # --- Stored state ------------------------------------------------------------
 
 
