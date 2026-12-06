@@ -19,7 +19,7 @@ from pyhap.camera_buffer import (
     UploadCredentials,
 )
 from pyhap.hds_recording import RecordingPacket
-from pyhap.media import clip_recording, cmaf, mpegts
+from pyhap.media import clip_buffer, clip_recording, cmaf, mpegts
 from pyhap.media.clip_buffer import Clip, ClipBuffer
 from pyhap.media.clip_recording import (
     ClipBufferDelegate,
@@ -519,6 +519,26 @@ async def test_commands_cut_a_clip() -> None:
     assert delegate.running == ()
     # A stop for a clip that ended changes nothing.
     await commands.handle_upload_stop(started)
+
+
+async def test_late_stop_is_reported(caplog: pytest.LogCaptureFixture) -> None:
+    """Verify a Stop behind fragments that went out leaves them and says so."""
+    buffer = recording_of(1)
+    handed: list[Clip] = []
+    delegate = ClipBufferDelegate(buffer, lambda _upload, clip: handed.append(clip))
+    command = upload()
+    await delegate.handle_upload_start(command)
+    reading = asyncio.ensure_future(fragments_of(handed[0]))
+    for index in range(1, 5):
+        buffer.add(T0 + seconds(2 * index), 2.0, bytes([index]))
+        for _ in range(5):
+            await asyncio.sleep(0)
+    command.stop = T0 + seconds(4.0)
+    with caplog.at_level(logging.WARNING, logger=clip_buffer.__name__):
+        await delegate.handle_upload_stop(command)
+    assert "fragments up to 4.0 s after its stop time" in caplog.text
+    assert await reading == [b"\x00", b"\x01", b"\x02", b"\x03"]
+    assert handed[0].reason == "stopped"
 
 
 async def test_start_and_stop_in_one_command() -> None:

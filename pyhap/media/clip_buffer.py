@@ -162,6 +162,9 @@ class Clip:
         self._reason: str | None = None
         self._iterating = False
         self._unread: asyncio.TimerHandle | None = None
+        # The newest fragment delivered while no stop was known, unless it
+        # is the clip's first.
+        self._passed: ClipFragment | None = None
 
     @property
     def init(self) -> bytes:
@@ -195,9 +198,17 @@ class Clip:
         clip. Without a time the clip ends with the fragments it has got.
         Only the first stop counts.
 
+        A fragment is delivered once the next one has arrived, so a stop
+        that comes later than that cannot take it back: the clip then
+        holds footage after its stop time, and a warning says how much.
+
         :param stop: The time the hub's command gives.
         """
-        if self._stopped or self.ended:
+        if self._stopped:
+            return
+        if stop is not None:
+            self._warn_if_late(stop)
+        if self.ended:
             return
         self._stop = stop
         self._stopped = True
@@ -206,6 +217,19 @@ class Clip:
             self._end_input(ENDED_STOPPED)
         else:
             self._put(_WAKE)
+
+    def _warn_if_late(self, stop: int) -> None:
+        """Say so when fragments that begin at ``stop`` or later are out."""
+        passed, self._passed = self._passed, None
+        if passed is None:
+            return
+        if passed.start < stop - _edge(passed, self._buffer.tolerance):
+            return
+        logger.warning(
+            "The stop of a clip came late: fragments up to %.1f s after its "
+            "stop time were already delivered",
+            (passed.end - stop) / NTP_SECOND,
+        )
 
     def close(self, reason: str = ENDED_CLOSED) -> None:
         """End the clip now, without the fragment it holds."""
@@ -308,6 +332,11 @@ class Clip:
             return False
         return fragment.end >= self._stop - _edge(fragment, self._buffer.tolerance)
 
+    def _pass(self, fragment: ClipFragment, first: bool) -> None:
+        """Note a fragment that goes out before the stop is known."""
+        if not self._stopped and not first:
+            self._passed = fragment
+
     def _fragment_waits(self) -> bool:
         """Whether the next fragment is there to be asked itself."""
         return any(isinstance(item, ClipFragment) for item in self._queue)
@@ -374,10 +403,12 @@ class Clip:
                         and not self.ended
                         and self._before_stop(held, first=last is None)
                     ):
+                        self._pass(held, first=last is None)
                         yield held
                     self._finish(ENDED_STOPPED if self._stopped else item.reason)
                     return
                 if held is not None:
+                    self._pass(held, first=last is None)
                     last = held
                     yield last
                 held = item

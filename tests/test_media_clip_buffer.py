@@ -224,6 +224,76 @@ async def test_stop_before_the_held_fragment() -> None:
     assert await reading == [1, 2]
 
 
+async def test_stop_more_than_a_fragment_late(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify a stop behind fragments that are out is reported, not undone."""
+    buffer = filled(0)
+    clip = buffer.clip(at(0.0))
+    reading = asyncio.ensure_future(read(clip))
+    for index in range(6):
+        add(buffer, index)
+        await settle()
+    with caplog.at_level(logging.WARNING, logger=clip_buffer.__name__):
+        clip.stop(at(4.0))
+    # The fragments from 4 s to 10 s went out before the stop was known.
+    assert "fragments up to 6.0 s after its stop time were already" in caplog.text
+    assert await reading == [1, 2, 3, 4, 5]
+    assert clip.reason == "stopped"
+
+
+@pytest.mark.parametrize("stop", [4.0, 3.9, 4.2, 5.0, 6.0, 9.0, None])
+async def test_stop_in_time_is_not_reported(
+    stop: float | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify a stop at or after the newest fragment delivered says nothing."""
+    buffer = filled(0)
+    clip = buffer.clip(at(0.0))
+    reading = asyncio.ensure_future(read(clip))
+    for index in range(3):
+        add(buffer, index)
+        await settle()
+    # Two fragments are out, the third is held back.
+    with caplog.at_level(logging.WARNING, logger=clip_buffer.__name__):
+        clip.stop(None if stop is None else at(stop))
+        buffer.end()
+        delivered = await reading
+    assert delivered == ([1, 2] if stop in (4.0, 3.9, 4.2) else [1, 2, 3])
+    assert caplog.text == ""
+
+
+async def test_stop_before_the_first_fragment_is_not_reported(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify the fragment that holds the start is the clip's for any stop."""
+    buffer = filled(0)
+    clip = buffer.clip(at(0.5))
+    reading = asyncio.ensure_future(read(clip))
+    add(buffer, 0)
+    add(buffer, 1)
+    await settle()
+    with caplog.at_level(logging.WARNING, logger=clip_buffer.__name__):
+        clip.stop(at(0.6))
+    assert await reading == [1]
+    assert caplog.text == ""
+
+
+async def test_stop_after_the_clip_ended_with_its_recording(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify a stop that misses the grace is reported once and changes nothing."""
+    buffer = filled(3, stop_grace=0.0)
+    clip = buffer.clip(at(0.0))
+    buffer.end()
+    assert await read(clip) == [1, 2, 3]
+    assert clip.reason == "the recording ended"
+    with caplog.at_level(logging.WARNING, logger=clip_buffer.__name__):
+        clip.stop(at(4.0))
+        clip.stop(at(4.0))
+    assert caplog.text.count("fragments up to 2.0 s after its stop time") == 1
+    assert (clip.reason, clip.stopped) == ("the recording ended", False)
+
+
 @pytest.mark.parametrize("grace", [0.05, 0.0])
 async def test_recording_ends_without_a_stop(grace: float) -> None:
     """Verify a clip ends with its recording when no stop comes."""
