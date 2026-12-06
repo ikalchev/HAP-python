@@ -268,6 +268,38 @@ async def test_close_ends_the_clips() -> None:
     assert buffer.fragments == ()
 
 
+async def test_recording_that_is_still_read_leaves_the_next_alone() -> None:
+    """Verify what an old recording still writes does not reach the next one."""
+    delegate = delegate_of()
+    old = asyncio.StreamReader()
+    old.feed_data(INIT + fragment(0))
+    first = delegate._packets(old, lambda: ORIGIN)
+    await anext(first)
+    await anext(first)
+    new = asyncio.StreamReader()
+    new.feed_data(INIT + fragment(0))
+    second = delegate._packets(new, lambda: ORIGIN + 100.0)
+    await anext(second)
+    await anext(second)
+    held = delegate.clips.fragments
+    assert [item.start for item in held] == [T0 + seconds(100.0)]
+    # The hub still gets the rest of the old recording, the buffer does not.
+    old.feed_data(fragment(TIMESCALE))
+    late = await anext(first)
+    assert cmaf.parse_fragment(late.data, INFO).ntp == T0 + seconds(1.0)
+    assert delegate.clips.fragments == held
+    # Its end is not the end of the recording that runs.
+    await first.aclose()
+    assert delegate.clips.recording
+    assert delegate._expiry is None
+    new.feed_data(fragment(TIMESCALE))
+    await anext(second)
+    assert len(delegate.clips.fragments) == 2
+    await second.aclose()
+    assert not delegate.clips.recording
+    await delegate.close()
+
+
 def test_command_is_the_passthrough() -> None:
     """Verify the delegate records the channel's video as it is."""
     delegate = delegate_of(ffmpeg="/opt/ffmpeg")

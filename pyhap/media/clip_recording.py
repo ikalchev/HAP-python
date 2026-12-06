@@ -193,11 +193,14 @@ class ClipRecordingMediaDelegate(RecordingMediaDelegate):
         self.clips = clips if clips is not None else ClipBuffer()
         self.retention = retention
         self._expiry: asyncio.TimerHandle | None = None
+        # Stands for the recording whose fragments the buffer takes.
+        self._current: object | None = None
 
     async def close(self) -> None:
         """Disarm, release the channel and end the clips, e.g. on shutdown."""
         await super().close()
         self._cancel_expiry()
+        self._current = None
         self.clips.close()
 
     def _command(
@@ -221,11 +224,15 @@ class ClipRecordingMediaDelegate(RecordingMediaDelegate):
         self, reader: ByteReader, origin: Callable[[], float | None]
     ) -> AsyncGenerator[RecordingPacket, None]:
         dater: FragmentDater | None = None
+        # The buffer holds one recording. Once another one began there, or
+        # the delegate closed, this one's fragments go to the hub only.
+        recording = object()
         try:
             async for segment in fmp4_recording_segments(reader):
                 if dater is None:
                     dater = FragmentDater(cmaf.parse_init(segment), origin)
                     self._cancel_expiry()
+                    self._current = recording
                     self.clips.begin(segment)
                     yield RecordingPacket(segment)
                     continue
@@ -234,17 +241,19 @@ class ClipRecordingMediaDelegate(RecordingMediaDelegate):
                 except cmaf.CmafError as err:
                     logger.warning("Dropping a fragment that cannot be dated: %s", err)
                     continue
-                if self.clips.recording:
+                if self._current is recording and self.clips.recording:
                     self.clips.add(fragment.start, fragment.duration, fragment.data)
                 yield RecordingPacket(fragment.data)
             if dater is not None:
                 yield RecordingPacket(b"", is_last=True)
         finally:
-            if dater is not None and self.clips.recording:
-                self.clips.end()
-                self._expiry = asyncio.get_running_loop().call_later(
-                    self.retention, self.clips.expire
-                )
+            if self._current is recording:
+                self._current = None
+                if self.clips.recording:
+                    self.clips.end()
+                    self._expiry = asyncio.get_running_loop().call_later(
+                        self.retention, self.clips.expire
+                    )
 
     def _cancel_expiry(self) -> None:
         expiry, self._expiry = self._expiry, None
