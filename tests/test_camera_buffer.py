@@ -638,6 +638,50 @@ async def test_certificate_request_subject(
     assert len(list(request.attributes)) == 0
 
 
+async def test_long_camera_name_is_cut_for_the_certificate_request(
+    driver: AccessoryDriver,
+) -> None:
+    """Verify a camera with a long name can be provisioned."""
+    camera = Camera(_options(), driver, "C" * 64 + "amera")
+    controller = cb.BufferController(camera)
+    driver.add_accessory(camera)
+    status, answer = await _write(controller, controller._csr_char, item(1, bytes(32)))
+    assert status == 0
+    assert answer is not None
+    request = x509.load_der_x509_csr(dict(hksv3.decode_items(answer))[1])
+    assert request.subject.rfc4514_string() == "CN=" + "C" * 64
+
+
+@pytest.mark.parametrize("common_name", ["", "C" * 65])
+async def test_unusable_common_name_is_refused(
+    driver: AccessoryDriver, common_name: str
+) -> None:
+    camera = Camera(_options(), driver, "Cam")
+    services = list(camera.services)
+    with pytest.raises(ValueError, match="1 to 64 characters"):
+        cb.BufferController(camera, common_name=common_name)
+    assert camera.buffer_controller is None
+    assert camera.services == services
+    cb.BufferController(camera, common_name="C" * 64)
+
+
+async def test_failed_certificate_request_leaves_no_key(
+    controller: cb.BufferController, hub: Hub
+) -> None:
+    driver: Any = controller.camera.driver
+    with patch.object(cb, "certificate_request", side_effect=ValueError("no")):
+        status, answer = await _write(
+            controller, controller._csr_char, item(1, bytes(32))
+        )
+    assert (status, answer) == (HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE, None)
+    assert controller._provisioned.client_key is None
+    assert cb.STATE_KEY not in driver.accessory_state(1)
+    await _drain()
+    driver.async_persist.assert_not_called()
+    await hub.request(controller)
+    assert "client_key" in driver.accessory_state(1)[cb.STATE_KEY]
+
+
 async def test_certificate_request_names_the_first_sensor(
     stream_camera: Callable[..., Camera],
 ) -> None:

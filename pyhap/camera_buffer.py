@@ -112,6 +112,8 @@ CUT_TOLERANCE = 1 << 30
 # handed out, and saved again when half of them are used: what is on disk is
 # above every number in use, and a restart carries on from there.
 _SESSION_RESERVE = 16
+# Characters a common name may have (X.520).
+_MAX_COMMON_NAME = 64
 # Bytes of the nonce of a certificate request write, as hubs send it. The
 # camera signs it with its client key, so nothing longer is taken: a longer
 # value could be a message of another protocol that key is used in.
@@ -653,7 +655,10 @@ class BufferController:
     and without a complete set of credentials, an upload command is
     refused: a clip is never uploaded unsealed. ``common_name`` is the
     subject of the certificate request, by default the UUID of the camera's
-    first sensor or its name.
+    first sensor or the first 64 characters of its name.
+
+    :raises ValueError: For a ``common_name`` that is empty or longer than
+        the 64 characters a certificate request takes.
     """
 
     def __init__(
@@ -673,9 +678,16 @@ class BufferController:
         if common_name is None:
             sensors = camera._sensors
             common_name = (
-                str(sensors[0].sensor_uuid).upper() if sensors else camera.display_name
+                str(sensors[0].sensor_uuid).upper()
+                if sensors
+                else str(camera.display_name)[:_MAX_COMMON_NAME]
             )
         self._common_name = str(common_name)
+        if not 0 < len(self._common_name) <= _MAX_COMMON_NAME:
+            # Here, not at every certificate request of a hub.
+            raise ValueError(
+                f"common_name must have 1 to {_MAX_COMMON_NAME} characters"
+            )
         self._provisioned = _Provisioned()
         # The clip that answers for each Session ID of the hub, the newest
         # one where the camera cut a clip and carried on.
@@ -1139,11 +1151,13 @@ class BufferController:
             logger.warning("Ignoring a malformed Camera Client CSR write")
             raise _invalid() from None
         held = self._provisioned
+        key = held.client_key or ec.generate_private_key(ec.SECP256R1())
+        request = certificate_request(key, self._common_name)
+        signature = sign_nonce(key, nonce)
         if held.client_key is None:
-            held.client_key = ec.generate_private_key(ec.SECP256R1())
+            # Kept once it has answered: a failure leaves no key behind.
+            held.client_key = key
             self._save()
-        request = certificate_request(held.client_key, self._common_name)
-        signature = sign_nonce(held.client_key, nonce)
         return to_base64_str(encode_csr_response(request, signature))
 
     async def _set_certificate(self, value: Any) -> None:
