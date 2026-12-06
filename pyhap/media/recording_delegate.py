@@ -278,6 +278,10 @@ class RecordingMediaDelegate:
             encoder_args=self.encoder_args,
         )
 
+    def _output_limit(self) -> tuple[int, str]:
+        """The unread output a recording may hold, and the error beyond it."""
+        return MAX_PENDING_OUTPUT, "the hub reads the recording too slowly"
+
     async def _packets(
         self, reader: ByteReader, origin: Callable[[], float | None]
     ) -> AsyncGenerator[RecordingPacket, None]:
@@ -305,13 +309,14 @@ class RecordingMediaDelegate:
             if recorder.recording:
                 raise RecordingError("A recording runs already")
             errors: list[str] = []
+            limit, beyond = self._output_limit()
 
             def overflow() -> None:
-                errors.append("the hub reads the recording too slowly")
+                errors.append(beyond)
                 recorder.on_data = None
                 reader.feed_eof()
 
-            reader = _BoundedReader(MAX_PENDING_OUTPUT, overflow)
+            reader = _BoundedReader(limit, overflow)
             origins: list[float] = []
 
             def ended(error: str | None) -> None:

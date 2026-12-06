@@ -50,11 +50,16 @@ import time
 from typing import TYPE_CHECKING
 
 from pyhap import hksv3, hksv_recording
-from pyhap.hds_recording import ByteReader, RecordingPacket, fmp4_recording_segments
+from pyhap.hds_recording import (
+    _MAX_FRAGMENT_SIZE,
+    ByteReader,
+    RecordingPacket,
+    fmp4_recording_segments,
+)
 
 from . import cmaf
 from .clip_buffer import NTP_SECOND, Clip, ClipBuffer
-from .recording import passthrough_ffmpeg_args
+from .recording import MAX_BUFFER_BYTES, passthrough_ffmpeg_args
 from .recording_delegate import (
     DEFAULT_PREBUFFER_MS,
     ChannelProvider,
@@ -77,6 +82,10 @@ __all__ = [
 # Seconds the fragments of a recording are kept after it ended, for commands
 # of the hub that come late.
 CLIP_RETENTION = 60.0
+# The fragmented MP4 a recording may hold while the hub reads it. The video
+# is the channel's, so a fragment is as large as the channel makes it, up to
+# the largest a recording takes, and the prebuffer comes on top in one burst.
+MAX_PENDING_CLIP_OUTPUT = _MAX_FRAGMENT_SIZE + MAX_BUFFER_BYTES
 
 
 @dataclass(frozen=True)
@@ -199,6 +208,13 @@ class ClipRecordingMediaDelegate(RecordingMediaDelegate):
     ) -> list[str]:
         return passthrough_ffmpeg_args(
             selected, audio=audio, source_audio=source_audio, ffmpeg=self.ffmpeg
+        )
+
+    def _output_limit(self) -> tuple[int, str]:
+        limit = MAX_PENDING_CLIP_OUTPUT
+        return limit, (
+            f"more than {limit >> 20} MiB of the recording "
+            "wait for the hub to read them"
         )
 
     async def _packets(

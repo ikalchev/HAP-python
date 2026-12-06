@@ -28,7 +28,11 @@ from pyhap.media.clip_recording import (
 )
 from pyhap.media.cmaf import CmafError
 from pyhap.media.pool import ChannelPull, SourcePool
-from pyhap.media.recording_delegate import RecordingError
+from pyhap.media.recording_delegate import (
+    MAX_PENDING_OUTPUT,
+    RecordingError,
+    RecordingMediaDelegate,
+)
 
 from .clip_media import (
     FAKE_TRANSCODER,
@@ -272,6 +276,100 @@ def test_command_is_the_passthrough() -> None:
     assert "-c:v copy -tag:v hvc1" in joined
     assert "anullsrc" in joined
     assert "anullsrc" not in " ".join(delegate._command(selected(), True, True))
+
+
+# --- What a recording may hold ------------------------------------------------
+
+
+class BurstRecorder:
+    """A recorder whose transcoder writes its whole output at once."""
+
+    closed = False
+
+    def __init__(self, output: bytes) -> None:
+        self.output = output
+        self.recording = False
+        self.on_data: Callable[[bytes], None] | None = None
+        self.on_ended: Callable[[str | None], None] | None = None
+        self.on_closed: Callable[[str], None] | None = None
+        self.on_origin: Callable[[float], None] | None = None
+
+    async def start(self, _command: list[str], _prebuffer: float) -> None:
+        self.recording = True
+        assert self.on_data is not None
+        assert self.on_ended is not None
+        self.on_data(self.output)
+        self.on_ended(None)
+
+    async def stop(self) -> None:
+        self.recording = False
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class BurstProvider:
+    """Leases a channel whose recorder is a :class:`BurstRecorder`."""
+
+    ffmpeg = "ffmpeg"
+    channel = "burst"
+    source = type("NoAudio", (), {"has_audio": False})()
+
+    def __init__(self, output: bytes) -> None:
+        self.recorder = BurstRecorder(output)
+
+    async def lease_channel(self, _tier: Any, /) -> Any:
+        return self
+
+    async def activate(self) -> None:
+        return None
+
+    async def open_recorder(self, **_options: Any) -> BurstRecorder:
+        return self.recorder
+
+    async def release(self) -> None:
+        return None
+
+
+async def test_fragment_larger_than_a_transcoded_recording_holds() -> None:
+    """Verify a fragment and a burst beyond the classic limit are recorded."""
+    large = fragment(0, payload=bytes(MAX_PENDING_OUTPUT + 1))
+    burst = [fragment((index + 1) * TIMESCALE, payload=bytes(100)) for index in (0, 1)]
+    output = INIT + large + b"".join(burst)
+    delegate = ClipRecordingMediaDelegate(cast(Any, BurstProvider(output)), MEDIUM)
+    packets = [p async for p in delegate.record(selected(), audio=False)]
+    assert [len(p.data) for p in packets] == [
+        len(INIT),
+        len(cmaf.prft_box(T0, 0)) + len(large),
+        *(len(cmaf.prft_box(T0, 0)) + len(item) for item in burst),
+        0,
+    ]
+    assert packets[-1].is_last
+    assert len(delegate.clips.fragments) == 3
+    await delegate.close()
+    # A transcoded recording is paced by its encoder and keeps its limit.
+    classic = RecordingMediaDelegate(cast(Any, BurstProvider(output)), MEDIUM)
+    with pytest.raises(RecordingError, match="reads the recording too slowly"):
+        async for _packet in classic.record(selected(), audio=False):
+            pass
+    await classic.close()
+
+
+async def test_recording_nobody_reads_is_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify unread output beyond the delegate's limit ends the recording."""
+    monkeypatch.setattr(clip_recording, "MAX_PENDING_CLIP_OUTPUT", 2 << 20)
+    output = INIT + fragment(0, payload=bytes(3 << 20))
+    delegate = ClipRecordingMediaDelegate(cast(Any, BurstProvider(output)), MEDIUM)
+    with pytest.raises(RecordingError) as error:
+        async for _packet in delegate.record(selected(), audio=False):
+            pass
+    # It says what happened, not that the hub is slow.
+    assert str(error.value) == (
+        "more than 2 MiB of the recording wait for the hub to read them"
+    )
+    await delegate.close()
 
 
 # --- Through a channel, in process and in the worker --------------------------
