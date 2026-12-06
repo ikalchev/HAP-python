@@ -787,6 +787,21 @@ async def test_credentials_that_do_not_load(
             await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)
 
 
+async def test_temporary_directory_that_cannot_be_used(
+    pki: Pki, server: IngestServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test a client key that cannot be written out is an IngestError."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "missing"))
+    async with pki.client(server.url()) as client:
+        with pytest.raises(IngestError, match="credentials") as raised:
+            await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)
+        assert isinstance(raised.value.__cause__, FileNotFoundError)
+        assert not server.connections
+        # The client is not spent: the next object tries again.
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        assert (await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)).ok
+
+
 async def test_missing_extra(
     pki: Pki, server: IngestServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:

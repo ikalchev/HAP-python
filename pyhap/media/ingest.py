@@ -335,7 +335,8 @@ class IngestClient:
         :param headers: Further request headers.
         :raises ValueError: If the path or a header is not acceptable.
         :raises IngestError: If the client is closed, or the client
-            certificate and its key cannot be loaded.
+            certificate and its key cannot be loaded, for example because
+            the directory for temporary files cannot be used.
         :raises ImportError: If the ``Recording`` extra is not installed.
         """
         if self._closed:
@@ -487,7 +488,9 @@ class IngestClient:
                             self._certificates,
                             self._server_authorities,
                         )
-                    except (ssl.SSLError, ValueError) as err:
+                    except (OSError, ValueError) as err:
+                        # ssl.SSLError is an OSError, as is a temporary
+                        # directory that cannot be used.
                         raise IngestError(
                             "the TLS credentials cannot be loaded"
                         ) from err
