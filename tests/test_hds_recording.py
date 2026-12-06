@@ -725,6 +725,13 @@ def _open_snapshot(
     )
 
 
+async def _snapshots_done(manager: hds_recording.RecordingStreamManager) -> None:
+    """Wait until every snapshot stream of the manager has ended."""
+    async with asyncio.timeout(1):
+        while manager._snapshots:
+            await asyncio.sleep(0.001)
+
+
 @pytest.mark.asyncio
 async def test_snapshot_stream() -> None:
     """A snapshot is the one piece of data of its stream, without a dataType."""
@@ -736,7 +743,7 @@ async def test_snapshot_stream() -> None:
 
     connection, controller, transport, manager = _snapshot_connection(snapshot)
     _open_snapshot(connection, controller, 5, 2)
-    await asyncio.sleep(0.01)
+    await _snapshots_done(manager)
     response, event = _drain_events(controller, transport)
     assert (response.kind, response.topic, response.id) == (RESPONSE, "open", 2)
     assert response.status == HDSStatus.SUCCESS
@@ -771,9 +778,11 @@ async def test_snapshot_larger_than_a_chunk() -> None:
     async def snapshot(_width: int, _height: int) -> bytes:
         return b"0123456789"
 
-    connection, controller, transport, _ = _snapshot_connection(snapshot, chunk_size=4)
+    connection, controller, transport, manager = _snapshot_connection(
+        snapshot, chunk_size=4
+    )
     _open_snapshot(connection, controller, 5, 2)
-    await asyncio.sleep(0.01)
+    await _snapshots_done(manager)
     events = _drain_events(controller, transport)[1:]
     packets = [event.message["packets"][0] for event in events]
     assert b"".join(packet["data"] for packet in packets) == b"0123456789"
@@ -855,7 +864,7 @@ async def test_snapshot_stream_ids_and_limit() -> None:
     ]
     assert sorted(manager._snapshots) == [2, 3, 4, 5]
     release.set()
-    await asyncio.sleep(0.01)
+    await _snapshots_done(manager)
     events = _drain_events(controller, transport)
     assert sorted(
         e.message["streamId"]
@@ -890,7 +899,7 @@ async def test_snapshot_failure_closes_the_stream(
         connection, controller, 5, 2, {"imageWidth": 640, "imageHeight": 360}
     )
     _open_snapshot(connection, controller, 6, 3)
-    await asyncio.sleep(0.06)
+    await _snapshots_done(manager)
     closes = {
         e.message["streamId"]: e.message["reason"]
         for e in _drain_events(controller, transport)
@@ -934,7 +943,7 @@ async def test_snapshot_is_cancelled(how: str) -> None:
     else:
         connection.connection_lost(None)
     await asyncio.wait_for(cancelled.wait(), 1)
-    await asyncio.sleep(0.01)
+    await _snapshots_done(manager)
     assert not manager._snapshots
     # Nothing is sent for a cancelled snapshot.
     assert not [
@@ -963,7 +972,7 @@ async def test_snapshot_to_a_stalled_peer(
     connection, controller, transport, manager = _snapshot_connection(snapshot)
     monkeypatch.setattr(connection, "drain", drain)
     _open_snapshot(connection, controller, 5, 2)
-    await asyncio.sleep(0.01)
+    await _snapshots_done(manager)
     (response,) = _drain_events(controller, transport)
     assert response.kind == RESPONSE
     assert not manager._snapshots
