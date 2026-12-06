@@ -1922,6 +1922,50 @@ async def test_damaged_state_is_asked_for_again(
     restored.close()
 
 
+async def test_damaged_stored_events_are_dropped(
+    tmp_path: pathlib.Path,
+    controller: cb.BufferController,
+    hub: Hub,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify a stored event that would not encode fails no query of a hub."""
+    await hub.provision(controller)
+    driver = controller.camera.driver
+    types = cb.BufferEventType
+    stored = driver.accessory_state(1)[cb.STATE_KEY]
+    stored["event_sequence"] = 9
+    stored["events"] = [
+        [1, 1, "x", None, None],
+        [2, 3, None, True, None],
+        [3, 4, 1, None, 999],
+        [4, 3, None, "yes", None],
+        [5],
+        "junk",
+        None,
+        [6, 2, 7, None, None],
+        [1 << 64, 3, None, True, None],
+        [7, 700, None, None, None],
+        [True, 3, None, True, None],
+        [8, 4, -1, None, 16],
+        [9, 4, 7, None, 16],
+    ]
+    restored = _restart(tmp_path, driver)
+    assert restored._provisioned.events == [
+        cb.BufferEvent(2, types.MOTION, active=True),
+        cb.BufferEvent(6, types.SESSION_STOP, session=7),
+        cb.BufferEvent(9, types.SESSION_ERROR, session=7, error=16),
+    ]
+    assert caplog.text.count("Ignoring a stored event of aid 1") == 10
+    assert await _events(restored, _event_command(1)) == [
+        event.encode() for event in restored._provisioned.events
+    ]
+    # The credentials and the count of events are not lost with them.
+    assert restored.credentials is not None
+    restored.session_started(8)
+    assert restored.event_sequence_number == 10
+    restored.close()
+
+
 async def test_certificate_of_a_lost_key_is_dropped(
     tmp_path: pathlib.Path, controller: cb.BufferController, hub: Hub
 ) -> None:

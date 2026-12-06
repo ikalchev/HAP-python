@@ -436,6 +436,23 @@ class BufferEvent:
         return data
 
 
+def _stored_event(entry: Any) -> BufferEvent:
+    """The event of an entry of the stored queue.
+
+    :raises Exception: For an entry that is no event or would not encode.
+    """
+    sequence, kind, session, active, error = entry
+    numbers = (sequence, kind, *(n for n in (session, error) if n is not None))
+    # A bool is an int, but no number that was stored.
+    if any(type(number) is not int for number in numbers) or (
+        active is not None and type(active) is not bool
+    ):
+        raise TypeError("Not a stored event")
+    event = BufferEvent(sequence, kind, session, active, error)
+    event.encode()
+    return event
+
+
 def encode_events(events: Iterable[BufferEvent]) -> bytes:
     """The answer to a Buffer Event Command."""
     return hksv3.encode_list(1, (event.encode() for event in events))
@@ -1034,13 +1051,16 @@ class BufferController:
             logger.warning("Ignoring the stored session number of aid %s", aid)
         try:
             held.event_sequence = max(0, int(stored.get("event_sequence", 0)))
-            held.events = [
-                BufferEvent(int(seq), int(kind), session, active, error)
-                for seq, kind, session, active, error in stored.get("events", ())
-            ][-MAX_EVENTS:]
+            entries = list(stored.get("events", ()))[-MAX_EVENTS:]
         except Exception:  # noqa: BLE001
-            held.events = []
+            entries = []
             logger.warning("Ignoring the stored event queue of aid %s", aid)
+        for entry in entries:
+            try:
+                held.events.append(_stored_event(entry))
+            except Exception:  # noqa: BLE001, PERF203
+                # Kept, it would fail every query of a hub.
+                logger.warning("Ignoring a stored event of aid %s", aid)
         return held
 
     def _paired(self) -> bool:
