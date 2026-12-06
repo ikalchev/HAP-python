@@ -25,6 +25,7 @@ Sections
   Observed with iOS and tvOS 27: such a camera is shown and recorded like
   one with the service. Without `upload` the options stay required. Choose
   before the camera is paired: leaving the service out changes instance IDs.
+  The camera documentation has a full example, "A camera without H.264".
 - Camera option `"recording": {"upload": recording}`: a camera uploads the
   HomeKit Secure Video clips a home hub commands itself (HomeKit Secure Video
   17.99, Developer Preview). `recording` is a `ClipRecordingMediaDelegate`;

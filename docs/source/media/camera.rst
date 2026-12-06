@@ -40,7 +40,9 @@ the full list):
        :ref:`media-clip-recording`.
    * - ``recording``
      - HomeKit Secure Video recording: the controller configures what to
-       record, and the camera uploads fragments over the HomeKit Data Stream.
+       record, and the camera sends fragments over the HomeKit Data Stream.
+       With ``upload``, the camera also uploads the clips a hub picks
+       itself, in H.265.
    * - ``sensors``
      - The 17.99 camera capabilities and motion zones: the image sensors of
        the camera (e.g. one motion sensor, or one per zone), each with its
@@ -411,6 +413,57 @@ controller answers. It needs the ``WebRTC`` extra
     )
 
 Pass ``on_audio`` to receive the controller's talkback as Opus packets.
+
+.. _media-camera-without-h264:
+
+A camera without H.264
+----------------------
+
+.. note::
+   HomeKit Secure Video 17.99 is a Developer Preview: this API is
+   experimental and may change.
+
+With the three delegates of the media core a camera needs no H.264 at all:
+live view runs over the multi-tier and WebRTC services, and the camera
+uploads its recordings itself (see :ref:`media-clip-recording`). Leave the
+``video`` and ``audio`` options out and give the recording as ``upload``:
+
+.. code-block:: python
+
+    from pyhap import hksv3
+    from pyhap.camera import Camera
+    from pyhap.media.clip_recording import ClipRecordingMediaDelegate
+    from pyhap.media.ffmpeg import FFmpegSourceProvider
+    from pyhap.media.multi_tier_delegate import MultiTierMediaDelegate
+    from pyhap.media.webrtc_delegate import WebRTCMediaDelegate
+    from pyhap.media.worker import MediaWorker
+
+    # sensor: the pyhap.hksv3.SensorConfiguration of the camera
+    worker = MediaWorker()
+    provider = FFmpegSourceProvider(
+        {"high": [...], "medium": [...], "low": [...]}, worker=worker
+    )
+    # Records the sensor's first video encoding.
+    recording = ClipRecordingMediaDelegate(
+        provider, hksv3.tiers_from_sensor(sensor)[0], prebuffer_ms=4000
+    )
+    camera = Camera(
+        {
+            "address": "192.168.1.226",
+            "sensors": [sensor],
+            "global_operating_mode": [],
+            "multi_tier": {"delegate": MultiTierMediaDelegate(provider)},
+            "webrtc": {"delegate": WebRTCMediaDelegate(provider)},
+            "recording": {"upload": recording},
+        },
+        driver,
+        "Camera",
+    )
+
+This needs the ``WebRTC`` and ``Recording`` extras. The camera has no
+``CameraRTPStreamManagement`` service: controllers that do not know the
+17.99 services cannot view it, and whether it has the service is to be
+chosen before it is paired.
 
 Talkback
 ========
