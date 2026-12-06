@@ -1418,7 +1418,23 @@ class BufferController:
         event does not write the state file: it is saved with the next
         session event or whatever else saves the state. Like every event
         it is dropped while the camera has no pairing.
+
+        Safe to call from any thread, like ``set_value``: from another
+        thread than the one of the driver's loop the event is queued in
+        the loop.
         """
+        loop = self.camera.driver.loop
+        try:
+            in_loop = asyncio.get_running_loop() is loop
+        except RuntimeError:
+            # Nothing runs beside the caller before the loop does.
+            in_loop = not loop.is_running()
+        if not in_loop:
+            try:
+                loop.call_soon_threadsafe(self.motion_changed, active)
+            except RuntimeError:
+                logger.debug("Dropping a motion event, the loop is closed")
+            return
         active = bool(active)
         if active != self._motion:
             self._motion = active

@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import pathlib
+import threading
 from typing import Any
 from unittest.mock import AsyncMock, patch
 import uuid
@@ -1730,6 +1731,31 @@ async def test_motion_of_the_camera_is_queued(controller: cb.BufferController) -
         (cb.BufferEventType.MOTION, True),
         (cb.BufferEventType.MOTION, False),
     ]
+
+
+async def test_motion_from_another_thread_is_queued_in_the_loop(
+    controller: cb.BufferController,
+) -> None:
+    """Verify the event queue is only changed in the driver's loop.
+
+    An application may report motion from a thread of its own.
+    """
+    camera = controller.camera
+    threads: list[threading.Thread] = []
+    push = controller._push_event
+
+    def note(*args: Any, **kwargs: Any) -> None:
+        threads.append(threading.current_thread())
+        push(*args, **kwargs)
+
+    with patch.object(controller, "_push_event", side_effect=note):
+        await asyncio.to_thread(camera.set_motion_detected, True)
+        await _wait_until(lambda: len(threads) == 1)
+        await asyncio.to_thread(controller.motion_changed, False)
+        await _wait_until(lambda: len(threads) == 2)
+    assert threads == [threading.current_thread()] * 2
+    assert [event.active for event in controller._provisioned.events] == [True, False]
+    assert controller._sequence_char.value == 2
 
 
 async def test_motion_alone_writes_no_state_file(
