@@ -59,10 +59,6 @@ if TYPE_CHECKING:
     from pyhap.characteristic import Characteristic
 
 __all__ = [
-    "CAMERA_KEY_SIZE",
-    "CUT_TOLERANCE",
-    "MAX_EVENTS",
-    "RENEWAL_WINDOW",
     "STATE_KEY",
     "BufferActivity",
     "BufferActivityType",
@@ -80,15 +76,6 @@ __all__ = [
     "ClientCertificate",
     "PublishingPoint",
     "UploadCredentials",
-    "certificate_request",
-    "decode_csr_request",
-    "encode_certificate_status",
-    "encode_clip_id",
-    "encode_csr_response",
-    "encode_events",
-    "encode_key_id",
-    "ntp_to_unix",
-    "sign_nonce",
 ]
 
 logger = logging.getLogger(__name__)
@@ -96,18 +83,18 @@ logger = logging.getLogger(__name__)
 # accessory_state key of what the hub provisioned.
 STATE_KEY = "buffer"
 # Bytes of a Camera Key.
-CAMERA_KEY_SIZE = 32
+_CAMERA_KEY_SIZE = 32
 # Needs Update is raised this long before the client certificate runs out,
 # like HAP-NodeJS does. A hub's certificate is valid for about 60 days.
-RENEWAL_WINDOW = dt.timedelta(days=7)
+_RENEWAL_WINDOW = dt.timedelta(days=7)
 # Events kept for a hub's Buffer Event Command.
-MAX_EVENTS = 256
+_MAX_EVENTS = 256
 # Upload sessions remembered to answer a repeated or late command.
-MAX_UPLOAD_SESSIONS = 64
+_MAX_UPLOAD_SESSIONS = 64
 # A hub adds up the lengths of the fragments itself, so its times are off by
 # a rounding error. A time this close to where the camera cut a clip, in
 # 64-bit NTP time, counts as the cut: a quarter of a second.
-CUT_TOLERANCE = 1 << 30
+_CUT_TOLERANCE = 1 << 30
 # The stored session number is kept this many numbers ahead of the next one
 # handed out, and saved again when half of them are used: what is on disk is
 # above every number in use, and a restart carries on from there.
@@ -120,8 +107,6 @@ _MAX_COMMON_NAME = 64
 _NONCE_SIZE = 32
 # The certificate is checked again at least this often, in seconds.
 _RENEWAL_CHECK_INTERVAL = 6 * 3600.0
-# Seconds between 1900 (NTP) and 1970 (Unix).
-_NTP_UNIX_OFFSET = 2208988800
 _UINT64_MAX = (1 << 64) - 1
 
 
@@ -133,22 +118,30 @@ class BufferActivityType(IntEnum):
 
 
 class BufferUploadCommandType(IntEnum):
+    """What a Buffer Upload Command does with a clip."""
+
     START = 1
     START_AND_STOP = 2
     STOP = 3
 
 
 class BufferStopAction(IntEnum):
+    """The stop action a Buffer Upload Command names for a clip."""
+
     PAUSE = 1
     FINALIZE = 2
 
 
 class BufferEventCommandType(IntEnum):
+    """What a Buffer Event Command does with the event queue."""
+
     QUERY = 1
     ACKNOWLEDGE = 2
 
 
 class BufferEventType(IntEnum):
+    """The kind of an event of the event queue."""
+
     SESSION_START = 1
     SESSION_STOP = 2
     MOTION = 3
@@ -197,16 +190,7 @@ def _uint64(value: int) -> bytes:
     return value.to_bytes(8, "little")
 
 
-def ntp_to_unix(timestamp: int) -> float:
-    """Seconds since 1970 of a 64-bit NTP timestamp.
-
-    The Start and Stop of a hub's commands are such timestamps: seconds
-    since 1900 in the upper 32 bits, the fraction in the lower.
-    """
-    return (timestamp >> 32) - _NTP_UNIX_OFFSET + (timestamp & 0xFFFFFFFF) / (1 << 32)
-
-
-def decode_csr_request(data: bytes) -> bytes:
+def _decode_csr_request(data: bytes) -> bytes:
     """The nonce of a Camera Client CSR write.
 
     :raises ValueError: Without a nonce, or one that is not 32 bytes long.
@@ -217,11 +201,11 @@ def decode_csr_request(data: bytes) -> bytes:
     return nonce
 
 
-def encode_csr_response(request: bytes, signature: bytes) -> bytes:
+def _encode_csr_response(request: bytes, signature: bytes) -> bytes:
     """The answer to a Camera Client CSR write.
 
     ``request`` is the PKCS #10 certificate request in DER, ``signature``
-    the raw signature of the hub's nonce (:func:`sign_nonce`).
+    the raw signature of the hub's nonce.
     """
     return hksv3.encode_item(1, request) + hksv3.encode_item(2, signature)
 
@@ -249,7 +233,7 @@ class ClientCertificate:
         return cls(certificate, authority or None)
 
 
-def encode_certificate_status(needs_update: bool) -> bytes:
+def _encode_certificate_status(needs_update: bool) -> bytes:
     """The value of Camera Client Certificate Status."""
     return hksv3.encode_item(1, bytes((bool(needs_update),)))
 
@@ -271,12 +255,12 @@ class CameraKey:
     def decode(cls, data: bytes) -> CameraKey:
         fields = _fields(data)
         key = _required(fields, 1)
-        if len(key) != CAMERA_KEY_SIZE:
+        if len(key) != _CAMERA_KEY_SIZE:
             raise ValueError("Invalid Camera Key size")
         return cls(key, _to_int(_required(fields, 2)))
 
 
-def encode_key_id(number: int) -> bytes:
+def _encode_key_id(number: int) -> bytes:
     """The value of Camera Key ID."""
     return hksv3.encode_item(1, _uint64(number))
 
@@ -340,8 +324,10 @@ class BufferActivity:
     """A Buffer Activity Command: the hub's verdict on one fragment.
 
     ``start`` is the 64-bit NTP timestamp the fragment begins at, counted
-    from the time the recording's first fragment states. ``duration`` is
-    the fragment's, in milliseconds.
+    from the time the recording's first fragment states: seconds since 1900
+    in the upper 32 bits, the fraction in the lower, see
+    :func:`pyhap.media.cmaf.unix_time`. ``duration`` is the fragment's, in
+    milliseconds.
     """
 
     start: int
@@ -391,7 +377,7 @@ class BufferUploadCommand:
         )
 
 
-def encode_clip_id(clip_id: int) -> bytes:
+def _encode_clip_id(clip_id: int) -> bytes:
     """The answer to a Buffer Upload Command."""
     return hksv3.encode_item(1, _uint64(clip_id))
 
@@ -463,7 +449,7 @@ def _stored_event(entry: Any) -> BufferEvent:
     return event
 
 
-def encode_events(events: Iterable[BufferEvent]) -> bytes:
+def _encode_events(events: Iterable[BufferEvent]) -> bytes:
     """The answer to a Buffer Event Command."""
     return hksv3.encode_list(1, (event.encode() for event in events))
 
@@ -471,7 +457,7 @@ def encode_events(events: Iterable[BufferEvent]) -> bytes:
 # --- Certificate request -----------------------------------------------------
 
 
-def certificate_request(key: ec.EllipticCurvePrivateKey, common_name: str) -> bytes:
+def _certificate_request(key: ec.EllipticCurvePrivateKey, common_name: str) -> bytes:
     """A PKCS #10 certificate request in DER: one common name, ECDSA SHA-256.
 
     A hub does not check what the common name says.
@@ -485,7 +471,7 @@ def certificate_request(key: ec.EllipticCurvePrivateKey, common_name: str) -> by
     return request.public_bytes(serialization.Encoding.DER)
 
 
-def sign_nonce(key: ec.EllipticCurvePrivateKey, nonce: bytes) -> bytes:
+def _sign_nonce(key: ec.EllipticCurvePrivateKey, nonce: bytes) -> bytes:
     """Sign the hub's nonce: ECDSA SHA-256 as the raw ``r`` and ``s``, 64 bytes.
 
     A hub does not take a DER encoded signature.
@@ -669,8 +655,13 @@ class BufferController:
     stored state under ``STATE_KEY`` and are gone when the last pairing is
     removed. Camera Client Certificate Status reads Needs Update while any
     of certificate, Camera Key and publishing point is missing and from
-    :data:`RENEWAL_WINDOW` before the certificate runs out, which makes a
-    hub provision the camera again.
+    seven days before the certificate runs out, which makes a hub provision
+    the camera again.
+
+    The stored state is loaded once the camera has its aid and its driver
+    has loaded the state file, also for a camera that joins a bridge later.
+    Until then the controller holds nothing, refuses a hub's write, queues
+    no event and saves nothing.
 
     Only a pairing with admin rights may write the certificate request, the
     client certificate, the Camera Key, the publishing point, an upload
@@ -800,7 +791,7 @@ class BufferController:
         ):
             return True
         now = dt.datetime.now(dt.UTC)
-        return now >= held.not_valid_after - RENEWAL_WINDOW
+        return now >= held.not_valid_after - _RENEWAL_WINDOW
 
     @property
     def credentials(self) -> UploadCredentials | None:
@@ -900,8 +891,7 @@ class BufferController:
     def check_certificate(self) -> None:
         """Raise or clear Needs Update, telling the hub if it changed.
 
-        Runs by itself when the certificate enters its last
-        :data:`RENEWAL_WINDOW`.
+        Runs by itself when the certificate enters its last seven days.
         """
         self._sync()
         self._show()
@@ -978,7 +968,7 @@ class BufferController:
         if upload in self._continued:
             self._continued.remove(upload)
         self._continued.append(follow)
-        del self._continued[:-MAX_UPLOAD_SESSIONS]
+        del self._continued[:-_MAX_UPLOAD_SESSIONS]
         return follow
 
     def _join(self, start: int | None) -> BufferUpload | None:
@@ -991,7 +981,7 @@ class BufferController:
             if (
                 start is None
                 or follow.start is None
-                or abs(start - follow.start) <= CUT_TOLERANCE
+                or abs(start - follow.start) <= _CUT_TOLERANCE
             ):
                 self._continued.remove(follow)
                 return follow
@@ -1061,7 +1051,7 @@ class BufferController:
             logger.warning("Ignoring the stored session number of aid %s", aid)
         try:
             held.event_sequence = max(0, int(stored.get("event_sequence", 0)))
-            entries = list(stored.get("events", ()))[-MAX_EVENTS:]
+            entries = list(stored.get("events", ()))[-_MAX_EVENTS:]
         except Exception:  # noqa: BLE001
             entries = []
             logger.warning("Ignoring the stored event queue of aid %s", aid)
@@ -1139,11 +1129,11 @@ class BufferController:
                 self._key_id_char,
                 ""
                 if held.camera_key is None
-                else to_base64_str(encode_key_id(held.camera_key.number)),
+                else to_base64_str(_encode_key_id(held.camera_key.number)),
             ),
             (
                 self._status_char,
-                to_base64_str(encode_certificate_status(self.needs_update)),
+                to_base64_str(_encode_certificate_status(self.needs_update)),
             ),
         ):
             if char.value != value:
@@ -1157,7 +1147,7 @@ class BufferController:
         expires = self._provisioned.not_valid_after
         if self._closed or expires is None or self.needs_update:
             return
-        due = expires - RENEWAL_WINDOW - dt.datetime.now(dt.UTC)
+        due = expires - _RENEWAL_WINDOW - dt.datetime.now(dt.UTC)
         # In steps: the loop's clock stands still while the host sleeps.
         delay = min(max(due.total_seconds(), 0.0) + 1.0, _RENEWAL_CHECK_INTERVAL)
         self._renewal_timer = self.camera.driver.loop.call_later(
@@ -1176,19 +1166,19 @@ class BufferController:
     async def _set_csr(self, value: Any) -> str:
         """Answer the certificate request and the nonce's signature."""
         try:
-            nonce = decode_csr_request(_decode_value(value))
+            nonce = _decode_csr_request(_decode_value(value))
         except ValueError:
             logger.warning("Ignoring a malformed Camera Client CSR write")
             raise _invalid() from None
         held = self._provisioned
         key = held.client_key or ec.generate_private_key(ec.SECP256R1())
-        request = certificate_request(key, self._common_name)
-        signature = sign_nonce(key, nonce)
+        request = _certificate_request(key, self._common_name)
+        signature = _sign_nonce(key, nonce)
         if held.client_key is None:
             # Kept once it has answered: a failure leaves no key behind.
             held.client_key = key
             self._save()
-        return to_base64_str(encode_csr_response(request, signature))
+        return to_base64_str(_encode_csr_response(request, signature))
 
     async def _set_certificate(self, value: Any) -> None:
         """Keep the client certificate. An empty value clears it."""
@@ -1291,7 +1281,7 @@ class BufferController:
             logger.warning("Ignoring a malformed Buffer Upload Command write")
             raise _invalid() from None
         if command.command == BufferUploadCommandType.STOP:
-            return to_base64_str(encode_clip_id(await self._stop_upload(command)))
+            return to_base64_str(_encode_clip_id(await self._stop_upload(command)))
         if command.command not in (
             BufferUploadCommandType.START,
             BufferUploadCommandType.START_AND_STOP,
@@ -1303,7 +1293,7 @@ class BufferController:
             # while the first is being started is answered like the first.
             if (starting := self._starting.get(command.session_id)) is not None:
                 await asyncio.shield(starting)
-            return to_base64_str(encode_clip_id(known.number))
+            return to_base64_str(_encode_clip_id(known.number))
         if (
             command.command == BufferUploadCommandType.START
             and (joined := self._join(command.start)) is not None
@@ -1312,7 +1302,7 @@ class BufferController:
             self._uploads[command.session_id] = joined
             self._named[command.session_id] = joined
             self._trim_uploads()
-            return to_base64_str(encode_clip_id(joined.number))
+            return to_base64_str(_encode_clip_id(joined.number))
         credentials = self.credentials
         if self.delegate is None or credentials is None:
             if credentials is None:
@@ -1354,10 +1344,10 @@ class BufferController:
                 # Nobody may be waiting for it.
                 started.exception()
         self._trim_uploads()
-        return to_base64_str(encode_clip_id(number))
+        return to_base64_str(_encode_clip_id(number))
 
     def _trim_uploads(self) -> None:
-        for session_id in list(self._uploads)[:-MAX_UPLOAD_SESSIONS]:
+        for session_id in list(self._uploads)[:-_MAX_UPLOAD_SESSIONS]:
             del self._uploads[session_id]
             self._named.pop(session_id, None)
 
@@ -1375,7 +1365,7 @@ class BufferController:
                 upload is not named
                 and upload.continues is not None
                 and upload.start is not None
-                and command.stop <= upload.start + CUT_TOLERANCE
+                and command.stop <= upload.start + _CUT_TOLERANCE
             ):
                 upload = upload.continues
             if upload is not newest:
@@ -1384,7 +1374,7 @@ class BufferController:
                 # newest part would carry on with nobody to stop it.
                 if (
                     newest.start is not None
-                    and command.stop < newest.start - CUT_TOLERANCE
+                    and command.stop < newest.start - _CUT_TOLERANCE
                 ):
                     await self._stop(newest, command)
                 return upload.number
@@ -1472,7 +1462,7 @@ class BufferController:
         held.events.append(
             BufferEvent(held.event_sequence, kind, session, active, error)
         )
-        del held.events[:-MAX_EVENTS]
+        del held.events[:-_MAX_EVENTS]
         # A busy scene must not write the state file with every motion edge.
         self._save(write=kind != BufferEventType.MOTION)
         self._sequence_char.set_value(held.event_sequence & 0xFFFFFFFF)
@@ -1502,7 +1492,7 @@ class BufferController:
         else:
             logger.warning("Ignoring an unknown Buffer Event Command")
             raise _invalid()
-        return to_base64_str(encode_events(answer))
+        return to_base64_str(_encode_events(answer))
 
 
 def _check_certificate(

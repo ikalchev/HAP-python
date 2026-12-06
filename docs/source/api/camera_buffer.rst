@@ -37,6 +37,24 @@ messages, its exceptions and the ``repr`` of its objects. They are stored in
 the accessory's state file, and the driver's debug log of a controller's
 requests shows every written value as it arrived, these included.
 
+Only a pairing with admin rights may provision the camera, command an upload
+and read the publishing point. The write of any other pairing is refused
+with status -70401 before it reaches the controller, its read of the
+publishing point with -70411.
+
+The controller loads what is stored for the camera once the camera has its
+aid and its driver has loaded the state file, also when the camera is added
+to a bridge that is on its driver already. Before that it holds nothing: it
+refuses a hub's write, queues no event and hands out no session number,
+and it never saves, which would replace the state file by one that was not
+loaded.
+
+The session number in the state file runs ahead of the numbers in use. A
+camera that restarts carries on from the stored number, so it skips numbers
+and never uses one again. A motion event is kept in the stored state but
+does not write the state file by itself, and no event is queued while the
+camera has no pairing.
+
 Controller and delegate
 =======================
 
@@ -54,24 +72,14 @@ Controller and delegate
 
 .. autodata:: pyhap.camera_buffer.STATE_KEY
 
-.. autodata:: pyhap.camera_buffer.RENEWAL_WINDOW
-
-.. autodata:: pyhap.camera_buffer.MAX_EVENTS
-
-.. autodata:: pyhap.camera_buffer.CUT_TOLERANCE
-
 Values a hub writes
 ===================
-
-.. autofunction:: pyhap.camera_buffer.decode_csr_request
 
 .. autoclass:: pyhap.camera_buffer.ClientCertificate
    :members:
 
 .. autoclass:: pyhap.camera_buffer.CameraKey
    :members:
-
-.. autodata:: pyhap.camera_buffer.CAMERA_KEY_SIZE
 
 .. autoclass:: pyhap.camera_buffer.PublishingPoint
    :members:
@@ -81,43 +89,32 @@ Values a hub writes
 
 .. autoclass:: pyhap.camera_buffer.BufferActivityType
    :members:
+   :undoc-members:
 
 .. autoclass:: pyhap.camera_buffer.BufferUploadCommand
    :members:
 
 .. autoclass:: pyhap.camera_buffer.BufferUploadCommandType
    :members:
+   :undoc-members:
 
 .. autoclass:: pyhap.camera_buffer.BufferStopAction
    :members:
+   :undoc-members:
 
 .. autoclass:: pyhap.camera_buffer.BufferEventCommand
    :members:
 
 .. autoclass:: pyhap.camera_buffer.BufferEventCommandType
    :members:
-
-.. autofunction:: pyhap.camera_buffer.ntp_to_unix
+   :undoc-members:
 
 Values a camera answers
 =======================
-
-.. autofunction:: pyhap.camera_buffer.certificate_request
-
-.. autofunction:: pyhap.camera_buffer.sign_nonce
-
-.. autofunction:: pyhap.camera_buffer.encode_csr_response
-
-.. autofunction:: pyhap.camera_buffer.encode_certificate_status
-
-.. autofunction:: pyhap.camera_buffer.encode_key_id
-
-.. autofunction:: pyhap.camera_buffer.encode_clip_id
 
 .. autoclass:: pyhap.camera_buffer.BufferEvent
    :members:
 
 .. autoclass:: pyhap.camera_buffer.BufferEventType
    :members:
-
-.. autofunction:: pyhap.camera_buffer.encode_events
+   :undoc-members:

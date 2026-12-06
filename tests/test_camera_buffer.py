@@ -307,20 +307,50 @@ def _clip_id(answer: bytes | None) -> int:
     return int.from_bytes(value, "little")
 
 
+def test_public_names() -> None:
+    """Verify the module exports what an application uses and nothing else."""
+    assert sorted(cb.__all__) == [
+        "BufferActivity",
+        "BufferActivityType",
+        "BufferController",
+        "BufferDelegate",
+        "BufferEvent",
+        "BufferEventCommand",
+        "BufferEventCommandType",
+        "BufferEventType",
+        "BufferStopAction",
+        "BufferUpload",
+        "BufferUploadCommand",
+        "BufferUploadCommandType",
+        "CameraKey",
+        "ClientCertificate",
+        "PublishingPoint",
+        "STATE_KEY",
+        "UploadCredentials",
+    ]
+    own = {
+        name
+        for name, value in vars(cb).items()
+        if not name.startswith("_")
+        and getattr(value, "__module__", None) == cb.__name__
+    }
+    assert own == set(cb.__all__) - {"STATE_KEY"}
+
+
 # --- TLV values --------------------------------------------------------------
 
 
 def test_csr_request_and_response() -> None:
-    assert cb.decode_csr_request(item(1, b"n" * 32)) == b"n" * 32
+    assert cb._decode_csr_request(item(1, b"n" * 32)) == b"n" * 32
     for data in (b"", item(2, b"n" * 32), item(1, b"")):
         with pytest.raises(ValueError):
-            cb.decode_csr_request(data)
+            cb._decode_csr_request(data)
     # Only the size a hub sends is signed.
     for size in (1, 31, 33, 64, 130, 255):
         with pytest.raises(ValueError, match="nonce size"):
-            cb.decode_csr_request(item(1, b"n" * size))
+            cb._decode_csr_request(item(1, b"n" * size))
     # A request is longer than one TLV fragment.
-    answer = cb.encode_csr_response(b"r" * 300, b"s" * 64)
+    answer = cb._encode_csr_response(b"r" * 300, b"s" * 64)
     assert (
         answer
         == b"\x01\xff"
@@ -344,11 +374,11 @@ def test_client_certificate() -> None:
 
 
 def test_small_answers() -> None:
-    assert cb.encode_certificate_status(True) == b"\x01\x01\x01"
-    assert cb.encode_certificate_status(False) == b"\x01\x01\x00"
-    assert cb.encode_key_id(7) == b"\x01\x08\x07" + bytes(7)
-    assert cb.encode_clip_id(0x0102) == b"\x01\x08\x02\x01" + bytes(6)
-    for encode in (cb.encode_key_id, cb.encode_clip_id):
+    assert cb._encode_certificate_status(True) == b"\x01\x01\x01"
+    assert cb._encode_certificate_status(False) == b"\x01\x01\x00"
+    assert cb._encode_key_id(7) == b"\x01\x08\x07" + bytes(7)
+    assert cb._encode_clip_id(0x0102) == b"\x01\x08\x02\x01" + bytes(6)
+    for encode in (cb._encode_key_id, cb._encode_clip_id):
         with pytest.raises(ValueError):
             encode(1 << 64)
 
@@ -504,22 +534,17 @@ def test_buffer_events() -> None:
         head + b"\x02\x01\x04" + b"\x06\x0d" + session + b"\x02\x01\x10"
     )
     events = [cb.BufferEvent(n, types.MOTION, active=False) for n in (1, 2)]
-    encoded = cb.encode_events(events)
+    encoded = cb._encode_events(events)
     assert [value for _, value in hksv3.decode_items(encoded)] == [
         event.encode() for event in events
     ]
-    assert cb.encode_events([]) == b""
-
-
-def test_ntp_to_unix() -> None:
-    assert cb.ntp_to_unix(2208988800 << 32) == 0
-    assert cb.ntp_to_unix((2208988801 << 32) | 0x80000000) == 1.5
+    assert cb._encode_events([]) == b""
 
 
 @pytest.mark.parametrize(
     "decode",
     [
-        cb.decode_csr_request,
+        cb._decode_csr_request,
         cb.ClientCertificate.decode,
         cb.CameraKey.decode,
         cb.PublishingPoint.decode,
@@ -710,7 +735,7 @@ async def test_failed_certificate_request_leaves_no_key(
     controller: cb.BufferController, hub: Hub
 ) -> None:
     driver: Any = controller.camera.driver
-    with patch.object(cb, "certificate_request", side_effect=ValueError("no")):
+    with patch.object(cb, "_certificate_request", side_effect=ValueError("no")):
         status, answer = await _write(
             controller, controller._csr_char, item(1, bytes(32))
         )
@@ -753,7 +778,7 @@ async def test_certificate_request_signs_a_nonce_only(
     """Verify the client key signs nothing that could be another message."""
     await hub.provision(controller)
     handshake = b" " * 64 + b"TLS 1.3, client CertificateVerify\x00" + bytes(32)
-    with patch.object(cb, "sign_nonce", wraps=cb.sign_nonce) as sign:
+    with patch.object(cb, "_sign_nonce", wraps=cb._sign_nonce) as sign:
         for value in (handshake, bytes(31), bytes(33)):
             status, answer = await _write(
                 controller, controller._csr_char, item(1, value)
@@ -1015,7 +1040,7 @@ async def test_needs_update_is_raised_in_time(
     # A day ahead, in steps of at most six hours.
     assert 0 < timer.when() - loop.time() <= 6 * 3600
     with (
-        patch.object(cb, "RENEWAL_WINDOW", dt.timedelta(days=9)),
+        patch.object(cb, "_RENEWAL_WINDOW", dt.timedelta(days=9)),
         patch.object(Characteristic, "notify", autospec=True) as notify,
     ):
         controller.check_certificate()
@@ -1457,10 +1482,10 @@ async def test_stop_before_an_earlier_cut_ends_the_newest_clip(
 @pytest.mark.parametrize(
     ("start", "joins"),
     [
-        (CUT + cb.CUT_TOLERANCE, True),
-        (CUT - cb.CUT_TOLERANCE, True),
+        (CUT + cb._CUT_TOLERANCE, True),
+        (CUT - cb._CUT_TOLERANCE, True),
         (None, True),
-        (CUT + cb.CUT_TOLERANCE + 1, False),
+        (CUT + cb._CUT_TOLERANCE + 1, False),
         (CUT + 300 * SECOND, False),
     ],
 )
@@ -1651,7 +1676,7 @@ async def test_upload_sessions_are_bounded(
     controller: cb.BufferController, hub: Hub
 ) -> None:
     await hub.provision(controller)
-    sessions = [n.to_bytes(8, "big") for n in range(cb.MAX_UPLOAD_SESSIONS + 2)]
+    sessions = [n.to_bytes(8, "big") for n in range(cb._MAX_UPLOAD_SESSIONS + 2)]
     for session in sessions:
         await _write(controller, controller._upload_char, _upload_value(session, 1))
     assert list(controller._uploads) == sessions[2:]
@@ -1714,10 +1739,10 @@ async def test_event_queue(controller: cb.BufferController) -> None:
 
 
 async def test_event_queue_is_bounded(controller: cb.BufferController) -> None:
-    for number in range(cb.MAX_EVENTS + 3):
+    for number in range(cb._MAX_EVENTS + 3):
         controller.session_started(number)
     events = controller._provisioned.events
-    assert len(events) == cb.MAX_EVENTS
+    assert len(events) == cb._MAX_EVENTS
     assert events[0].sequence_number == 4
     await _drain()
 
