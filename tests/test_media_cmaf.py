@@ -561,28 +561,27 @@ def test_sample_entry_kind_does_not_reach_a_playlist() -> None:
 
 
 @pytest.mark.parametrize("name", ["hevc_aac", "h264_opus"])
-def test_damaged_media(name: str) -> None:
+@pytest.mark.parametrize("value", [0x00, 0x22, 0x80, 0xFF])
+def test_damaged_media(name: str, value: int) -> None:
     """Test a changed byte anywhere raises CmafError and nothing else."""
     init, fragments = media(name)
     info = cmaf.parse_init(init)
     for position in range(len(init)):
-        for value in (0x00, 0x22, 0x80, 0xFF):
-            damaged = bytearray(init)
-            damaged[position] = value
-            with contextlib.suppress(CmafError):
-                cmaf.cmaf_header(bytes(damaged))
-            with contextlib.suppress(CmafError):
-                codecs = cmaf.parse_init(bytes(damaged)).codecs
-                # What still parses names its codecs in plain text.
-                assert codecs.isascii()
-                assert codecs.replace(",", "").replace(".", "").isalnum()
+        damaged = bytearray(init)
+        damaged[position] = value
+        with contextlib.suppress(CmafError):
+            cmaf.cmaf_header(bytes(damaged))
+        with contextlib.suppress(CmafError):
+            codecs = cmaf.parse_init(bytes(damaged)).codecs
+            # What still parses names its codecs in plain text.
+            assert codecs.isascii()
+            assert codecs.replace(",", "").replace(".", "").isalnum()
     fragment = fragments[0]
     for position in range(fragment.index(b"mdat") - 4):
-        for value in (0x00, 0x80, 0xFF):
-            damaged = bytearray(fragment)
-            damaged[position] = value
-            with contextlib.suppress(CmafError):
-                cmaf.parse_fragment(bytes(damaged), info)
+        damaged = bytearray(fragment)
+        damaged[position] = value
+        with contextlib.suppress(CmafError):
+            cmaf.parse_fragment(bytes(damaged), info)
 
 
 def test_cmaf_header() -> None:
