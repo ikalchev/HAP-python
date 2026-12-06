@@ -1,5 +1,8 @@
 """Packaging of the recordings a camera uploads itself.
 
+Developer Preview: HomeKit Secure Video 17.99 is a preview, so this API is
+experimental and may change.
+
 A camera with the Camera Buffer Management service uploads its HomeKit Secure
 Video clips as HTTP Live Streaming (RFC 8216) over CMAF: a multivariant
 playlist, then per rendition a media playlist, an initialization segment and
@@ -35,6 +38,38 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
+__all__ = [
+    "INIT_CONTENT_TYPE",
+    "NTP_UNIX_OFFSET",
+    "PLAYLIST_CONTENT_TYPE",
+    "PLAYLIST_NAME",
+    "SEGMENT_CONTENT_TYPE",
+    "START_TIME_DATA_ID",
+    "CmafError",
+    "ContentKey",
+    "FragmentInfo",
+    "InitInfo",
+    "Rendition",
+    "TrackInfo",
+    "cmaf_header",
+    "content_key",
+    "init_name",
+    "media_playlist",
+    "multivariant_playlist",
+    "ntp_time",
+    "parse_fragment",
+    "parse_init",
+    "prft_box",
+    "seal",
+    "seal_text",
+    "segment_name",
+    "segment_seconds",
+    "start_time_text",
+    "unix_time",
+    "unseal",
+    "unseal_text",
+]
+
 CAMERA_KEY_LENGTH = 32
 CONTENT_KEY_INFO = b"HomeKit 1.0 CMAF Content"
 CONTENT_KEY_TYPE = 0x4000
@@ -42,7 +77,10 @@ MAX_KEY_NUMBER = (1 << 48) - 1
 IV_LENGTH = 16
 TAG_LENGTH = 16
 
+# The protocol version the playlists state.
 HLS_VERSION = 11
+# The number of a clip's first media segment, in its name and as the media
+# sequence number of its playlist.
 FIRST_SEGMENT_NUMBER = 1001
 START_TIME_DATA_ID = "com.apple.encrypted-datetime.timestamp"
 SENSOR_DATA_ID = "com.apple.homekit.sensor-id"

@@ -1,5 +1,8 @@
 """Recordings of a camera that uploads its clips itself.
 
+Developer Preview: HomeKit Secure Video 17.99 is a preview, so this API is
+experimental and may change.
+
 A camera with the Camera Buffer Management service still sends each
 recording to a home hub over the HomeKit Data Stream, and the hub answers
 with the clips to upload, see :mod:`pyhap.camera_buffer`.

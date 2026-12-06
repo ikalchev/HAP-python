@@ -49,6 +49,25 @@ async def settle() -> None:
         await asyncio.sleep(0)
 
 
+def test_end_reasons_are_exported() -> None:
+    """Verify the reasons a reader of clips tells apart keep name and value."""
+    reasons = {
+        name: getattr(clip_buffer, name)
+        for name in clip_buffer.__all__
+        if name.startswith("ENDED_")
+    }
+    assert reasons == {
+        "ENDED_STOPPED": "stopped",
+        "ENDED_RECORDING": "the recording ended",
+        "ENDED_NEW_RECORDING": "a new recording began",
+        "ENDED_NO_RECORDING": "no recording",
+        "ENDED_OTHER_RECORDING": "its recording is gone",
+        "ENDED_TIMEOUT": "no fragment in time",
+        "ENDED_BEHIND": "the reader fell behind",
+        "ENDED_CLOSED": "closed",
+    }
+
+
 def test_fragment_times() -> None:
     """Verify a fragment ends its duration after its start."""
     fragment = ClipFragment(1, T0, 2.5, b"x")

@@ -1,5 +1,8 @@
 """The fragments of a recording, kept until the hub says what to upload.
 
+Developer Preview: HomeKit Secure Video 17.99 is a preview, so this API is
+experimental and may change.
+
 A camera that uploads its clips itself still sends each recording to a home
 hub over the HomeKit Data Stream. The hub analyses the fragments and answers
 with verdicts and upload commands that name fragments by time: a clip starts
@@ -44,6 +47,14 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "DEFAULT_MAX_BYTES",
     "DEFAULT_MAX_SECONDS",
+    "ENDED_BEHIND",
+    "ENDED_CLOSED",
+    "ENDED_NEW_RECORDING",
+    "ENDED_NO_RECORDING",
+    "ENDED_OTHER_RECORDING",
+    "ENDED_RECORDING",
+    "ENDED_STOPPED",
+    "ENDED_TIMEOUT",
     "FRAGMENT_TIMEOUT",
     "NTP_SECOND",
     "STOP_GRACE",
@@ -66,14 +77,23 @@ STOP_GRACE = 2.0
 # the fragment lengths itself, so its times are off by a rounding error.
 TOLERANCE = 0.25
 
-# Why a clip ended.
+# Why a clip ended, the values of Clip.reason. After the first three the clip
+# has delivered what there was of the footage the hub asked for.
+# The hub stopped the clip.
 ENDED_STOPPED = "stopped"
+# Its recording ended and no stop came within the stop grace.
 ENDED_RECORDING = "the recording ended"
+# The next recording began before a stop came.
 ENDED_NEW_RECORDING = "a new recording began"
+# The buffer held no recording when the clip was cut: the clip is empty.
 ENDED_NO_RECORDING = "no recording"
+# The clip's start lies before the recording held began: the clip is empty.
 ENDED_OTHER_RECORDING = "its recording is gone"
+# The recording ran on but delivered no fragment within the fragment timeout.
 ENDED_TIMEOUT = "no fragment in time"
+# The clip held more unread fragments than it may, or nobody read it.
 ENDED_BEHIND = "the reader fell behind"
+# The clip, its iteration or the buffer was closed.
 ENDED_CLOSED = "closed"
 
 
@@ -183,7 +203,13 @@ class Clip:
 
     @property
     def reason(self) -> str | None:
-        """Why the clip ended, ``None`` while it runs."""
+        """Why the clip ended, ``None`` while it runs.
+
+        One of the ``ENDED_`` constants of this module. After
+        ``ENDED_STOPPED``, ``ENDED_RECORDING`` and ``ENDED_NEW_RECORDING``
+        the clip has delivered what there was of the footage the hub asked
+        for. After any other it was cut short or is empty.
+        """
         return self._reason
 
     @property
