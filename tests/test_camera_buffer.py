@@ -1033,10 +1033,8 @@ async def test_upload(
     status, answer = await _write(controller, char, _upload_value(os.urandom(8), 3))
     assert (status, _clip_id(answer)) == (0, 0)
     assert delegate.handle_upload_stop.await_count == 1
-    # The next number survives a restart.
-    assert (
-        controller.camera.driver.accessory_state(1)[cb.STATE_KEY]["next_session"] == 3
-    )
+    # What is stored is ahead of the numbers used.
+    assert controller.camera.driver.accessory_state(1)[cb.STATE_KEY]["next_session"] > 2
 
 
 async def test_clip_outlives_a_new_publishing_point(
@@ -1484,8 +1482,53 @@ async def test_state_survives_a_restart(
     ):
         assert getattr(restored, name).value == getattr(controller, name).value, name
     assert restored._provisioned.events == controller._provisioned.events
-    assert restored.next_session_number() == 2
     assert restored._key_char.value == ""
+    restored.close()
+
+
+async def test_session_numbers_are_reserved_ahead(
+    controller: cb.BufferController, hub: Hub
+) -> None:
+    """Verify what is stored is above a number before it is handed out."""
+    await hub.provision(controller)
+    driver: Any = controller.camera.driver
+    stored = driver.accessory_state(1)
+    await _drain()
+    saved = driver.async_persist.call_count
+    for expected in range(1, 101):
+        # The mark the last save put down, at the latest half a reserve ago.
+        mark = stored[cb.STATE_KEY]["next_session"]
+        assert controller.next_session_number() == expected < mark
+        assert stored[cb.STATE_KEY]["next_session"] - expected > (
+            cb._SESSION_RESERVE // 2
+        )
+        await _drain()
+    # A save when the mark moves, not one for each number.
+    assert (
+        0 < driver.async_persist.call_count - saved <= 100 // (cb._SESSION_RESERVE // 2)
+    )
+
+
+async def test_camera_that_stops_without_saving_skips_numbers(
+    tmp_path: pathlib.Path, controller: cb.BufferController, hub: Hub
+) -> None:
+    """Verify a number handed out is not handed out again after a crash."""
+    await hub.provision(controller)
+    driver: Any = controller.camera.driver
+    # The save the provisioning scheduled.
+    driver.persist()
+    used = [controller.next_session_number() for _ in range(3)]
+    assert used == [1, 2, 3]
+    # No save since: the state file is what a crash leaves.
+    driver.async_persist.reset_mock()
+    restored = _build(_driver(tmp_path))[1]
+    assert restored.credentials is not None
+    # The restart reserves again before the first clip.
+    await _drain()
+    driver.async_persist.assert_called_once()
+    mark = restored.camera.driver.accessory_state(1)[cb.STATE_KEY]["next_session"]
+    number = restored.next_session_number()
+    assert max(used) < number < mark
     restored.close()
 
 
@@ -1566,6 +1609,10 @@ async def test_damaged_state_is_asked_for_again(
     assert restored.needs_update is not complete
     assert (restored.credentials is not None) is complete
     assert restored._status_char.value == (UP_TO_DATE if complete else NEEDS_UPDATE)
+    if "next_session" in damage:
+        # The numbers used are lost with it, the camera counts from 1 again.
+        assert "Ignoring the stored session number of aid 1" in caplog.text
+        assert restored.next_session_number() == 1
     restored.close()
 
 
@@ -1709,6 +1756,7 @@ async def test_camera_before_its_driver_loaded_the_state(
     await hub.provision(controller)
     assert [controller.next_session_number() for _ in range(2)] == [1, 2]
     controller.camera.driver.persist()
+    stored = controller.camera.driver.accessory_state(1)[cb.STATE_KEY]["next_session"]
     driver = _driver(tmp_path)
     camera = Camera(_options(), driver, "Cam")
     restored = cb.BufferController(camera)
@@ -1721,7 +1769,7 @@ async def test_camera_before_its_driver_loaded_the_state(
     driver.add_accessory(camera)
     assert not restored.needs_update
     assert restored.credentials is not None
-    assert restored.next_session_number() == 3
+    assert restored.next_session_number() == stored > 2
     restored.close()
 
 
@@ -1855,11 +1903,11 @@ async def test_late_bridged_camera_loads_before_anything_else(
     elif first == "write":
         value = _upload_value(b"session", 1)
         status, answer = await _write(restored, restored._upload_char, value)
-        assert (status, _clip_id(answer)) == (0, 2)
+        assert (status, _clip_id(answer)) == (0, stored["next_session"])
     elif first == "event":
         restored.session_started(1)
     else:
-        assert restored.next_session_number() == 2
+        assert restored.next_session_number() == stored["next_session"]
     assert restored.credentials is not None
     kept = driver.accessory_state(2)[cb.STATE_KEY]
     assert kept["client_key"] == stored["client_key"]

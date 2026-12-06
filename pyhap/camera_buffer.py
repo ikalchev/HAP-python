@@ -108,6 +108,10 @@ MAX_UPLOAD_SESSIONS = 64
 # a rounding error. A time this close to where the camera cut a clip, in
 # 64-bit NTP time, counts as the cut: a quarter of a second.
 CUT_TOLERANCE = 1 << 30
+# The stored session number is kept this many numbers ahead of the next one
+# handed out, and saved again when half of them are used: what is on disk is
+# above every number in use, and a restart carries on from there.
+_SESSION_RESERVE = 16
 # Bytes of the nonce of a certificate request write, as hubs send it. The
 # camera signs it with its client key, so nothing longer is taken: a longer
 # value could be a message of another protocol that key is used in.
@@ -600,6 +604,8 @@ class _Provisioned:
     publishing_point: PublishingPoint | None = None
     publishing_point_value: str = ""
     next_session: int = 1
+    # The stored session number: no number from it on was handed out.
+    reserved: int = 1
     event_sequence: int = 0
     events: list[BufferEvent] = field(default_factory=list)
 
@@ -800,6 +806,9 @@ class BufferController:
         self._continued.clear()
         self._show(notify=False)
         self._arm_renewal_check()
+        if self.credentials is not None:
+            # Reserve session numbers before a hub commands the first clip.
+            self._save()
 
     def _sync(self) -> int | None:
         """The aid whose stored state is held, loaded first if it is not.
@@ -858,6 +867,10 @@ class BufferController:
         takes numbers with gaps (observed), and a number used again could
         hit a clip that is there already.
 
+        The stored number is kept ahead of the numbers handed out and a
+        restart carries on from it, so a camera that stops without saving
+        skips numbers instead of using one again.
+
         :raises RuntimeError: Before the camera is on a driver that has
             loaded its state file: the numbers used are not known yet.
         """
@@ -866,7 +879,8 @@ class BufferController:
         held = self._provisioned
         number = held.next_session
         held.next_session = number + 1
-        self._save()
+        if held.reserved - held.next_session < _SESSION_RESERVE // 2:
+            self._save()
         return number
 
     def continue_upload(self, upload: BufferUpload, start: int) -> BufferUpload:
@@ -985,6 +999,10 @@ class BufferController:
             logger.warning("Ignoring the stored publishing point of aid %s", aid)
         try:
             held.next_session = max(1, int(stored.get("next_session", 1)))
+            held.reserved = held.next_session
+        except Exception:  # noqa: BLE001
+            logger.warning("Ignoring the stored session number of aid %s", aid)
+        try:
             held.event_sequence = max(0, int(stored.get("event_sequence", 0)))
             held.events = [
                 BufferEvent(int(seq), int(kind), session, active, error)
@@ -1001,8 +1019,9 @@ class BufferController:
         if (aid := self._sync()) is None:
             return
         held = self._provisioned
+        held.reserved = max(held.reserved, held.next_session + _SESSION_RESERVE)
         stored: dict[str, Any] = {
-            "next_session": held.next_session,
+            "next_session": held.reserved,
             "event_sequence": held.event_sequence,
             "events": [
                 [e.sequence_number, int(e.type), e.session, e.active, e.error]
