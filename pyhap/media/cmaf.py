@@ -69,6 +69,16 @@ _TRUN_SAMPLE_COMPOSITION_TIME_OFFSET = 0x800
 _VISUAL_SAMPLE_ENTRY_LENGTH = 78
 _AUDIO_SAMPLE_ENTRY_LENGTH = 28
 _HANDLER_KINDS = {b"vide": "video", b"soun": "audio"}
+# The sample entries this module names, with the box that configures each.
+# The kind of an entry becomes part of a playlist, so nothing else passes.
+_VIDEO_ENTRIES = {
+    b"hvc1": b"hvcC",
+    b"hev1": b"hvcC",
+    b"avc1": b"avcC",
+    b"avc3": b"avcC",
+}
+_AAC_ENTRY = b"mp4a"
+_OPUS_ENTRY = b"Opus"
 
 
 class CmafError(ValueError):
@@ -362,7 +372,10 @@ def _version_offset(data: bytes, box: _Box) -> int:
 
 
 def _hevc_codecs(data: bytes, entry: _Box, record: _Box) -> str:
-    """The RFC 6381 name of an HEVC sample entry (ISO/IEC 14496-15 E.3)."""
+    """The RFC 6381 name of an HEVC sample entry (ISO/IEC 14496-15 E.3).
+
+    ``entry`` is one of the kinds in ``_VIDEO_ENTRIES``.
+    """
     general = _field(data, record, 1, 1)
     space = ("", "A", "B", "C")[general >> 6]
     tier = "H" if general & 0x20 else "L"
@@ -381,14 +394,17 @@ def _hevc_codecs(data: bytes, entry: _Box, record: _Box) -> str:
 
 
 def _video_codecs(data: bytes, entry: _Box) -> str:
-    kind = entry.kind.decode("ascii", "replace")
-    record = _child(data, entry, b"hvcC", _VISUAL_SAMPLE_ENTRY_LENGTH)
-    if record is not None:
+    configuration = _VIDEO_ENTRIES.get(entry.kind)
+    record = (
+        _child(data, entry, configuration, _VISUAL_SAMPLE_ENTRY_LENGTH)
+        if configuration is not None
+        else None
+    )
+    if record is None:
+        raise CmafError(f"unsupported video sample entry {entry.kind!r}")
+    if configuration == b"hvcC":
         return _hevc_codecs(data, entry, record)
-    record = _child(data, entry, b"avcC", _VISUAL_SAMPLE_ENTRY_LENGTH)
-    if record is not None:
-        return f"{kind}.{_field(data, record, 1, 3):06x}"
-    raise CmafError(f"unsupported video sample entry {kind}")
+    return f"{entry.kind.decode('ascii')}.{_field(data, record, 1, 3):06x}"
 
 
 def _descriptor(data: bytes, position: int, end: int) -> tuple[int, int, int]:
@@ -434,12 +450,15 @@ def _aac_codecs(data: bytes, esds: _Box) -> str:
 
 
 def _audio_codecs(data: bytes, entry: _Box) -> str:
-    if entry.kind == b"Opus":
+    if entry.kind == _OPUS_ENTRY:
         return "Opus"
-    esds = _child(data, entry, b"esds", _AUDIO_SAMPLE_ENTRY_LENGTH)
+    esds = (
+        _child(data, entry, b"esds", _AUDIO_SAMPLE_ENTRY_LENGTH)
+        if entry.kind == _AAC_ENTRY
+        else None
+    )
     if esds is None:
-        kind = entry.kind.decode("ascii", "replace")
-        raise CmafError(f"unsupported audio sample entry {kind}")
+        raise CmafError(f"unsupported audio sample entry {entry.kind!r}")
     return _aac_codecs(data, esds)
 
 
@@ -537,8 +556,9 @@ def _moov(init: bytes) -> tuple[_Box | None, _Box]:
 def parse_init(init: bytes) -> InitInfo:
     """Read the tracks of a fragmented MP4 initialization segment.
 
-    :raises CmafError: The segment is malformed, has no video track or uses a
-        codec other than HEVC, H.264, AAC and Opus.
+    :raises CmafError: The segment is malformed, has no video track or has a
+        sample entry other than ``hvc1``, ``hev1``, ``avc1``, ``avc3``,
+        ``mp4a`` and ``Opus``.
     """
     _, moov = _moov(init)
     defaults = {

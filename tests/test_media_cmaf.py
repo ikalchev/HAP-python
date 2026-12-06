@@ -8,6 +8,7 @@ fragments each, with the ``mdat`` payloads dropped.
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import uuid
 
@@ -389,6 +390,73 @@ def test_parse_init_rejects_other_codecs() -> None:
         cmaf.parse_init(init.replace(b"hvcC", b"xxxx"))
     with pytest.raises(CmafError, match="unsupported audio"):
         cmaf.parse_init(init.replace(b"esds", b"xxxx"))
+    # A kind that is not one of the known ones, whatever configures it.
+    with pytest.raises(CmafError, match="unsupported video"):
+        cmaf.parse_init(init.replace(b"hvc1", b"dvh1"))
+    with pytest.raises(CmafError, match="unsupported audio"):
+        cmaf.parse_init(init.replace(b"mp4a", b"enca"))
+    # A known kind with the configuration of another codec.
+    h264, _ = media("h264_opus")
+    with pytest.raises(CmafError, match="unsupported video"):
+        cmaf.parse_init(h264.replace(b"avc1", b"hvc1"))
+
+
+@pytest.mark.parametrize(
+    ("name", "kind", "other", "codecs"),
+    [
+        ("hevc_aac", b"hvc1", b"hev1", "hev1.1.6.L30.90,mp4a.40.2"),
+        ("h264_opus", b"avc1", b"avc3", "avc3.42c00a,Opus"),
+    ],
+)
+def test_parse_init_names_both_kinds_of_a_codec(
+    name: str, kind: bytes, other: bytes, codecs: str
+) -> None:
+    """Test parameter sets in the samples make the same codec under its other name."""
+    init, _ = media(name)
+    assert cmaf.parse_init(init.replace(kind, other)).codecs == codecs
+
+
+def test_sample_entry_kind_that_is_no_text() -> None:
+    """Test a damaged kind of an HEVC sample entry is refused as any other."""
+    init, _ = media("hevc_aac")
+    with pytest.raises(CmafError, match="unsupported video"):
+        cmaf.parse_init(init.replace(b"hvc1", b"h\xffc1"))
+
+
+def test_sample_entry_kind_does_not_reach_a_playlist() -> None:
+    """Test a kind that would break out of the CODECS attribute is refused."""
+    init, _ = media("h264_opus")
+    with pytest.raises(CmafError, match="unsupported video") as error:
+        cmaf.parse_init(init.replace(b"avc1", b'"\n#X'))
+    assert "\n" not in str(error.value)
+    with pytest.raises(CmafError, match="unsupported audio") as error:
+        cmaf.parse_init(init.replace(b"Opus", b'"\n#X'))
+    assert "\n" not in str(error.value)
+
+
+@pytest.mark.parametrize("name", ["hevc_aac", "h264_opus"])
+def test_damaged_media(name: str) -> None:
+    """Test a changed byte anywhere raises CmafError and nothing else."""
+    init, fragments = media(name)
+    info = cmaf.parse_init(init)
+    for position in range(len(init)):
+        for value in (0x00, 0x22, 0x80, 0xFF):
+            damaged = bytearray(init)
+            damaged[position] = value
+            with contextlib.suppress(CmafError):
+                cmaf.cmaf_header(bytes(damaged))
+            with contextlib.suppress(CmafError):
+                codecs = cmaf.parse_init(bytes(damaged)).codecs
+                # What still parses names its codecs in plain text.
+                assert codecs.isascii()
+                assert codecs.replace(",", "").replace(".", "").isalnum()
+    fragment = fragments[0]
+    for position in range(fragment.index(b"mdat") - 4):
+        for value in (0x00, 0x80, 0xFF):
+            damaged = bytearray(fragment)
+            damaged[position] = value
+            with contextlib.suppress(CmafError):
+                cmaf.parse_fragment(bytes(damaged), info)
 
 
 def test_cmaf_header() -> None:
