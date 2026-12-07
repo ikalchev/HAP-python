@@ -581,9 +581,8 @@ class Camera(Accessory):
             Additional optional values are:
 
             - srtp - boolean, defaults to False. Whether the camera supports SRTP.
-            - stream_count - integer, defaults to 1. The number of streams the
-              camera can serve at the same time. Each one gets its own RTP stream
-              management service.
+            - stream_count - integer, defaults to 1. The maximum number of
+              simultaneous streams supported by the camera.
             - talkback - boolean, defaults to False. Whether the camera supports
               receiving two-way ("talkback") audio from the controller during a
               live view session. When enabled, a "Speaker"
@@ -611,8 +610,8 @@ class Camera(Accessory):
               with iOS and tvOS 27: hubs do not upload the HDS recordings of
               a camera that also has ``multi_tier``, they never appear in the
               Home app.
-            - recording_audio - boolean, defaults to False. Whether recordings
-              include audio at the start.
+            - recording_audio - boolean, defaults to False. Whether audio recording
+              is initially enabled.
             - start_stream_cmd - string specifying the command to be executed to start
               the stream. The string can contain the keywords, corresponding to the
               video and audio configuration that was negotiated between the camera
