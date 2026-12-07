@@ -157,16 +157,26 @@ class PrebufferRing:
     def snapshot(self, seconds: float) -> list[BufferedMedia]:
         """The buffered media from the latest IRAP at least ``seconds`` ago.
 
-        Fewer seconds when the ring holds less; empty without an IRAP.
+        Fewer seconds when the ring holds less; empty without an IRAP. Media
+        from before a pause of the ring's seconds or longer is left out, e.g.
+        what came before the camera went offline.
         """
-        limit = self._clock() - seconds
-        start = 0
-        for index, item in enumerate(self._items):
-            if item.arrival > limit:
+        items = list(self._items)
+        later = self._clock()
+        limit = later - seconds
+        start = len(items)
+        for index in reversed(range(len(items))):
+            item = items[index]
+            if later - item.arrival >= self.seconds:
+                # No media for the ring's seconds after this item: it and all
+                # before it are older than the ring is meant to hold.
                 break
+            later = item.arrival
             if item.keyframe:
                 start = index
-        return list(self._items)[start:]
+                if item.arrival <= limit:
+                    break
+        return items[start:]
 
     def _add(self, item: BufferedMedia) -> None:
         self._items.append(item)
@@ -406,7 +416,7 @@ class Recorder:
             mux(item)
         self.ring.listener = mux
         try:
-            self._process = await asyncio.create_subprocess_exec(
+            process = await asyncio.create_subprocess_exec(
                 *command,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
@@ -416,8 +426,15 @@ class Recorder:
             self.ring.listener = None
             self._queue = None
             raise
-        logger.info("Recording transcoder started, pid %d", self._process.pid)
-        process = self._process
+        if self._queue is not queue or self._closed:
+            # stop() ran, or the source ended, while the transcoder started
+            # and found none to end.
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+            raise RuntimeError("The recording was stopped while it started")
+        self._process = process
+        logger.info("Recording transcoder started, pid %d", process.pid)
         loop = asyncio.get_running_loop()
         self._stderr_tail.clear()
         self._stderr_done = loop.create_task(_log_stderr(process, self._stderr_tail))

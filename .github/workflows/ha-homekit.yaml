@@ -1,0 +1,133 @@
+name: HA homekit tests
+
+# On-demand run of the Home Assistant homekit integration tests against a
+# given branch/SHA of HAP-python. HA core's dev environment runs the tests
+# with pyhap imported from the checkout via PYTHONPATH (instead of the
+# pinned PyPI release). Never runs on push - the HA core dependency install
+# is heavy.
+on:
+  workflow_dispatch:
+    inputs:
+      hap_repo:
+        description: "HAP-python repo (owner/name) to test"
+        required: false
+        default: "ikalchev/HAP-python"
+      hap_ref:
+        description: "HAP-python branch, tag or SHA to test"
+        required: true
+        default: "dev"
+      ha_ref:
+        description: "home-assistant/core ref to run the tests from"
+        required: false
+        default: "dev"
+
+permissions:
+  contents: read
+
+jobs:
+  ha-homekit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out home-assistant/core
+        uses: actions/checkout@v4
+        with:
+          repository: home-assistant/core
+          ref: ${{ inputs.ha_ref }}
+          path: core
+
+      - name: Check out HAP-python under test
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.hap_repo }}
+          ref: ${{ inputs.hap_ref }}
+          path: HAP-python
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version-file: core/.python-version
+
+      - name: Install HA core test requirements
+        run: |
+          python -m pip install --upgrade pip
+          # HA core runtime dependencies. The homeassistant package itself is
+          # imported from the core/ checkout (pytest puts the repo root and the
+          # pyproject pythonpath entries on sys.path); only its dependencies
+          # were missing.
+          pip install -r core/requirements.txt
+          pip install -r core/requirements_test.txt
+          # Register the pytest-homeassistant pytest plugin via its entry point.
+          # --no-deps: its dependencies are installed below, and we must not
+          # pull in the PyPI homeassistant package.
+          pip install --no-deps -e core/packages/pytest-homeassistant
+          # Integration requirements needed to run the homekit tests, resolved
+          # from the HA manifests: the homekit dependency closure, the
+          # integrations its tests set up (logbook, demo, recorder, zeroconf),
+          # and mqtt + bluetooth, whose packages pytest_homeassistant imports
+          # when the plugin loads. HAP-python is excluded on purpose: pyhap is
+          # imported from the HAP-python checkout via PYTHONPATH, not from the
+          # pinned PyPI release.
+          python - <<'EOF' > "$RUNNER_TEMP/integration-requirements.txt"
+          import json
+          from pathlib import Path
+
+          components = Path("core/homeassistant/components")
+          roots = ["homekit", "logbook", "demo", "recorder", "zeroconf", "mqtt", "bluetooth"]
+
+          def requirements_for(domain, seen):
+              if domain in seen:
+                  return []
+              seen.add(domain)
+              manifest_path = components / domain / "manifest.json"
+              if not manifest_path.exists():
+                  return []
+              manifest = json.loads(manifest_path.read_text())
+              reqs = list(manifest.get("requirements", []))
+              for dep in manifest.get("dependencies", []) + manifest.get("after_dependencies", []):
+                  reqs += requirements_for(dep, seen)
+              return reqs
+
+          seen = set()
+          reqs = []
+          for root in roots:
+              reqs += requirements_for(root, seen)
+          for req in sorted(set(reqs)):
+              if not req.lower().startswith("hap-python"):
+                  print(req)
+          EOF
+          pip install -r "$RUNNER_TEMP/integration-requirements.txt"
+          # Dependencies of the HAP-python checkout itself: pyhap is not
+          # pip-installed, so nothing pulls them in (pylibsrtp is a pyhap
+          # dependency that HA core does not have itself).
+          python - <<'EOF' > "$RUNNER_TEMP/pyhap-requirements.txt"
+          import tomllib
+
+          with open("HAP-python/pyproject.toml", "rb") as f:
+              for dep in tomllib.load(f)["project"]["dependencies"]:
+                  print(dep)
+          EOF
+          pip install -r "$RUNNER_TEMP/pyhap-requirements.txt"
+          pip install pylibsrtp
+
+      - name: Generate HA translations
+        run: |
+          cd core
+          python -m script.translations develop --all
+
+      - name: Run HA homekit tests against the HAP-python checkout
+        run: |
+          set +e
+          cd core
+          PYTHONPATH="$GITHUB_WORKSPACE/HAP-python" python -m pytest \
+            tests/components/homekit -n auto -q 2>&1 | tee /tmp/ha-homekit.log
+          status=${PIPESTATUS[0]}
+          set -e
+          {
+            echo "# HA homekit tests: ${{ inputs.hap_repo }}@${{ inputs.hap_ref }} on home-assistant/core@${{ inputs.ha_ref }}"
+            echo '```'
+            tail -n 40 /tmp/ha-homekit.log
+            echo '```'
+          } | tee "$GITHUB_STEP_SUMMARY"
+          exit $status

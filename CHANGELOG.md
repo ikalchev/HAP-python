@@ -93,6 +93,14 @@ Sections
   `RESOURCE_BUSY` instead of answering a silent failure.
 - `accessories/delegate_lightbulb.py`, an example accessory built on
   delegates, contexts and `HapStatusError`.
+- Camera talkback receive path is extensible: override
+  `Camera.create_talkback_receiver()` to return a custom
+  implementation of `TalkbackReceiverProtocol` instead of the
+  built-in `TalkbackReceiver`. The receiver is started only after
+  the stream starts successfully and is given the negotiated audio
+  configuration (at least `a_codec`).
+  [#564](https://github.com/ikalchev/HAP-python/pull/564)
+  [#585](https://github.com/ikalchev/HAP-python/pull/585)
 
 ### Fixed
 
@@ -105,6 +113,20 @@ Sections
   shutdown ("Task was destroyed but it is pending!").
 - Stop full test-suite runs on macOS from producing `Python-*.ips` crash
   reports ([#558](https://github.com/ikalchev/HAP-python/issues/558)).
+- Await the mDNS broadcast tasks returned by zeroconf's
+  `async_register_service`, `async_unregister_service`, and
+  `async_update_service`. Shutdown no longer leaves a pending
+  `_async_broadcast_service` task ("Task was destroyed but it is
+  pending!"), and after a server restart HomeKit clients more
+  reliably observe the disconnect and reconnect.
+  [#580](https://github.com/ikalchev/HAP-python/pull/580)
+- Show pairing information again when the last client is unpaired.
+  [#586](https://github.com/ikalchev/HAP-python/pull/586)
+- Handle SRTCP packets in the talkback receiver (use
+  `unprotect_rtcp` for RTCP-range packet types) so mixed RTP/RTCP
+  talkback traffic no longer causes recurring authentication
+  failures.
+  [#587](https://github.com/ikalchev/HAP-python/pull/587)
 
 ### Changed
 
