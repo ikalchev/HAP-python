@@ -1450,3 +1450,57 @@ def test_clear_stored_transition_without_a_key_skips_persist(
     controller._clear_stored_transition(accessory)
 
     assert mock_driver.persist_calls == persist_before
+
+
+def _schedule_config(with_marker: bool = True) -> bytes:
+    """A minimal valid configuration, with or without the disable marker."""
+    parameters = encode_tlv(
+        TAG_PARAM_TRANSITION_ID,
+        b"\x00" * 16,
+        TAG_PARAM_START_TIME,
+        (1_700_000_000_000).to_bytes(8, "little"),
+    )
+    records: list[int | bytes] = [
+        TAG_CFG_PARAMETERS,
+        parameters,
+        TAG_CFG_CURVE,
+        encode_tlv_list(
+            TAG_CURVE_ENTRY,
+            [_curve_point(300.0, 0.0), _curve_point(400.0, 0.0, 60_000)],
+        ),
+    ]
+    if with_marker:
+        records[2:2] = [TAG_CFG_UNKNOWN_3, b"\x01"]
+    return encode_tlv(*records)
+
+
+def _update_write(update: bytes) -> str:
+    """Wrap a raw update payload, the value of the TAG_UPDATE_TRANSITION record."""
+    return base64.b64encode(encode_tlv(TAG_UPDATE_TRANSITION, update)).decode()
+
+
+def test_controller_arms_with_records_before_the_configuration(
+    mock_driver: Any,
+) -> None:
+    """Records ahead of TAG_CFG_IID do not hide the configuration."""
+    _, controller = _controller(mock_driver)
+    update = encode_tlv(0x07, b"") + encode_tlv(TAG_CFG_IID, _schedule_config())
+
+    controller.char_control.client_update_value(_update_write(update))
+
+    assert controller.transition is not None
+
+
+def test_controller_decoy_record_cannot_fake_the_disable_marker(
+    mock_driver: Any,
+) -> None:
+    """A 0x03 marker outside the configuration does not keep it armed."""
+    _, controller = _controller(mock_driver)
+    controller.char_control.client_update_value(_ramp_write())
+    assert controller.transition is not None
+
+    decoy = encode_tlv(0x07, encode_tlv(0x03, b"\x01"))
+    update = decoy + encode_tlv(TAG_CFG_IID, _schedule_config(with_marker=False))
+    controller.char_control.client_update_value(_update_write(update))
+
+    assert controller.transition is None

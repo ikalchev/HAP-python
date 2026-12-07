@@ -618,12 +618,17 @@ class AdaptiveLightingController:
         """
         try:
             outer = tlv.decode_ordered(update)
-            configuration = tlv.decode_ordered(outer[0][1]) if outer else []
+            configuration_raw = first_tlv_value(outer, TAG_CFG_IID)
+            configuration = (
+                tlv.decode_ordered(configuration_raw)
+                if configuration_raw is not None
+                else []
+            )
         except (IndexError, ValueError) as err:
             raise ValueError("malformed transition update") from err
 
         unknown_3 = first_tlv_value(configuration, TAG_CFG_UNKNOWN_3)
-        if not unknown_3 or unknown_3[0] == 0:
+        if configuration_raw is not None and (not unknown_3 or unknown_3[0] == 0):
             # Like the reference implementation, an update without the
             # always-one marker is how the Home app disables adaptive
             # lighting.
