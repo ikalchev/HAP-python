@@ -51,7 +51,12 @@ from pyhap.adaptive_lighting import (
 )
 from pyhap.characteristic import Characteristic, _LegacyCallbackDelegateWrapper
 from pyhap.const import HAP_REPR_IID, HAP_REPR_VALUE, RESPONSE_TIMEOUT
-from pyhap.context import CharReadContext, CharWriteContext, Context, ServiceWriteContext
+from pyhap.context import (
+    CharReadContext,
+    CharWriteContext,
+    Context,
+    ServiceWriteContext,
+)
 from pyhap.delegates import CharacteristicDelegate, ServiceDelegate
 from pyhap.loader import get_loader
 from pyhap.service import Service, _LegacySetterDelegateWrapper
@@ -808,7 +813,9 @@ async def test_controller_applies_the_curve_once_on_arm(mock_driver: Any) -> Non
     assert len(loop.pending) == 1
 
 
-async def test_controller_ticks_apply_new_points_and_reschedule(mock_driver: Any) -> None:
+async def test_controller_ticks_apply_new_points_and_reschedule(
+    mock_driver: Any,
+) -> None:
     """Each tick evaluates the curve at the current time and re-arms."""
     now = [NOW_MILLIS]
     applied: list[int] = []
@@ -893,25 +900,27 @@ async def test_controller_clamps_mireds_to_the_characteristic_range(
     now = [NOW_MILLIS]
     applied: list[int] = []
     loop, controller = _looped_controller(mock_driver, applied, now)
-    await _write_control(controller, 
+    await _write_control(
+        controller,
         _curve_write(
             [
                 _curve_point(600.0, 0.0),
                 _curve_point(600.0, 0.0, 60_000),
             ]
-        )
+        ),
     )
     assert applied == [500]
 
     controller.disable("test")
     applied.clear()
-    await _write_control(controller, 
+    await _write_control(
+        controller,
         _curve_write(
             [
                 _curve_point(100.0, 0.0),
                 _curve_point(100.0, 0.0, 60_000),
             ]
-        )
+        ),
     )
     assert applied == [140]
 
@@ -925,13 +934,14 @@ async def test_controller_applies_the_brightness_adjustment_factor(
     loop, controller = _looped_controller(mock_driver, applied, now)
     controller.char_brightness.set_value(50, should_notify=False)
 
-    await _write_control(controller, 
+    await _write_control(
+        controller,
         _curve_write(
             [
                 _curve_point(300.0, 1.0),
                 _curve_point(300.0, 1.0, 60_000),
             ]
-        )
+        ),
     )
 
     # multiplier = clamp(50, 10, 100) = 50 -> 300 + 1.0 * 50 = 350
@@ -1140,11 +1150,12 @@ async def test_update_interval_is_clamped_to_the_timer_limit(mock_driver: Any) -
     applied: list[int] = []
     loop, controller = _looped_controller(mock_driver, applied, now)
 
-    await _write_control(controller, 
+    await _write_control(
+        controller,
         _curve_write(
             [_curve_point(300.0, 0.0), _curve_point(400.0, 0.0, 60_000)],
             [TAG_CFG_UPDATE_INTERVAL, encode_variable_uint(0xFFFFFFFF)],
-        )
+        ),
     )
 
     timer = controller._update_timer
@@ -1208,11 +1219,12 @@ async def test_controller_treats_zero_brightness_as_a_real_value(
     _, controller = _looped_controller(mock_driver, applied, now)
     controller.char_brightness.set_value(0, should_notify=False)
 
-    await _write_control(controller, 
+    await _write_control(
+        controller,
         _curve_write(
             [_curve_point(300.0, -10.0), _curve_point(400.0, -10.0, 60_000)],
             [TAG_CFG_UPDATE_INTERVAL, encode_variable_uint(1000)],
-        )
+        ),
     )
 
     # multiplier = min_multiplier (10): 300 + (-10 * 10) = 200 mireds.
@@ -1234,11 +1246,12 @@ async def test_future_start_time_does_not_disarm_the_transition(
     applied: list[int] = []
     _, controller = _looped_controller(mock_driver, applied, now)
 
-    await _write_control(controller, 
+    await _write_control(
+        controller,
         _curve_write(
             [_curve_point(300.0, 0.0), _curve_point(400.0, 0.0, 60_000)],
             start_time=(NOW_MILLIS + 3_600_000 - adaptive_lighting.EPOCH_MILLIS_2001),
-        )
+        ),
     )
 
     assert controller.transition is not None
@@ -1396,7 +1409,9 @@ def test_controller_wiring_is_delegate_based(mock_driver: Any) -> None:
 
     # Not the legacy callback wrappers: the controller wires delegates only,
     # so it never trips its own deprecation warning.
-    assert not isinstance(controller.char_control.delegate, _LegacyCallbackDelegateWrapper)
+    assert not isinstance(
+        controller.char_control.delegate, _LegacyCallbackDelegateWrapper
+    )
     assert not isinstance(controller.service.delegate, _LegacySetterDelegateWrapper)
 
 
@@ -1482,8 +1497,9 @@ async def test_controller_uses_max_multiplier_without_brightness(
     _, controller = _looped_controller(mock_driver, applied, now)
     controller.char_brightness.value = None
 
-    await _write_control(controller, 
-        _curve_write([_curve_point(300.0, -1.0), _curve_point(400.0, -1.0, 60_000)])
+    await _write_control(
+        controller,
+        _curve_write([_curve_point(300.0, -1.0), _curve_point(400.0, -1.0, 60_000)]),
     )
 
     # multiplier = max_multiplier (100): 300 + (-1.0 * 100) = 200 mireds.

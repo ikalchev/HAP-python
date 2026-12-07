@@ -447,7 +447,9 @@ async def test_session_names_its_camera(
     stream_sensor: hksv3.SensorConfiguration,
 ) -> None:
     """Test a session of a stream service knows its camera, another does not."""
-    lone = StreamSession(id=uuid4(), sensor=stream_sensor, client_addr=CLIENT)
+    lone = StreamSession(
+        id=uuid4(), sensor=stream_sensor, connection=connection_of(CLIENT)
+    )
 
     assert add_session(CLIENT).camera is session_controller.camera
     assert lone.camera is None

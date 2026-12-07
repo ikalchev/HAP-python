@@ -30,7 +30,7 @@ from pyhap.const import (
 from pyhap.context import CharReadContext, CharWriteContext
 from pyhap.hap_protocol import HAPServerProtocol
 from pyhap.util import base64_to_bytes, to_base64_str
-from tests.conftest import client_write
+from tests.conftest import client_write, connection_of
 
 
 @pytest.fixture(name="recording_camera")
@@ -405,7 +405,7 @@ def test_single_argument_setter_still_called_with_one_argument(
     mute = recording_camera.get_service("Microphone").get_characteristic("Mute")
     seen = []
     mute.setter_callback = seen.append
-    mute.client_update_value(True, ("10.0.0.9", 5000))
+    mute.client_update_value(True, connection_of(("10.0.0.9", 5000)))
     assert seen == [True]
 
 

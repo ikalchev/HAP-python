@@ -220,7 +220,7 @@ async def test_changed_configuration_without_active_selection_is_quiet(
     """Verify a changed configuration warns only for a selection in use."""
     old = Camera(_options(), driver, "Cam", aid=CAMERA_AID)
     for (service, name), value in writes.items():
-        _char(old, service, name).client_update_value(value)
+        await client_write(_char(old, service, name), value)
     await _drain()
 
     Camera(_options(resolutions=((1280, 720, 30),)), driver, "Cam", aid=CAMERA_AID)
@@ -234,7 +234,7 @@ async def test_recording_refused_without_selection_is_logged_once(
     """Verify a refusal for a missing selection warns once until the hub selects."""
     camera = Camera(_options(), driver, "Cam", aid=CAMERA_AID)
     active = _char(camera, "CameraRecordingManagement", "Active")
-    active.client_update_value(1)
+    await client_write(active, 1)
     refused = [camera._recording_open_gate(MagicMock()) for _ in range(2)]
     assert refused == [RecordingReason.INVALID_CONFIGURATION] * 2
     assert [record.levelname for record in caplog.records] == ["WARNING"]
@@ -242,9 +242,9 @@ async def test_recording_refused_without_selection_is_logged_once(
     assert "off and on in the Home app should make it select" in caplog.messages[0]
 
     # The hub selects, later a new home turns recording on without selecting.
-    _char(camera, *SELECTED_CHAR).client_update_value(SELECTED)
+    await client_write(_char(camera, *SELECTED_CHAR), SELECTED)
     camera.reset_accessory_state()
-    active.client_update_value(1)
+    await client_write(active, 1)
     refused = camera._recording_open_gate(MagicMock())
     assert refused == RecordingReason.INVALID_CONFIGURATION
     assert caplog.messages == [caplog.messages[0]] * 2

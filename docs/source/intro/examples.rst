@@ -31,7 +31,10 @@ device.
        applied, surviving restarts through the accessory state. The
        example also shows the consumer side of the protocol: it updates
        the characteristic every interval but paces event notifications
-       to subscribers at the schedule's ``notify_threshold``.
+       to subscribers at the schedule's ``notify_threshold``. Its writes
+       go through a :class:`~pyhap.delegates.CharacteristicDelegate`, and
+       the controller's service gate disarms the schedule on a manual
+       colour write.
    * - ``TV.py``, ``FakeFan.py``, ``DisplaySwitch.py``
      - TVs, fans and switches: services with several linked characteristics.
    * - ``AudioReceiver.py``

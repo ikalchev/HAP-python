@@ -370,7 +370,7 @@ async def test_write_of_current_value_calls_no_hook(
 async def test_reset_hooks_see_reset_recording(driver: Any) -> None:
     """Test the hooks run after the recording state is reset as well."""
     camera = _camera(driver, sensors=SENSORS, recording=True)
-    _char(camera, "CameraRecordingManagement", "Active").client_update_value(1)
+    await client_write(_char(camera, "CameraRecordingManagement", "Active"), 1)
     await client_write(_char(camera, "CameraMotionZones", "Active"), 1)
     seen: list[bool] = []
     camera.motion_zones_changed = lambda: seen.append(camera.recording_active)

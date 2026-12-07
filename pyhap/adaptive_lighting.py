@@ -631,7 +631,7 @@ class AdaptiveLightingController:
 
         # The driver stored the raw request as the characteristic value for
         # the write; put the status of the running transition back.
-        self.char_control.value = self._build_control_response(context)
+        self.char_control.value = self._build_control_response()
         if not responses:
             return None
         return base64.b64encode(b"".join(responses)).decode()

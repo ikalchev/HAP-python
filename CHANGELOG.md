@@ -93,6 +93,12 @@ Sections
   `RESOURCE_BUSY` instead of answering a silent failure.
 - `accessories/delegate_lightbulb.py`, an example accessory built on
   delegates, contexts and `HapStatusError`.
+- `pyhap.adaptive_lighting.AdaptiveLightingController` is wired with
+  delegates like the rest of pyhap: a `CharacteristicDelegate` serves the
+  `TransitionControl` reads and writes, and a `ServiceDelegate` gate of the
+  lightbulb service disarms the schedule when a controller writes
+  `ColorTemperature` itself — no legacy callback and no
+  `sender_client_addr` parameter anywhere in the module.
 - Camera talkback receive path is extensible: override
   `Camera.create_talkback_receiver()` to return a custom
   implementation of `TalkbackReceiverProtocol` instead of the

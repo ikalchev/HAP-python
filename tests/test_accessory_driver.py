@@ -519,8 +519,9 @@ async def test_write_with_write_permission(
     assert char.value == 5
 
 
-def test_write_configured_name(driver: AccessoryDriver) -> None:
+async def test_write_configured_name(driver: AccessoryDriver) -> None:
     """A controller's write to the configured name of an input is applied."""
+    driver.loop = asyncio.get_running_loop()
     acc = Accessory(driver, "Television")
     char = acc.add_preload_service("InputSource").get_characteristic("ConfiguredName")
     driver.add_accessory(acc)
@@ -537,6 +538,7 @@ def test_write_configured_name(driver: AccessoryDriver) -> None:
         },
         ("1.2.3.4", 5),
     )
+    await run_scheduled_jobs()
 
     assert result is None
     assert char.value == "HDMI 2"
