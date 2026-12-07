@@ -13,8 +13,25 @@ from pyhap.accessory import Accessory
 from pyhap.accessory_driver import AccessoryDriver
 from pyhap.adaptive_lighting import AdaptiveLightingController
 from pyhap.const import CATEGORY_LIGHTBULB
+from pyhap.context import CharReadContext, CharWriteContext
+from pyhap.delegates import CharacteristicDelegate
 
 logging.basicConfig(level=logging.DEBUG, format="[%(module)s] %(message)s")
+
+
+class LightBulbDelegate(CharacteristicDelegate):
+    """Log what the client writes; the context identifies the characteristic."""
+
+    async def on_get(self, context: CharReadContext) -> Any:
+        return context.characteristic.value
+
+    async def on_set(self, value: Any, context: CharWriteContext) -> Any:
+        logging.info(
+            "Write %s: %s (from %s)",
+            context.characteristic.display_name,
+            value,
+            context.client_addr,
+        )
 
 
 class LightBulb(Accessory):
@@ -30,17 +47,16 @@ class LightBulb(Accessory):
             "Lightbulb", ["On", "Brightness", "ColorTemperature"]
         )
 
-        self.char_on = serv_light.configure_char("On", setter_callback=self.set_on)
-        self.char_br = serv_light.configure_char(
-            "Brightness", setter_callback=self.set_brightness
-        )
+        delegate = LightBulbDelegate()
+        self.char_on = serv_light.configure_char("On", delegate=delegate)
+        self.char_br = serv_light.configure_char("Brightness", delegate=delegate)
         self.char_ct = serv_light.configure_char(
-            "ColorTemperature", setter_callback=self.set_ct, value=140
+            "ColorTemperature", delegate=delegate, value=140
         )
 
         # Wire the adaptive lighting characteristics and the update loop.
-        # The controller wraps the ColorTemperature setter, so a manual
-        # colour change from the Home app disarms the schedule.
+        # The controller's service gate disarms the schedule when the Home
+        # app writes the colour temperature itself.
         self.adaptive_lighting = AdaptiveLightingController(
             serv_light,
             loop=self.driver.loop,
@@ -62,15 +78,6 @@ class LightBulb(Accessory):
         if now - self._last_notification >= threshold:
             self._last_notification = now
             self.char_ct.notify()
-
-    def set_on(self, value: Any) -> None:
-        logging.info("Write On State: %s", value)
-
-    def set_ct(self, value: Any) -> None:
-        logging.info("Bulb color temp: %s", value)
-
-    def set_brightness(self, value: Any) -> None:
-        logging.info("Bulb brightness: %s", value)
 
     def restore_accessory_state(self) -> None:
         """Resume the adaptive lighting schedule saved before a restart."""

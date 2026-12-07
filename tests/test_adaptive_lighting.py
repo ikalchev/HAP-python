@@ -1,6 +1,8 @@
 """Tests for pyhap.adaptive_lighting."""
 
+import asyncio
 import base64
+from collections.abc import Mapping
 import importlib.util
 import json
 import math
@@ -9,6 +11,7 @@ import struct
 from typing import Any
 from unittest.mock import patch
 from uuid import uuid4
+import warnings
 
 import pytest
 
@@ -46,9 +49,13 @@ from pyhap.adaptive_lighting import (
     parse_transition_update,
     supported_transition_configuration,
 )
-from pyhap.const import HAP_REPR_IID, HAP_REPR_VALUE
+from pyhap.characteristic import Characteristic, _LegacyCallbackDelegateWrapper
+from pyhap.const import HAP_REPR_IID, HAP_REPR_VALUE, RESPONSE_TIMEOUT
+from pyhap.context import CharReadContext, CharWriteContext, Context, ServiceWriteContext
+from pyhap.delegates import CharacteristicDelegate, ServiceDelegate
 from pyhap.loader import get_loader
-from pyhap.service import Service
+from pyhap.service import Service, _LegacySetterDelegateWrapper
+from tests.conftest import client_write, connection_of
 
 # A real schedule written by the Home app to a colour temperature light. The
 # curve covers 24 hours in 42 points and asks for an update every 60 seconds.
@@ -507,6 +514,65 @@ def _status_response(value: str) -> dict[int, bytes]:
     return dict(status)
 
 
+def _base_context(client_addr: tuple[str, int] | None = None) -> Context:
+    """A request context, like the driver's read and write paths build."""
+    return Context(
+        client_addr=client_addr,
+        client_uuid=None,
+        connection=connection_of(client_addr),
+        deadline=asyncio.get_running_loop().time() + RESPONSE_TIMEOUT,
+    )
+
+
+async def _write_chars(
+    controller: AdaptiveLightingController,
+    char_values: list[tuple[Characteristic, Any]],
+    client_addr: tuple[str, int] | None = None,
+) -> dict[Characteristic, Any]:
+    """Write characteristics of the service like a controller's request.
+
+    The service's gate runs first, like the driver's write path, then each
+    characteristic's delegate. Returns each characteristic's write answer.
+    """
+    service = controller.service
+    await service.dispatch_set(
+        dict(char_values), _base_context(client_addr), is_admin=True
+    )
+    responses: dict[Characteristic, Any] = {}
+    for char, value in char_values:
+        responses[char] = await client_write(char, value, client_addr)
+    return responses
+
+
+async def _write_control(
+    controller: AdaptiveLightingController,
+    value: str,
+    client_addr: tuple[str, int] | None = None,
+) -> Any:
+    """Write TransitionControl like a controller and return the ack."""
+    responses = await _write_chars(
+        controller, [(controller.char_control, value)], client_addr
+    )
+    return responses[controller.char_control]
+
+
+async def _control_read(controller: AdaptiveLightingController) -> Any:
+    """Read TransitionControl through its delegate, like the driver does."""
+    return await controller.char_control.dispatch_get(_base_context())
+
+
+async def _colour_write(
+    controller: AdaptiveLightingController,
+    value: Any,
+    client_addr: tuple[str, int] | None = None,
+) -> Any:
+    """Write ColorTemperature like a controller and return the answer."""
+    responses = await _write_chars(
+        controller, [(controller.char_color_temp, value)], client_addr
+    )
+    return responses[controller.char_color_temp]
+
+
 def test_controller_creates_the_adaptive_characteristics(mock_driver: Any) -> None:
     """The three characteristics are created when the service lacks them."""
     _, controller = _controller(mock_driver)
@@ -538,10 +604,10 @@ def test_controller_requires_colour_temperature(mock_driver: Any) -> None:
         AdaptiveLightingController(service)
 
 
-def test_controller_arms_a_transition_on_update_write(mock_driver: Any) -> None:
+async def test_controller_arms_a_transition_on_update_write(mock_driver: Any) -> None:
     """A real Home app write arms the transition and returns an ack."""
     _, controller = _controller(mock_driver)
-    response = controller.char_control.client_update_value(TRANSITION_CONTROL_WRITE)
+    response = await _write_control(controller, TRANSITION_CONTROL_WRITE)
 
     assert controller.transition is not None
     assert controller.transition.curve
@@ -557,25 +623,25 @@ def test_controller_arms_a_transition_on_update_write(mock_driver: Any) -> None:
     assert decode_variable_uint(status[TAG_STATUS_TIME_SINCE_START]) == 0
 
 
-def test_controller_counts_elapsed_time_with_the_injected_clock(
+async def test_controller_counts_elapsed_time_with_the_injected_clock(
     mock_driver: Any,
 ) -> None:
     """Reads report the time since the schedule started, not a frozen value."""
     now = [NOW_MILLIS]
     _, controller = _controller(mock_driver, clock=lambda: now[0])
-    controller.char_control.client_update_value(TRANSITION_CONTROL_WRITE)
+    await _write_control(controller, TRANSITION_CONTROL_WRITE)
 
     now[0] += 5000
-    status = _status_response(controller.char_control.get_value())
+    status = _status_response(await _control_read(controller))
     assert decode_variable_uint(status[TAG_STATUS_TIME_SINCE_START]) == 5000
 
 
-def test_controller_answers_a_read_current_transition_request(
+async def test_controller_answers_a_read_current_transition_request(
     mock_driver: Any,
 ) -> None:
     """A read request rebuilds the stored schedule for the Home app."""
     _, controller = _controller(mock_driver)
-    controller.char_control.client_update_value(TRANSITION_CONTROL_WRITE)
+    await _write_control(controller, TRANSITION_CONTROL_WRITE)
 
     color_temp_iid = _iid(controller, controller.char_color_temp)
     request = base64.b64encode(
@@ -584,7 +650,7 @@ def test_controller_answers_a_read_current_transition_request(
             encode_tlv(TAG_CHARACTERISTIC_IID, encode_variable_uint(color_temp_iid)),
         )
     ).decode()
-    response = controller.char_control.client_update_value(request)
+    response = await _write_control(controller, request)
 
     assert response is not None
     outer = tlv.decode_ordered(base64.b64decode(response))
@@ -595,10 +661,10 @@ def test_controller_answers_a_read_current_transition_request(
     assert first_tlv_value(rebuilt, TAG_CFG_UPDATE_INTERVAL) is not None
 
 
-def test_controller_ignores_a_read_for_another_iid(mock_driver: Any) -> None:
+async def test_controller_ignores_a_read_for_another_iid(mock_driver: Any) -> None:
     """A read request for an unknown characteristic gets no response."""
     _, controller = _controller(mock_driver)
-    controller.char_control.client_update_value(TRANSITION_CONTROL_WRITE)
+    await _write_control(controller, TRANSITION_CONTROL_WRITE)
 
     request = base64.b64encode(
         encode_tlv(
@@ -606,13 +672,13 @@ def test_controller_ignores_a_read_for_another_iid(mock_driver: Any) -> None:
             encode_tlv(TAG_CHARACTERISTIC_IID, encode_variable_uint(4000)),
         )
     ).decode()
-    assert controller.char_control.client_update_value(request) is None
+    assert await _write_control(controller, request) is None
 
 
-def test_controller_disables_when_the_marker_is_missing(mock_driver: Any) -> None:
+async def test_controller_disables_when_the_marker_is_missing(mock_driver: Any) -> None:
     """An update without the always-one marker disables adaptive lighting."""
     _, controller = _controller(mock_driver)
-    controller.char_control.client_update_value(TRANSITION_CONTROL_WRITE)
+    await _write_control(controller, TRANSITION_CONTROL_WRITE)
     assert controller.transition is not None
 
     start = 1_700_000_000_000
@@ -636,30 +702,30 @@ def test_controller_disables_when_the_marker_is_missing(mock_driver: Any) -> Non
     write = base64.b64encode(
         encode_tlv(TAG_UPDATE_TRANSITION, encode_tlv(TAG_CFG_IID, config))
     ).decode()
-    response = controller.char_control.client_update_value(write)
+    response = await _write_control(controller, write)
 
     assert controller.transition is None
     assert controller.char_active_count.value == 0
     assert response == base64.b64encode(encode_tlv(TAG_UPDATE_TRANSITION, b"")).decode()
 
 
-def test_controller_disables_on_an_empty_write(mock_driver: Any) -> None:
+async def test_controller_disables_on_an_empty_write(mock_driver: Any) -> None:
     """Clearing the characteristic stops the transition."""
     _, controller = _controller(mock_driver)
-    controller.char_control.client_update_value(TRANSITION_CONTROL_WRITE)
+    await _write_control(controller, TRANSITION_CONTROL_WRITE)
 
-    assert controller.char_control.client_update_value("") is None
+    assert await _write_control(controller, "") is None
     assert controller.transition is None
     assert controller.char_active_count.value == 0
-    assert controller.char_control.get_value() == ""
+    assert await _control_read(controller) == ""
 
 
-def test_controller_survives_a_malformed_write(mock_driver: Any) -> None:
+async def test_controller_survives_a_malformed_write(mock_driver: Any) -> None:
     """Garbage in the characteristic does not kill the controller."""
     _, controller = _controller(mock_driver)
-    controller.char_control.client_update_value(TRANSITION_CONTROL_WRITE)
+    await _write_control(controller, TRANSITION_CONTROL_WRITE)
 
-    assert controller.char_control.client_update_value("not base64!!") is None
+    assert await _write_control(controller, "not base64!!") is None
     assert controller.transition is not None
 
 
@@ -727,13 +793,13 @@ def _ramp_write() -> str:
     )
 
 
-def test_controller_applies_the_curve_once_on_arm(mock_driver: Any) -> None:
+async def test_controller_applies_the_curve_once_on_arm(mock_driver: Any) -> None:
     """Arming evaluates the curve immediately and schedules the next tick."""
     now = [NOW_MILLIS]
     applied: list[int] = []
     loop, controller = _looped_controller(mock_driver, applied, now)
 
-    controller.char_control.client_update_value(_ramp_write())
+    await _write_control(controller, _ramp_write())
 
     assert applied == [300]
     timer = controller._update_timer
@@ -742,12 +808,12 @@ def test_controller_applies_the_curve_once_on_arm(mock_driver: Any) -> None:
     assert len(loop.pending) == 1
 
 
-def test_controller_ticks_apply_new_points_and_reschedule(mock_driver: Any) -> None:
+async def test_controller_ticks_apply_new_points_and_reschedule(mock_driver: Any) -> None:
     """Each tick evaluates the curve at the current time and re-arms."""
     now = [NOW_MILLIS]
     applied: list[int] = []
     loop, controller = _looped_controller(mock_driver, applied, now)
-    controller.char_control.client_update_value(_ramp_write())
+    await _write_control(controller, _ramp_write())
 
     now[0] += 30_000
     loop.run_next()
@@ -757,12 +823,12 @@ def test_controller_ticks_apply_new_points_and_reschedule(mock_driver: Any) -> N
     assert len(loop.pending) == 1
 
 
-def test_controller_does_not_reapply_the_same_point(mock_driver: Any) -> None:
+async def test_controller_does_not_reapply_the_same_point(mock_driver: Any) -> None:
     """A tick that lands on the same mireds does not write again."""
     now = [NOW_MILLIS]
     applied: list[int] = []
     loop, controller = _looped_controller(mock_driver, applied, now)
-    controller.char_control.client_update_value(_ramp_write())
+    await _write_control(controller, _ramp_write())
 
     loop.run_next()
     loop.run_next()
@@ -770,12 +836,12 @@ def test_controller_does_not_reapply_the_same_point(mock_driver: Any) -> None:
     assert applied == [300]
 
 
-def test_controller_disables_at_the_end_of_the_curve(mock_driver: Any) -> None:
+async def test_controller_disables_at_the_end_of_the_curve(mock_driver: Any) -> None:
     """Running past the last curve point disables adaptive lighting."""
     now = [NOW_MILLIS]
     applied: list[int] = []
     loop, controller = _looped_controller(mock_driver, applied, now)
-    controller.char_control.client_update_value(_ramp_write())
+    await _write_control(controller, _ramp_write())
 
     now[0] += 60_001
     loop.run_next()
@@ -786,48 +852,48 @@ def test_controller_disables_at_the_end_of_the_curve(mock_driver: Any) -> None:
     assert len(loop.pending) == 0
 
 
-def test_controller_disable_cancels_the_timer(mock_driver: Any) -> None:
+async def test_controller_disable_cancels_the_timer(mock_driver: Any) -> None:
     """Disabling stops the schedule instead of leaving a dangling timer."""
     now = [NOW_MILLIS]
     applied: list[int] = []
     loop, controller = _looped_controller(mock_driver, applied, now)
-    controller.char_control.client_update_value(_ramp_write())
+    await _write_control(controller, _ramp_write())
     assert controller._update_timer is not None
 
-    controller.char_control.client_update_value("")
+    await _write_control(controller, "")
 
     assert controller.transition is None
     assert controller._update_timer is None
     assert loop.pending[0].cancelled()
 
 
-def test_controller_stop_cancels_the_timer_but_keeps_the_transition(
+async def test_controller_stop_cancels_the_timer_but_keeps_the_transition(
     mock_driver: Any,
 ) -> None:
     """Tearing down pauses updates without dropping the reported status."""
     now = [NOW_MILLIS]
     applied: list[int] = []
     loop, controller = _looped_controller(mock_driver, applied, now)
-    controller.char_control.client_update_value(_ramp_write())
+    await _write_control(controller, _ramp_write())
 
     controller.stop()
 
     assert controller.transition is not None
     assert controller._update_timer is None
-    assert controller.char_control.get_value() != ""
+    assert await _control_read(controller) != ""
 
     now[0] += 30_000
     assert applied == [300]
 
 
-def test_controller_clamps_mireds_to_the_characteristic_range(
+async def test_controller_clamps_mireds_to_the_characteristic_range(
     mock_driver: Any,
 ) -> None:
     """Values outside 140-500 are clamped to the characteristic range."""
     now = [NOW_MILLIS]
     applied: list[int] = []
     loop, controller = _looped_controller(mock_driver, applied, now)
-    controller.char_control.client_update_value(
+    await _write_control(controller, 
         _curve_write(
             [
                 _curve_point(600.0, 0.0),
@@ -839,7 +905,7 @@ def test_controller_clamps_mireds_to_the_characteristic_range(
 
     controller.disable("test")
     applied.clear()
-    controller.char_control.client_update_value(
+    await _write_control(controller, 
         _curve_write(
             [
                 _curve_point(100.0, 0.0),
@@ -850,7 +916,7 @@ def test_controller_clamps_mireds_to_the_characteristic_range(
     assert applied == [140]
 
 
-def test_controller_applies_the_brightness_adjustment_factor(
+async def test_controller_applies_the_brightness_adjustment_factor(
     mock_driver: Any,
 ) -> None:
     """The curve factor shifts the temperature by the current brightness."""
@@ -859,7 +925,7 @@ def test_controller_applies_the_brightness_adjustment_factor(
     loop, controller = _looped_controller(mock_driver, applied, now)
     controller.char_brightness.set_value(50, should_notify=False)
 
-    controller.char_control.client_update_value(
+    await _write_control(controller, 
         _curve_write(
             [
                 _curve_point(300.0, 1.0),
@@ -872,7 +938,7 @@ def test_controller_applies_the_brightness_adjustment_factor(
     assert applied == [350]
 
 
-def test_controller_client_colour_write_disarms_and_forwards(
+async def test_controller_client_colour_write_disarms_and_forwards(
     mock_driver: Any,
 ) -> None:
     """A client write to ColorTemperature disables and reaches the old setter."""
@@ -886,10 +952,10 @@ def test_controller_client_colour_write_disarms_and_forwards(
     controller = AdaptiveLightingController(
         service, clock=lambda: now[0], loop=loop, on_apply_temperature=applied.append
     )
-    controller.char_control.client_update_value(_ramp_write())
+    await _write_control(controller, _ramp_write())
     assert controller.transition is not None
 
-    controller.char_color_temp.client_update_value(400)
+    await _colour_write(controller, 400)
 
     assert controller.transition is None
     assert controller.char_active_count.value == 0
@@ -897,7 +963,7 @@ def test_controller_client_colour_write_disarms_and_forwards(
     assert received == [400]
 
 
-def test_controller_own_apply_does_not_disarm(mock_driver: Any) -> None:
+async def test_controller_own_apply_does_not_disarm(mock_driver: Any) -> None:
     """The controller's own colour writes keep the schedule running."""
     acc = Accessory(mock_driver, "Test Light", aid=1)
     service = acc.add_preload_service("Lightbulb", ["Brightness", "ColorTemperature"])
@@ -916,7 +982,7 @@ def test_controller_own_apply_does_not_disarm(mock_driver: Any) -> None:
         loop=_FakeLoop(),
         on_apply_temperature=apply,
     )
-    controller.char_control.client_update_value(_ramp_write())
+    await _write_control(controller, _ramp_write())
 
     assert controller.transition is not None
     assert received == []
@@ -925,13 +991,13 @@ def test_controller_own_apply_does_not_disarm(mock_driver: Any) -> None:
 # --- AdaptiveLightingController persistence -----------------------------------
 
 
-def test_controller_persists_the_transition_on_arm(mock_driver: Any) -> None:
+async def test_controller_persists_the_transition_on_arm(mock_driver: Any) -> None:
     """Arming writes the transition dict into the accessory state."""
     mock_driver.accessory_states.clear()
     persist_before = mock_driver.persist_calls
     _, controller = _controller(mock_driver)
 
-    controller.char_control.client_update_value(_ramp_write())
+    await _write_control(controller, _ramp_write())
 
     stored = mock_driver.accessory_states[1][adaptive_lighting.STATE_KEY]
     assert stored["update_interval"] == 1000
@@ -939,28 +1005,28 @@ def test_controller_persists_the_transition_on_arm(mock_driver: Any) -> None:
     assert mock_driver.persist_calls > persist_before
 
 
-def test_controller_clears_the_stored_transition_on_disable(
+async def test_controller_clears_the_stored_transition_on_disable(
     mock_driver: Any,
 ) -> None:
     """Disabling removes the saved transition so a restart stays off."""
     mock_driver.accessory_states.clear()
     _, controller = _controller(mock_driver)
-    controller.char_control.client_update_value(_ramp_write())
+    await _write_control(controller, _ramp_write())
     assert adaptive_lighting.STATE_KEY in mock_driver.accessory_states[1]
 
-    controller.char_control.client_update_value("")
+    await _write_control(controller, "")
 
     assert adaptive_lighting.STATE_KEY not in mock_driver.accessory_states[1]
 
 
-def test_controller_restore_rearms_a_still_valid_transition(
+async def test_controller_restore_rearms_a_still_valid_transition(
     mock_driver: Any,
 ) -> None:
     """A restart restores the schedule and resumes applying it."""
     mock_driver.accessory_states.clear()
     now = [NOW_MILLIS]
     _, first = _controller(mock_driver, clock=lambda: now[0])
-    first.char_control.client_update_value(_ramp_write())
+    await _write_control(first, _ramp_write())
 
     applied: list[int] = []
     loop = _FakeLoop()
@@ -977,14 +1043,14 @@ def test_controller_restore_rearms_a_still_valid_transition(
     assert second._update_timer is not None
 
 
-def test_controller_restore_discards_an_expired_transition(
+async def test_controller_restore_discards_an_expired_transition(
     mock_driver: Any,
 ) -> None:
     """A curve that already ended is dropped instead of restored."""
     mock_driver.accessory_states.clear()
     now = [NOW_MILLIS]
     _, first = _controller(mock_driver, clock=lambda: now[0])
-    first.char_control.client_update_value(_ramp_write())
+    await _write_control(first, _ramp_write())
 
     now[0] += 120_000
     _, second = _controller(mock_driver, clock=lambda: now[0])
@@ -1023,32 +1089,32 @@ def test_controller_restore_does_nothing_without_a_stored_transition(
 # --- AdaptiveLightingController review fixes (B1) ------------------------------
 
 
-def test_controller_rejects_a_schedule_with_too_few_points(
+async def test_controller_rejects_a_schedule_with_too_few_points(
     mock_driver: Any,
 ) -> None:
     """A curve under two points fails the write and keeps the old schedule."""
     _, controller = _controller(mock_driver)
-    controller.char_control.client_update_value(_ramp_write())
+    await _write_control(controller, _ramp_write())
     armed = controller.transition
     assert armed is not None
 
     short = _curve_write([_curve_point(300.0, 0.0)])
     with pytest.raises(ValueError, match="incomplete"):
-        controller.char_control.client_update_value(short)
+        await _write_control(controller, short)
 
     assert controller.transition is armed
     assert controller.char_active_count.value == 1
 
 
-def test_controller_ignores_an_undecodable_read_request(mock_driver: Any) -> None:
+async def test_controller_ignores_an_undecodable_read_request(mock_driver: Any) -> None:
     """A malformed read request is skipped without failing the whole write."""
     _, controller = _controller(mock_driver)
-    controller.char_control.client_update_value(_ramp_write())
+    await _write_control(controller, _ramp_write())
 
     request = base64.b64encode(
         encode_tlv(TAG_READ_CURRENT_TRANSITION, b"\xff\x01")
     ).decode()
-    assert controller.char_control.client_update_value(request) is None
+    assert await _write_control(controller, request) is None
     assert controller.transition is not None
 
 
@@ -1068,13 +1134,13 @@ def test_iid_requires_an_attached_accessory() -> None:
         AdaptiveLightingController(service)
 
 
-def test_update_interval_is_clamped_to_the_timer_limit(mock_driver: Any) -> None:
+async def test_update_interval_is_clamped_to_the_timer_limit(mock_driver: Any) -> None:
     """An absurd update interval cannot overflow the asyncio timer."""
     now = [NOW_MILLIS]
     applied: list[int] = []
     loop, controller = _looped_controller(mock_driver, applied, now)
 
-    controller.char_control.client_update_value(
+    await _write_control(controller, 
         _curve_write(
             [_curve_point(300.0, 0.0), _curve_point(400.0, 0.0, 60_000)],
             [TAG_CFG_UPDATE_INTERVAL, encode_variable_uint(0xFFFFFFFF)],
@@ -1089,15 +1155,15 @@ def test_update_interval_is_clamped_to_the_timer_limit(mock_driver: Any) -> None
 # --- AdaptiveLightingController notifications (B2) -----------------------------
 
 
-def test_controller_notifies_active_transition_count(mock_driver: Any) -> None:
+async def test_controller_notifies_active_transition_count(mock_driver: Any) -> None:
     """Arming and disabling push ActiveTransitionCount events."""
     _, controller = _controller(mock_driver)
     count_iid = _iid(controller, controller.char_active_count)
 
     with patch.object(mock_driver, "publish") as publish:
-        controller.char_control.client_update_value(_ramp_write())
+        await _write_control(controller, _ramp_write())
         # Re-arming while the count is already 1 does not re-notify.
-        controller.char_control.client_update_value(_ramp_write())
+        await _write_control(controller, _ramp_write())
         controller.disable("test")
 
     events = [
@@ -1133,7 +1199,7 @@ def test_example_applies_temperature_with_one_notification(
 # --- AdaptiveLightingController review fixes (B3) -----------------------------
 
 
-def test_controller_treats_zero_brightness_as_a_real_value(
+async def test_controller_treats_zero_brightness_as_a_real_value(
     mock_driver: Any,
 ) -> None:
     """Brightness 0 clamps to min_multiplier instead of reading as missing."""
@@ -1142,7 +1208,7 @@ def test_controller_treats_zero_brightness_as_a_real_value(
     _, controller = _looped_controller(mock_driver, applied, now)
     controller.char_brightness.set_value(0, should_notify=False)
 
-    controller.char_control.client_update_value(
+    await _write_control(controller, 
         _curve_write(
             [_curve_point(300.0, -10.0), _curve_point(400.0, -10.0, 60_000)],
             [TAG_CFG_UPDATE_INTERVAL, encode_variable_uint(1000)],
@@ -1154,7 +1220,7 @@ def test_controller_treats_zero_brightness_as_a_real_value(
     assert applied == [200]
 
 
-def test_future_start_time_does_not_disarm_the_transition(
+async def test_future_start_time_does_not_disarm_the_transition(
     mock_driver: Any,
 ) -> None:
     """Interpolation is relative to the parse time, not to start_time.
@@ -1168,7 +1234,7 @@ def test_future_start_time_does_not_disarm_the_transition(
     applied: list[int] = []
     _, controller = _looped_controller(mock_driver, applied, now)
 
-    controller.char_control.client_update_value(
+    await _write_control(controller, 
         _curve_write(
             [_curve_point(300.0, 0.0), _curve_point(400.0, 0.0, 60_000)],
             start_time=(NOW_MILLIS + 3_600_000 - adaptive_lighting.EPOCH_MILLIS_2001),
@@ -1179,12 +1245,12 @@ def test_future_start_time_does_not_disarm_the_transition(
     assert applied == [300]
 
 
-def test_controller_restore_is_a_noop_after_stop(mock_driver: Any) -> None:
+async def test_controller_restore_is_a_noop_after_stop(mock_driver: Any) -> None:
     """After teardown the controller stays disarmed and keeps the state."""
     mock_driver.accessory_states.clear()
     now = [NOW_MILLIS]
     _, first = _controller(mock_driver, clock=lambda: now[0])
-    first.char_control.client_update_value(_ramp_write())
+    await _write_control(first, _ramp_write())
 
     _, second = _controller(mock_driver, clock=lambda: now[0])
     second.stop()
@@ -1197,14 +1263,14 @@ def test_controller_restore_is_a_noop_after_stop(mock_driver: Any) -> None:
 # --- AdaptiveLightingController consumer hooks (P0) -----------------------------
 
 
-def test_controller_update_now_applies_the_current_point(
+async def test_controller_update_now_applies_the_current_point(
     mock_driver: Any,
 ) -> None:
     """update_now evaluates the curve immediately, outside the tick schedule."""
     now = [NOW_MILLIS]
     applied: list[int] = []
     _, controller = _looped_controller(mock_driver, applied, now)
-    controller.char_control.client_update_value(_ramp_write())
+    await _write_control(controller, _ramp_write())
     assert applied == [300]
 
     now[0] += 30_000
@@ -1222,12 +1288,12 @@ def test_controller_update_now_applies_the_current_point(
     assert applied == [300, 350]
 
 
-def test_controller_discard_applied_forces_a_rewrite(mock_driver: Any) -> None:
+async def test_controller_discard_applied_forces_a_rewrite(mock_driver: Any) -> None:
     """discard_applied makes the next evaluation rewrite the same mireds."""
     now = [NOW_MILLIS]
     applied: list[int] = []
     loop, controller = _looped_controller(mock_driver, applied, now)
-    controller.char_control.client_update_value(_ramp_write())
+    await _write_control(controller, _ramp_write())
 
     loop.run_next()
     assert applied == [300]
@@ -1240,82 +1306,98 @@ def test_controller_discard_applied_forces_a_rewrite(mock_driver: Any) -> None:
 # --- AdaptiveLightingController edge cases ------------------------------------
 
 
-def test_controller_forwards_the_client_address_to_a_wanting_setter(
+async def test_controller_delegate_sees_the_writers_context(
     mock_driver: Any,
 ) -> None:
-    """A previous setter that declares sender_client_addr receives it."""
+    """A delegate on ColorTemperature gets the writer's address via the context.
+
+    The delegate context replaces the removed ``sender_client_addr`` magic
+    parameter: the write still disarms the schedule and still applies.
+    """
     acc = Accessory(mock_driver, "Test Light", aid=1)
     service = acc.add_preload_service("Lightbulb", ["Brightness", "ColorTemperature"])
-    received: list[tuple[int, Any]] = []
+    received: list[tuple[int, Any, Any]] = []
 
-    def setter(value: int, sender_client_addr: Any = None) -> None:
-        received.append((value, sender_client_addr))
+    class Recorder(CharacteristicDelegate):
+        async def on_get(self, context: CharReadContext) -> Any:
+            return context.characteristic.value
 
-    service.configure_char("ColorTemperature", setter_callback=setter)
+        async def on_set(self, value: Any, context: CharWriteContext) -> Any:
+            received.append((value, context.client_addr, context.connection))
+
+    service.configure_char("ColorTemperature", delegate=Recorder())
     controller = AdaptiveLightingController(service, clock=lambda: NOW_MILLIS)
+    await _write_control(controller, _ramp_write())
+    assert controller.transition is not None
 
-    controller.char_color_temp.client_update_value(400, ("192.0.2.1", 12345))
+    await _colour_write(controller, 400, ("192.0.2.1", 12345))
 
-    assert received == [(400, ("192.0.2.1", 12345))]
+    assert controller.transition is None
+    assert received == [
+        (400, ("192.0.2.1", 12345), connection_of(("192.0.2.1", 12345)))
+    ]
 
 
-def test_controller_colour_write_without_a_previous_setter(
+async def test_controller_colour_write_without_a_previous_setter(
     mock_driver: Any,
 ) -> None:
-    """With no configured setter the wrapped callback just disarms."""
+    """With no configured setter the gate just disarms."""
     _, controller = _controller(mock_driver)
-    controller.char_control.client_update_value(_ramp_write())
+    await _write_control(controller, _ramp_write())
 
-    assert controller.char_color_temp.client_update_value(400) is None
+    assert await _colour_write(controller, 400) is None
     assert controller.transition is None
 
 
-def test_controller_apply_through_a_client_write_does_not_disarm(
-    mock_driver: Any,
-) -> None:
-    """applying=True skips the disarm on a client_update_value write."""
+async def test_controller_gate_skips_disarm_while_applying(mock_driver: Any) -> None:
+    """The service gate does not disarm while the controller applies itself."""
     acc = Accessory(mock_driver, "Test Light", aid=1)
     service = acc.add_preload_service("Lightbulb", ["Brightness", "ColorTemperature"])
     received: list[int] = []
     service.configure_char("ColorTemperature", setter_callback=received.append)
-
-    def apply(mireds: int) -> None:
-        controller.char_color_temp.client_update_value(mireds)
-
     controller = AdaptiveLightingController(
-        service,
-        clock=lambda: NOW_MILLIS,
-        loop=_FakeLoop(),
-        on_apply_temperature=apply,
+        service, clock=lambda: NOW_MILLIS, loop=_FakeLoop()
     )
-    controller.char_control.client_update_value(_ramp_write())
+    await _write_control(controller, _ramp_write())
+    assert controller.transition is not None
 
+    controller.applying = True
+    await _colour_write(controller, 300)
     assert controller.transition is not None
     assert received == [300]
 
+    controller.applying = False
+    await _colour_write(controller, 400)
+    assert controller.transition is None
+    assert received == [300, 400]
 
-def test_controller_wraps_a_setter_it_cannot_introspect(
-    mock_driver: Any,
-) -> None:
-    """A setter without a signature is forwarded with the value alone."""
+
+def test_controller_refuses_a_service_that_has_a_delegate(mock_driver: Any) -> None:
+    """The controller owns the service gate: a service delegate conflicts."""
     acc = Accessory(mock_driver, "Test Light", aid=1)
     service = acc.add_preload_service("Lightbulb", ["Brightness", "ColorTemperature"])
-    received: list[int] = []
 
-    class Opaque:
-        @property
-        def __signature__(self) -> Any:
-            raise ValueError("no signature")
+    class Gate(ServiceDelegate):
+        async def on_set(
+            self, values: Mapping[Characteristic, Any], context: ServiceWriteContext
+        ) -> None:
+            return None
 
-        def __call__(self, value: int) -> None:
-            received.append(value)
+    service.delegate = Gate()
+    with pytest.raises(ValueError, match="service gate"):
+        AdaptiveLightingController(service, clock=lambda: NOW_MILLIS)
 
-    service.configure_char("ColorTemperature", setter_callback=Opaque())
-    controller = AdaptiveLightingController(service, clock=lambda: NOW_MILLIS)
 
-    controller.char_color_temp.client_update_value(400)
+def test_controller_wiring_is_delegate_based(mock_driver: Any) -> None:
+    """The controller wires no legacy callbacks, so it never trips its warning."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        _, controller = _controller(mock_driver)
 
-    assert received == [400]
+    # Not the legacy callback wrappers: the controller wires delegates only,
+    # so it never trips its own deprecation warning.
+    assert not isinstance(controller.char_control.delegate, _LegacyCallbackDelegateWrapper)
+    assert not isinstance(controller.service.delegate, _LegacySetterDelegateWrapper)
 
 
 def test_controller_requires_an_accessory_for_new_characteristics() -> None:
@@ -1337,28 +1419,28 @@ def test_iid_requires_an_assigned_characteristic(mock_driver: Any) -> None:
         controller._iid(get_loader().get_char("Name"))
 
 
-def test_controller_skips_unknown_transition_control_records(
+async def test_controller_skips_unknown_transition_control_records(
     mock_driver: Any,
 ) -> None:
     """Records with unrelated tags are ignored, not answered."""
     _, controller = _controller(mock_driver)
-    controller.char_control.client_update_value(_ramp_write())
+    await _write_control(controller, _ramp_write())
 
     write = base64.b64encode(encode_tlv(0x07, b"\x01")).decode()
-    assert controller.char_control.client_update_value(write) is None
+    assert await _write_control(controller, write) is None
     assert controller.transition is not None
 
 
-def test_controller_rejects_a_malformed_update_payload(mock_driver: Any) -> None:
+async def test_controller_rejects_a_malformed_update_payload(mock_driver: Any) -> None:
     """An update record that is not TLV fails the write loudly."""
     _, controller = _controller(mock_driver)
     write = base64.b64encode(encode_tlv(TAG_UPDATE_TRANSITION, b"\x05")).decode()
 
     with pytest.raises(ValueError, match="malformed transition update"):
-        controller.char_control.client_update_value(write)
+        await _write_control(controller, write)
 
 
-def test_controller_rejects_an_unparsable_schedule(mock_driver: Any) -> None:
+async def test_controller_rejects_an_unparsable_schedule(mock_driver: Any) -> None:
     """A schedule parse_transition_update refuses fails the write."""
     _, controller = _controller(mock_driver)
     write = _curve_write(
@@ -1366,10 +1448,10 @@ def test_controller_rejects_an_unparsable_schedule(mock_driver: Any) -> None:
     )
 
     with pytest.raises(ValueError, match="could not parse"):
-        controller.char_control.client_update_value(write)
+        await _write_control(controller, write)
 
 
-def test_controller_read_request_without_a_transition(mock_driver: Any) -> None:
+async def test_controller_read_request_without_a_transition(mock_driver: Any) -> None:
     """A read request while disarmed produces no response."""
     _, controller = _controller(mock_driver)
     request = base64.b64encode(
@@ -1379,19 +1461,19 @@ def test_controller_read_request_without_a_transition(mock_driver: Any) -> None:
         )
     ).decode()
 
-    assert controller.char_control.client_update_value(request) is None
+    assert await _write_control(controller, request) is None
 
 
-def test_controller_ignores_an_empty_read_request(mock_driver: Any) -> None:
+async def test_controller_ignores_an_empty_read_request(mock_driver: Any) -> None:
     """A read record with an empty payload is skipped."""
     _, controller = _controller(mock_driver)
-    controller.char_control.client_update_value(_ramp_write())
+    await _write_control(controller, _ramp_write())
 
     request = base64.b64encode(encode_tlv(TAG_READ_CURRENT_TRANSITION, b"")).decode()
-    assert controller.char_control.client_update_value(request) is None
+    assert await _write_control(controller, request) is None
 
 
-def test_controller_uses_max_multiplier_without_brightness(
+async def test_controller_uses_max_multiplier_without_brightness(
     mock_driver: Any,
 ) -> None:
     """A missing brightness value falls back to the curve's max factor."""
@@ -1400,7 +1482,7 @@ def test_controller_uses_max_multiplier_without_brightness(
     _, controller = _looped_controller(mock_driver, applied, now)
     controller.char_brightness.value = None
 
-    controller.char_control.client_update_value(
+    await _write_control(controller, 
         _curve_write([_curve_point(300.0, -1.0), _curve_point(400.0, -1.0, 60_000)])
     )
 
@@ -1422,14 +1504,14 @@ def test_controller_disable_without_a_transition_is_a_noop(
     assert mock_driver.persist_calls == persist_before
 
 
-def test_controller_without_an_aid_never_persists(mock_driver: Any) -> None:
+async def test_controller_without_an_aid_never_persists(mock_driver: Any) -> None:
     """An accessory still waiting for its aid keeps everything in memory."""
     acc = Accessory(mock_driver, "No Aid")
     service = acc.add_preload_service("Lightbulb", ["Brightness", "ColorTemperature"])
     persist_before = mock_driver.persist_calls
     controller = AdaptiveLightingController(service, clock=lambda: NOW_MILLIS)
 
-    controller.char_control.client_update_value(_ramp_write())
+    await _write_control(controller, _ramp_write())
     assert controller.transition is not None
     controller.restore()
     controller._clear_stored_transition(acc)
@@ -1479,28 +1561,28 @@ def _update_write(update: bytes) -> str:
     return base64.b64encode(encode_tlv(TAG_UPDATE_TRANSITION, update)).decode()
 
 
-def test_controller_arms_with_records_before_the_configuration(
+async def test_controller_arms_with_records_before_the_configuration(
     mock_driver: Any,
 ) -> None:
     """Records ahead of TAG_CFG_IID do not hide the configuration."""
     _, controller = _controller(mock_driver)
     update = encode_tlv(0x07, b"") + encode_tlv(TAG_CFG_IID, _schedule_config())
 
-    controller.char_control.client_update_value(_update_write(update))
+    await _write_control(controller, _update_write(update))
 
     assert controller.transition is not None
 
 
-def test_controller_decoy_record_cannot_fake_the_disable_marker(
+async def test_controller_decoy_record_cannot_fake_the_disable_marker(
     mock_driver: Any,
 ) -> None:
     """A 0x03 marker outside the configuration does not keep it armed."""
     _, controller = _controller(mock_driver)
-    controller.char_control.client_update_value(_ramp_write())
+    await _write_control(controller, _ramp_write())
     assert controller.transition is not None
 
     decoy = encode_tlv(0x07, encode_tlv(0x03, b"\x01"))
     update = decoy + encode_tlv(TAG_CFG_IID, _schedule_config(with_marker=False))
-    controller.char_control.client_update_value(_update_write(update))
+    await _write_control(controller, _update_write(update))
 
     assert controller.transition is None
