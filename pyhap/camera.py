@@ -2385,7 +2385,7 @@ class Camera(Accessory):
 
     async def reconfigure_stream(
         self, session_info: dict[str, Any], stream_config: dict[str, Any]
-    ) -> bool:  # ty: ignore[invalid-return-type]
+    ) -> bool:  # ty: ignore[invalid-implicit-return]
         """Reconfigure the stream so that it uses the given ``stream_config``.
 
         :param session_info: The session object for the session that needs to
