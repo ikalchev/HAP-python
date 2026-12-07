@@ -29,7 +29,7 @@ import logging
 import socket
 import struct
 import threading
-from typing import cast
+from typing import Any, Protocol, cast
 
 import pylibsrtp
 
@@ -126,6 +126,31 @@ def is_allowed_sender(addr: tuple[str, int], controller_address: str | None) -> 
         return source == controller_address
 
 
+class TalkbackReceiverProtocol(Protocol):
+    """Listens for the HomeKit camera talkback (two-way) audio of one session."""
+
+    @property
+    def local_port(self) -> int:
+        """The local port this receiver is bound to.
+
+        This is the value that must be reported in the ``AUDIO_RTP_PORT`` field
+        of the ``Accessory Address`` TLV in the ``SetupEndpoints`` response, so
+        that the controller knows where to send the talkback audio.
+        """
+
+    def start(self, audio_config: dict[str, Any]) -> None:
+        """Start listening for incoming audio.
+
+        :param audio_config: Audio configuration, as negotiated with the HAP client.
+            Implementations can only use part of these. Available key:
+
+            - a_codec - Audio codec
+        """
+
+    def stop(self) -> None:
+        """Stop listening and release the socket."""
+
+
 class TalkbackReceiver:
     """Listens for the HomeKit camera talkback (two-way) audio of one session.
 
@@ -179,14 +204,15 @@ class TalkbackReceiver:
         """
         return cast(int, self._sock.getsockname()[1])
 
-    def start(self) -> None:
+    def start(self, audio_config: dict[str, Any]) -> None:
         """Start listening for incoming audio in a background thread."""
         self._thread.start()
 
     def stop(self) -> None:
         """Stop listening and release the socket."""
         self._stop_event.set()
-        self._thread.join(timeout=2)
+        if self._thread.ident is not None:
+            self._thread.join(timeout=2)
         self._sock.close()
 
     def _run(self) -> None:
@@ -206,6 +232,14 @@ class TalkbackReceiver:
                 )
                 continue
             try:
+                if 192 <= data[1] <= 223:  # RTCP packet
+                    decrypted = self._session.unprotect_rtcp(data)
+                    logger.debug(
+                        "Received SRTCP: type=%d, length=%d",
+                        decrypted[1],
+                        len(decrypted),
+                    )
+                    continue
                 rtp_plain = self._session.unprotect(data)
                 packet = parse_rtp_packet(rtp_plain)
             except Exception:

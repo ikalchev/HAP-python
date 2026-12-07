@@ -18,12 +18,63 @@ Sections
 
 ## [Unreleased]
 
+### Added
+
+- `pyhap.client`: a HAP client (controller) package speaking the real
+  protocol - pair-verify, encrypted transport, characteristic reads/writes,
+  event subscriptions and `EVENT` push frames. Moved out of
+  `benchmarks/client.py` (now `pyhap.client.HAPClient`) and extended with
+  batch reads/writes, unsubscribe, raw event access and
+  `ClientIdentity.save`/`load` for persisting the controller identity (UUID
+  + private key, written atomically with 0600 permissions), plus the
+  `HAPClient.new_persistent(filepath=...)` convenience that loads the
+  identity from a file or creates and backs it up there. The accessory LTPK
+  is optional: pass it once (raw bytes via `accessory_ltpk=`, or read from
+  the accessory's state file via `accessory_state=` /
+  `load_accessory_ltpk`) to pin it in the file (trust on first use; a
+  conflicting pinned LTPK raises `ValueError` — migrating to another
+  accessory means editing the client file), or
+  omit it for an encrypted but unauthenticated session. Also
+  `add_client_pairing(state_file, identity)` registers a client identity in
+  the accessory's `accessory.state` offline (atomic write, no driver
+  needed), for running the client on a different machine than the
+  accessory. The API docs spell
+  out the pairing assumptions (pair-verify only; pair the identity with
+  `AccessoryDriver.pair` first) and the cross-machine steps. Covered by the
+  new integration tests in `tests/integration/`.
+- `python -m pyhap.client` CLI for offline controller management:
+  `new -f client.state` creates a persistent controller identity and prints
+  the public (uuid + public key) JSON to register elsewhere; `register -f
+  client.json -a accessory.state` adds the pairing to the accessory's state
+  file without a running driver; `list -a accessory.state` prints
+  `<uuid>: <permissions>`; `deregister -a accessory.state <uuid> [--yes]`
+  removes a pairing (guarded, since removing the last admin wipes all
+  pairings). Also `load_accessory_state`/`save_accessory_state`/
+  `remove_client_pairing` in `pyhap.client` for the programmatic equivalent.
+- Test tooling that fails on awaitables that are never awaited: pytest now
+  promotes `RuntimeWarning` ("coroutine ... was never awaited", surfacing as
+  `PytestUnraisableExceptionWarning` under the error filter) to test
+  failures via `filterwarnings` in `pyproject.toml`, a guard fixture in
+  `tests/conftest.py` fails any test during which asyncio logs "Task was
+  destroyed but it is pending!", and ruff's `RUF006` flags
+  `create_task`/`ensure_future` results that are not kept. Together with the
+  `_noop()` side effect of the `async_zeroconf` mock, this makes the existing
+  start/stop tests fail if the driver ever stops awaiting the broadcast
+  awaitables zeroconf returns (the
+  [#580](https://github.com/ikalchev/HAP-python/pull/580) bug class).
+  `tests/test_asyncio_guards.py` guards the `filterwarnings` config itself.
+
 ### Fixed
 
 - Drop the write response of a coroutine setter that answers only after its
   connection closed. The per-connection response was kept under the closed
   connection's address forever, where a later connection reusing the address
   could read it, e.g. a Setup Endpoints answer with its session's SRTP keys.
+- Cancel tasks still pending on the loop before `AccessoryDriver.start`
+  closes it, so e.g. a `run_at_interval` wrapper is not destroyed pending at
+  shutdown ("Task was destroyed but it is pending!").
+- Stop full test-suite runs on macOS from producing `Python-*.ips` crash
+  reports ([#558](https://github.com/ikalchev/HAP-python/issues/558)).
 
 ### Changed
 

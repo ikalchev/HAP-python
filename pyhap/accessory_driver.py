@@ -492,8 +492,25 @@ class AccessoryDriver:
             self.loop.call_soon_threadsafe(self.loop.create_task, self.async_stop())
             self.loop.run_forever()
         finally:
+            self._cancel_pending_tasks()
             self.loop.close()
             logger.info("Closed the event loop")
+
+    def _cancel_pending_tasks(self) -> None:
+        """Cancel tasks still pending on the loop before it is closed.
+
+        Without this, a task that is still running when the loop stops (e.g.
+        a ``run_at_interval`` wrapper awaiting its ``run`` task) is destroyed
+        pending at loop close, which asyncio logs as "Task was destroyed but
+        it is pending!".
+        """
+        pending = [task for task in asyncio.all_tasks(self.loop) if not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            self.loop.run_until_complete(
+                asyncio.gather(*pending, return_exceptions=True)
+            )
 
     def start_service(self) -> None:
         """Start the service."""
@@ -553,8 +570,10 @@ class AccessoryDriver:
                 if self.interface_choice is not None:
                     zc_args["interfaces"] = self.interface_choice
                 self.advertiser = AsyncZeroconf(**zc_args)
-            await self.advertiser.async_register_service(
-                self.mdns_service_info, cooperating_responders=True
+            await (
+                await self.advertiser.async_register_service(
+                    self.mdns_service_info, cooperating_responders=True
+                )
             )
 
         # Print accessory setup message
@@ -583,7 +602,9 @@ class AccessoryDriver:
             assert self.advertiser is not None  # noqa: S101
             assert self.mdns_service_info is not None  # noqa: S101
             logger.debug("Stopping mDNS advertising for %s", accessory.display_name)
-            await self.advertiser.async_unregister_service(self.mdns_service_info)
+            await (
+                await self.advertiser.async_unregister_service(self.mdns_service_info)
+            )
             await self.advertiser.async_close()
 
         self.aio_stop_event.set()
@@ -819,8 +840,14 @@ class AccessoryDriver:
             self.accessory, self.state, self.zeroconf_server
         )
         util.async_create_background_task(
-            self.advertiser.async_update_service(self.mdns_service_info)
+            self._async_update_service(self.advertiser, self.mdns_service_info)
         )
+
+    async def _async_update_service(
+        self, advertiser: AsyncZeroconf, info: ServiceInfo
+    ) -> None:
+        """Update the mDNS service and wait for the broadcast to finish."""
+        await (await advertiser.async_update_service(info))
 
     def accessory_state(self, aid: int) -> dict[str, Any]:
         """Return the persisted state dict of accessory ``aid``.
@@ -960,6 +987,7 @@ class AccessoryDriver:
             except Exception:
                 # The removed pairing must be saved regardless.
                 logger.warning("Failed to reset the accessory state", exc_info=True)
+            self.accessory.setup_message()
         self.async_persist()
 
     def finish_pair(self) -> None:
