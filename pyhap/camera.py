@@ -581,6 +581,8 @@ class Camera(Accessory):
             Additional optional values are:
 
             - srtp - boolean, defaults to False. Whether the camera supports SRTP.
+            - stream_count - integer, defaults to 1. The maximum number of
+              simultaneous streams supported by the camera.
             - talkback - boolean, defaults to False. Whether the camera supports
               receiving two-way ("talkback") audio from the controller during a
               live view session. When enabled, a "Speaker"
@@ -608,6 +610,8 @@ class Camera(Accessory):
               with iOS and tvOS 27: hubs do not upload the HDS recordings of
               a camera that also has ``multi_tier``, they never appear in the
               Home app.
+            - recording_audio - boolean, defaults to False. Whether audio recording
+              is initially enabled.
             - start_stream_cmd - string specifying the command to be executed to start
               the stream. The string can contain the keywords, corresponding to the
               video and audio configuration that was negotiated between the camera
@@ -1974,7 +1978,13 @@ class Camera(Accessory):
     ) -> TalkbackReceiverProtocol:
         """Create the talkback audio receiver.
 
-        Override this method to provide a custom talkback receiver.
+        Override to replace the entire receive path (UDP, SRTP, RTP parse, and
+        playback), for example to hand it to an external media pipeline. The
+        returned object must implement
+        :class:`pyhap.camera_talkback.TalkbackReceiverProtocol`.
+
+        The default returns a :class:`pyhap.camera_talkback.TalkbackReceiver`
+        that calls :meth:`talkback_audio_received` for each payload.
 
         :param session_id: The session ID this audio belongs to.
         :param srtp_key_and_salt: The audio SRTP master key concatenated with the
@@ -2420,7 +2430,7 @@ class Camera(Accessory):
 
     async def reconfigure_stream(
         self, session_info: dict[str, Any], stream_config: dict[str, Any]
-    ) -> None:
+    ) -> bool:  # ty: ignore[invalid-implicit-return]
         """Reconfigure the stream so that it uses the given ``stream_config``.
 
         :param session_info: The session object for the session that needs to
