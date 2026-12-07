@@ -123,6 +123,27 @@ and on in the Home app should make it select one. The 17.99 values a
 controller writes, like the global operating mode and the motion zones, are
 kept as well. A new home resets all of it.
 
+What an adaptive lighting controller keeps
+==========================================
+
+The :class:`~pyhap.adaptive_lighting.AdaptiveLightingController` stores the
+active transition schedule under its AID in the ``adaptive_lighting`` key
+every time the Home app arms or disables it, through the usual
+``driver.accessory_state``/``async_persist`` pair. On restart the consumer
+calls :meth:`AdaptiveLightingController.restore
+<pyhap.adaptive_lighting.AdaptiveLightingController.restore>` — typically
+from ``Accessory.restore_accessory_state`` — which re-arms the schedule and
+its update loop, unless the curve already ended or the stored value is
+unreadable, in which case it is discarded. See
+:ref:`api-adaptive-lighting` and the ``adaptive_lightbulb.py`` example.
+
+The controller is not thread-safe: its characteristic callbacks and its
+update timer run on the driver's event loop, so pass ``driver.loop`` as
+its ``loop`` and call ``restore()`` from accessory code that already
+runs there — ``loop.call_later`` and ``driver.async_persist`` must not
+be reached from another thread. Once :meth:`~pyhap.adaptive_lighting.AdaptiveLightingController.stop`
+has run at teardown, ``restore()`` stays a no-op.
+
 A new home must not inherit the old one
 =======================================
 
