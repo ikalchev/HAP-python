@@ -19,12 +19,7 @@ Full API documentation is available on [readthedocs](http://hap-python.readthedo
 
 ## Installation
 
-As a prerequisite, you will need Avahi/Bonjour installed (due to the zeroconf package).
-On a Raspberry Pi, you can get it with:
-```sh
-$ sudo apt-get install libavahi-compat-libdnssd-dev
-```
-`avahi-utils` may also fit the bill. Then, you can install with e.g. `pip`:
+You can install with e.g. `pip`:
 ```sh
 $ pip install HAP-python[QRCode]
 ```
