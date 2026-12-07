@@ -1,0 +1,450 @@
+"""Tests for pyhap.adaptive_lighting."""
+
+import base64
+import json
+import math
+import struct
+from typing import Any
+
+import pytest
+
+from pyhap import adaptive_lighting
+from pyhap.adaptive_lighting import (
+    TAG_CFG_CURVE,
+    TAG_CFG_IID,
+    TAG_CFG_PARAMETERS,
+    TAG_CFG_UNKNOWN_3,
+    TAG_CFG_UPDATE_INTERVAL,
+    TAG_CURVE_ENTRY,
+    TAG_ENTRY_ADJUSTMENT_FACTOR,
+    TAG_ENTRY_DURATION,
+    TAG_ENTRY_TRANSITION_OFFSET,
+    TAG_ENTRY_VALUE,
+    TAG_PARAM_START_TIME,
+    TAG_PARAM_TRANSITION_ID,
+    TAG_UPDATE_TRANSITION,
+    ActiveTransition,
+    decode_variable_uint,
+    encode_tlv,
+    encode_tlv_list,
+    encode_variable_uint,
+    first_tlv_value,
+    interpolate,
+    interpolate_point,
+    parse_transition_control,
+    parse_transition_update,
+    supported_transition_configuration,
+)
+
+# A real schedule written by the Home app to a colour temperature light. The
+# curve covers 24 hours in 42 points and asks for an update every 60 seconds.
+TRANSITION_CONTROL_WRITE = (
+    "Av8B/wEBDQImARDE8z2pY8lMD4uJbDajPu+eAgiCLNrVvAAAAAMI7Ig7PwjVT4kDAQEF/wEP"
+    "AQQXbEG/AgQcx/1DAwEAAAABEgEEMzMzvwIEAID9QwMEwLAHAAAAARIBBGzBFr8CBMdx+0MD"
+    "BEB3GwAAAAESAQT1SR+/AgRyHP1DAwRAdxsAAAABGAEEbMEWvwIEx/H5QwMEQHcbAAQEgMuk"
+    "AAAAARIBBLZgC78CBOS49UMDBEB3GwAAAAESAQTv7u6+AgRVVe9DAwRAdxsAAAABEgEEchzH"
+    "vgIEx3HoQwMEQHcbAAAAARIBBJqZmb4CBACA4UMDBEB3GwAAAAESAQQC/83MAf9MvgIEAADa"
+    "QwMEQHcbAAAAARIBBM3MzL0CBAAA00MDBEB3GwAAAAESAQSJiAi9AgQF/6sqzEMDBEB3GwAA"
+    "AAESAQRhCza9AgTkOMZDAwRAdxsAAAABEgEE9UkfvgIEHMfAQwMEQHcbAAAAARIBBGELtr4C"
+    "BBzHu0MDBEB3GwAAAAESAQTkOA6/AgQcR7dDAwRAdxsAAAABEgEE6ZM+vwIE5LizQwMEQHcb"
+    "AAAAARIBBFuwhb8CBOQ4sUMDBEB3GwAAAAESAQQ5jqO/AgSO469DAwRAdxsAAAABEgEEjuO4"
+    "vwIE5DivQwMEQHcbAAAAARIBBKVPur8CBBxHrgL/QwMEQAH/dxsAAAABEgEEpU+6vwIEHMet"
+    "QwMEQHcbAAAAARIBBLy7u78CBFXVrUMDBEB3GwAAAAEF/xIBBKVPur8CBBzHrUMDBEB3GwAA"
+    "AAEYAQS8u7u/AgRV1a1DAwRAdxsABASA7jYAAAABEgEEpU+6vwIEHMetQwMEQHcbAAAAARIB"
+    "BHd3t78CBKsqrkMDBEB3GwAAAAESAQQGW7C/AgSO465DAwRAdxsAAAABEgEEZmamvwIEAICw"
+    "QwMEQHcbAAAAARIBBJqZmb8CBAAAskMDBEB3GwAAAAESAQTNzIy/AgQAALVDAwRAdxsAAAAB"
+    "EgEE0id9vwIEx3G4QwMEAv9AdxsAAAAB9wESAQSUPmm/AgQ5jr1DAwRAdxsAAAABEgEEMzMz"
+    "vwIEAADEQwMEQHcbAAAAARIBBFuwBb8FtwIEchzMQwMEQHcbAAAAARIBBAZbML8CBMfx10MD"
+    "BEB3GwAAAAESAQRyHEe/AgSOY+NDAwRAdxsAAAABEgEEsAVbvwIEHMfuQwMEQHcbAAAAARIB"
+    "BLAFW78CBBxH+EMDBEB3GwAAAAESAQTv7m6/AgSrqv5DAwRAdxsAAAABEgEE3t1dvwIEVVX+"
+    "QwMEQHcbAAAAARIBBBdsQb8CBBzH/UMDBIDGEwACAQoDDAEECgAAAAIEZAAAAAYCYOoIBMAn"
+    "CQA="
+)
+
+# A fixed parse time keeps every interpolation test deterministic: the curve
+# position is measured from the moment the schedule was parsed.
+NOW_MILLIS = 1_800_000_000_000
+
+
+def test_encode_variable_uint() -> None:
+    """Values are encoded in the smallest little-endian width."""
+    assert encode_variable_uint(2) == b"\x02"
+    assert encode_variable_uint(300) == b"\x2c\x01"
+    assert encode_variable_uint(70000) == b"\x70\x11\x01\x00"
+    assert decode_variable_uint(b"\x70\x11\x01\x00") == 70000
+
+
+def test_encode_variable_uint_rejects_impossible_values() -> None:
+    """HAP has no encoding for a negative or larger than 32 bit value."""
+    with pytest.raises(ValueError, match="negative"):
+        encode_variable_uint(-1)
+    with pytest.raises(ValueError, match="32 bits"):
+        encode_variable_uint(2**32)
+
+
+def test_encode_tlv_splits_long_values() -> None:
+    """A value longer than 255 bytes is split across repeated entries."""
+    assert encode_tlv(0x01, b"\x02") == b"\x01\x01\x02"
+    assert (
+        encode_tlv(0x09, b"\xaa" * 256) == b"\x09\xff" + b"\xaa" * 255 + b"\x09\x01\xaa"
+    )
+    assert encode_tlv(0x01, b"") == b"\x01\x00"
+
+
+def test_encode_tlv_rejects_bad_arguments() -> None:
+    """Tags and values are encoded in pairs of int and bytes."""
+    with pytest.raises(ValueError, match="Even number"):
+        encode_tlv(0x01)
+    bad_value: Any = "not bytes"
+    with pytest.raises(TypeError):
+        encode_tlv(0x01, bad_value)
+
+
+def test_encode_tlv_list_uses_the_empty_delimiter() -> None:
+    """Repeated entries are separated by a zero length TLV, as HAP expects."""
+    assert (
+        encode_tlv_list(0x01, [b"\xaa", b"\xbb"]) == b"\x01\x01\xaa\x00\x00\x01\x01\xbb"
+    )
+    assert encode_tlv_list(0x01, []) == b"\x01\x00"
+
+
+def test_supported_transition_configuration() -> None:
+    """Brightness and colour temperature are advertised with their iids."""
+    encoded = base64.b64decode(supported_transition_configuration(2, 4))
+    assert encoded == bytes.fromhex("010601010202010100000106010104020102")
+
+
+def test_parse_real_transition_control_write() -> None:
+    """A schedule from the Home app is parsed into a usable curve."""
+    transition = parse_transition_control(
+        TRANSITION_CONTROL_WRITE, now_millis=NOW_MILLIS
+    )
+
+    assert transition is not None
+    assert len(transition.curve) == 42
+    assert transition.update_interval == 60000
+    assert transition.notify_threshold == 600000
+    assert (transition.min_multiplier, transition.max_multiplier) == (10, 100)
+    assert len(transition.transition_id) == 16
+
+
+def test_parse_transition_update_skips_unexpected_records() -> None:
+    """Records ahead of the configuration one are ignored, not parsed."""
+    configuration = encode_tlv(
+        TAG_CFG_PARAMETERS,
+        encode_tlv(
+            TAG_PARAM_TRANSITION_ID,
+            b"\x00" * 16,
+            TAG_PARAM_START_TIME,
+            (1_700_000_000_000).to_bytes(8, "little"),
+        ),
+        TAG_CFG_CURVE,
+        encode_tlv_list(
+            TAG_CURVE_ENTRY,
+            [_curve_point(300.0, 0.0), _curve_point(400.0, 0.0, 60_000)],
+        ),
+    )
+    update = encode_tlv(0x7F, b"\x01\x02\xaa\xbb", TAG_CFG_IID, configuration)
+
+    transition = parse_transition_update(update, now_millis=NOW_MILLIS)
+
+    assert transition is not None
+    assert len(transition.curve) == 2
+
+
+def test_interpolate_covers_a_full_day() -> None:
+    """The schedule walks a full day of colour temperatures.
+
+    The Home app may send points slightly outside the advertised range of the
+    characteristic (it sent 509 mireds for a light advertising 500), which is
+    why the consumer clamps the interpolated value before writing it.
+    """
+    transition = parse_transition_control(
+        TRANSITION_CONTROL_WRITE, now_millis=NOW_MILLIS
+    )
+    assert transition is not None
+
+    values = []
+    for minutes in range(0, 24 * 60, 37):
+        value = interpolate(transition, NOW_MILLIS + minutes * 60000)
+        assert value is not None
+        assert 100 <= value <= 600
+        values.append(value)
+
+    assert max(values) - min(values) > 100
+    assert interpolate(transition, NOW_MILLIS + 25 * 3600 * 1000) is None
+
+
+def test_interpolate_returns_none_past_the_end() -> None:
+    """The schedule only covers 24 hours; afterwards there is nothing to apply."""
+    transition = parse_transition_control(
+        TRANSITION_CONTROL_WRITE, now_millis=NOW_MILLIS
+    )
+    assert transition is not None
+    assert interpolate(transition, NOW_MILLIS + 48 * 3600 * 1000) is None
+    assert interpolate_point(transition, NOW_MILLIS + 48 * 3600 * 1000) is None
+
+
+def test_interpolate_point_interpolates_the_brightness_factor() -> None:
+    """The factor moves smoothly between points, like the temperature.
+
+    A factor that stepped at each point would shift the colour by up to
+    factor * brightness mireds in a single update.
+    """
+    transition = parse_transition_control(
+        TRANSITION_CONTROL_WRITE, now_millis=NOW_MILLIS
+    )
+    assert transition is not None
+
+    previous: tuple[float, float] | None = None
+    for minutes in range(24 * 60):
+        point = interpolate_point(transition, NOW_MILLIS + minutes * 60000)
+        assert point is not None
+        temperature, factor = point
+        if previous is not None:
+            shift = abs(
+                (temperature + factor * transition.max_multiplier)
+                - (previous[0] + previous[1] * transition.max_multiplier)
+            )
+            assert shift < 10
+        previous = point
+        assert interpolate(transition, NOW_MILLIS + minutes * 60000) == temperature
+    assert previous is not None
+
+
+def test_transition_survives_serialization() -> None:
+    """A stored schedule is restored unchanged after a restart."""
+    transition = parse_transition_control(
+        TRANSITION_CONTROL_WRITE, now_millis=NOW_MILLIS
+    )
+    assert transition is not None
+    restored = ActiveTransition.from_dict(transition.to_dict())
+    assert restored == transition
+    # The dict form is plain JSON so any backend can persist it.
+    stored = json.loads(json.dumps(transition.to_dict()))
+    assert ActiveTransition.from_dict(stored) == transition
+
+
+def test_parse_rejects_an_empty_write() -> None:
+    """Clearing the characteristic does not produce a transition."""
+    assert parse_transition_control(base64.b64encode(b"").decode()) is None
+
+
+def test_parse_rejects_malformed_base64() -> None:
+    """A value that is not valid base64 produces no transition."""
+    assert parse_transition_control("abc") is None
+    assert parse_transition_control("a!c=d") is None
+
+
+def _control_write(configuration: bytes) -> str:
+    """Wrap a configuration the way the Home app writes it."""
+    return base64.b64encode(
+        encode_tlv(TAG_UPDATE_TRANSITION, encode_tlv(TAG_CFG_IID, configuration))
+    ).decode()
+
+
+def _curve_write(
+    entries: list[bytes], extra_config: list[int | bytes] | None = None
+) -> str:
+    """Build a minimal update write around the given curve entries."""
+    config: list[int | bytes] = [
+        TAG_CFG_PARAMETERS,
+        encode_tlv(
+            TAG_PARAM_TRANSITION_ID,
+            b"\x00" * 16,
+            TAG_PARAM_START_TIME,
+            (1_700_000_000_000).to_bytes(8, "little"),
+        ),
+        TAG_CFG_UNKNOWN_3,
+        b"\x01",
+        TAG_CFG_CURVE,
+        encode_tlv_list(TAG_CURVE_ENTRY, entries),
+    ]
+    if extra_config:
+        config += extra_config
+    return _control_write(encode_tlv(*config))
+
+
+def _curve_point(
+    temperature: float,
+    factor: float,
+    offset: int = 0,
+    duration: int | None = None,
+) -> bytes:
+    """Build one curve entry for _curve_write."""
+    args: list[int | bytes] = [
+        TAG_ENTRY_ADJUSTMENT_FACTOR,
+        struct.pack("<f", factor),
+        TAG_ENTRY_VALUE,
+        struct.pack("<f", temperature),
+        TAG_ENTRY_TRANSITION_OFFSET,
+        encode_variable_uint(offset),
+    ]
+    if duration is not None:
+        args += [TAG_ENTRY_DURATION, encode_variable_uint(duration)]
+    return encode_tlv(*args)
+
+
+def test_the_duration_belongs_to_the_previous_curve_point() -> None:
+    """A wire entry's duration holds the previous point, like HAP-NodeJS."""
+    write = _curve_write(
+        [
+            _curve_point(300.0, -10.0, 0, None),
+            _curve_point(400.0, -20.0, 60_000, 30_000),
+        ]
+    )
+
+    transition = parse_transition_control(write, now_millis=NOW_MILLIS)
+    assert transition is not None
+    assert transition.curve[0].duration == 30_000
+    assert transition.curve[1].duration == 0
+
+    # Inside the hold window the first point still applies exactly; without
+    # the shift the value would already be interpolating towards the second.
+    assert interpolate_point(transition, NOW_MILLIS + 15_000) == (300.0, -10.0)
+    assert interpolate_point(transition, NOW_MILLIS + 45_000) == (325.0, -12.5)
+    assert interpolate_point(transition, NOW_MILLIS + 60_000) == (350.0, -15.0)
+
+
+def test_a_zero_update_interval_is_clamped() -> None:
+    """A zero interval would busy-loop the timer, so it is raised to the minimum."""
+    write = _curve_write(
+        [_curve_point(300.0, -10.0), _curve_point(400.0, -20.0, 60_000)],
+        [TAG_CFG_UPDATE_INTERVAL, encode_variable_uint(0)],
+    )
+
+    transition = parse_transition_control(write, now_millis=NOW_MILLIS)
+    assert transition is not None
+    assert transition.update_interval == 1000
+
+
+def test_a_non_finite_curve_value_is_rejected() -> None:
+    """NaN or infinite curve values would poison every interpolation."""
+    write = _curve_write(
+        [
+            _curve_point(math.nan, -10.0),
+            _curve_point(400.0, -20.0, 60_000),
+        ]
+    )
+
+    with pytest.raises(ValueError, match="not finite"):
+        parse_transition_control(write, now_millis=NOW_MILLIS)
+
+
+def test_parse_rejects_incomplete_schedules() -> None:
+    """A write that is not a complete schedule produces no transition."""
+    curve = encode_tlv(
+        TAG_CURVE_ENTRY,
+        encode_tlv(
+            TAG_ENTRY_ADJUSTMENT_FACTOR,
+            b"\x00\x00\x00\x00",
+            TAG_ENTRY_VALUE,
+            b"\x00\x00\x7a\x43",
+        ),
+    )
+    parameters = encode_tlv(
+        TAG_PARAM_TRANSITION_ID,
+        b"\x01" * 16,
+        TAG_PARAM_START_TIME,
+        b"\x00" * 8,
+    )
+
+    # A read request carries no update at all.
+    assert (
+        parse_transition_control(
+            base64.b64encode(encode_tlv(0x01, b"\x00")).decode(),
+            now_millis=NOW_MILLIS,
+        )
+        is None
+    )
+    # An update without the parameters and the curve.
+    assert (
+        parse_transition_control(
+            _control_write(encode_tlv(TAG_CFG_IID, b"\x0b")),
+            now_millis=NOW_MILLIS,
+        )
+        is None
+    )
+    # Parameters without the start time.
+    assert (
+        parse_transition_control(
+            _control_write(
+                encode_tlv(
+                    TAG_CFG_PARAMETERS,
+                    encode_tlv(TAG_PARAM_TRANSITION_ID, b"\x01" * 16),
+                    TAG_CFG_CURVE,
+                    curve,
+                )
+            ),
+            now_millis=NOW_MILLIS,
+        )
+        is None
+    )
+    # A curve needs two points to interpolate between.
+    assert (
+        parse_transition_control(
+            _control_write(
+                encode_tlv(TAG_CFG_PARAMETERS, parameters, TAG_CFG_CURVE, curve)
+            ),
+            now_millis=NOW_MILLIS,
+        )
+        is None
+    )
+
+
+def test_an_incomplete_curve_entry_is_skipped() -> None:
+    """A point that carries no value is dropped, the rest of the curve stands."""
+    point = encode_tlv(
+        TAG_ENTRY_ADJUSTMENT_FACTOR,
+        b"\x00\x00\x00\x00",
+        TAG_ENTRY_VALUE,
+        b"\x00\x00\x7a\x43",
+    )
+    schedule = _control_write(
+        encode_tlv(
+            TAG_CFG_PARAMETERS,
+            encode_tlv(
+                TAG_PARAM_TRANSITION_ID,
+                b"\x01" * 16,
+                TAG_PARAM_START_TIME,
+                b"\x00" * 8,
+            ),
+            TAG_CFG_CURVE,
+            encode_tlv_list(
+                TAG_CURVE_ENTRY,
+                [
+                    point,
+                    encode_tlv(TAG_ENTRY_ADJUSTMENT_FACTOR, b"\x00\x00\x00\x00"),
+                    point,
+                ],
+            ),
+        )
+    )
+
+    transition = parse_transition_control(schedule, now_millis=NOW_MILLIS)
+
+    assert transition is not None
+    assert len(transition.curve) == 2
+
+
+def test_parse_transition_update_handles_garbage() -> None:
+    """An empty update returns None; a truncated one fails loudly."""
+    assert parse_transition_update(b"", now_millis=NOW_MILLIS) is None
+    with pytest.raises(ValueError, match="Truncated TLV record"):
+        parse_transition_update(b"\x05", now_millis=NOW_MILLIS)
+
+
+def test_first_tlv_value() -> None:
+    """The first matching record wins; missing tags give None."""
+    entries = [(1, b"\xaa"), (2, b"\xbb"), (1, b"\xcc")]
+    assert first_tlv_value(entries, 1) == b"\xaa"
+    assert first_tlv_value(entries, 3) is None
+
+
+def test_module_constants() -> None:
+    """The characteristic names match the HAP specification."""
+    assert adaptive_lighting.ADAPTIVE_LIGHTING_CHARS == (
+        "ActiveTransitionCount",
+        "TransitionControl",
+        "SupportedTransitionConfiguration",
+    )
