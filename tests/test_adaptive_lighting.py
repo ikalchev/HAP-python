@@ -1235,3 +1235,218 @@ def test_controller_discard_applied_forces_a_rewrite(mock_driver: Any) -> None:
     controller.discard_applied()
     loop.run_next()
     assert applied == [300, 300]
+
+
+# --- AdaptiveLightingController edge cases ------------------------------------
+
+
+def test_controller_forwards_the_client_address_to_a_wanting_setter(
+    mock_driver: Any,
+) -> None:
+    """A previous setter that declares sender_client_addr receives it."""
+    acc = Accessory(mock_driver, "Test Light", aid=1)
+    service = acc.add_preload_service("Lightbulb", ["Brightness", "ColorTemperature"])
+    received: list[tuple[int, Any]] = []
+
+    def setter(value: int, sender_client_addr: Any = None) -> None:
+        received.append((value, sender_client_addr))
+
+    service.configure_char("ColorTemperature", setter_callback=setter)
+    controller = AdaptiveLightingController(service, clock=lambda: NOW_MILLIS)
+
+    controller.char_color_temp.client_update_value(400, ("192.0.2.1", 12345))
+
+    assert received == [(400, ("192.0.2.1", 12345))]
+
+
+def test_controller_colour_write_without_a_previous_setter(
+    mock_driver: Any,
+) -> None:
+    """With no configured setter the wrapped callback just disarms."""
+    _, controller = _controller(mock_driver)
+    controller.char_control.client_update_value(_ramp_write())
+
+    assert controller.char_color_temp.client_update_value(400) is None
+    assert controller.transition is None
+
+
+def test_controller_apply_through_a_client_write_does_not_disarm(
+    mock_driver: Any,
+) -> None:
+    """applying=True skips the disarm on a client_update_value write."""
+    acc = Accessory(mock_driver, "Test Light", aid=1)
+    service = acc.add_preload_service("Lightbulb", ["Brightness", "ColorTemperature"])
+    received: list[int] = []
+    service.configure_char("ColorTemperature", setter_callback=received.append)
+
+    def apply(mireds: int) -> None:
+        controller.char_color_temp.client_update_value(mireds)
+
+    controller = AdaptiveLightingController(
+        service,
+        clock=lambda: NOW_MILLIS,
+        loop=_FakeLoop(),
+        on_apply_temperature=apply,
+    )
+    controller.char_control.client_update_value(_ramp_write())
+
+    assert controller.transition is not None
+    assert received == [300]
+
+
+def test_controller_wraps_a_setter_it_cannot_introspect(
+    mock_driver: Any,
+) -> None:
+    """A setter without a signature is forwarded with the value alone."""
+    acc = Accessory(mock_driver, "Test Light", aid=1)
+    service = acc.add_preload_service("Lightbulb", ["Brightness", "ColorTemperature"])
+    received: list[int] = []
+
+    class Opaque:
+        @property
+        def __signature__(self) -> Any:
+            raise ValueError("no signature")
+
+        def __call__(self, value: int) -> None:
+            received.append(value)
+
+    service.configure_char("ColorTemperature", setter_callback=Opaque())
+    controller = AdaptiveLightingController(service, clock=lambda: NOW_MILLIS)
+
+    controller.char_color_temp.client_update_value(400)
+
+    assert received == [400]
+
+
+def test_controller_requires_an_accessory_for_new_characteristics() -> None:
+    """A detached service cannot grow the adaptive characteristics."""
+    service = Service(uuid4(), "Lightbulb")
+    loader = get_loader()
+    for name in ("Brightness", "ColorTemperature"):
+        service.add_characteristic(loader.get_char(name))
+
+    with pytest.raises(ValueError, match="not attached"):
+        AdaptiveLightingController(service)
+
+
+def test_iid_requires_an_assigned_characteristic(mock_driver: Any) -> None:
+    """A characteristic the accessory never numbered has no iid."""
+    _, controller = _controller(mock_driver)
+
+    with pytest.raises(ValueError, match="has no iid"):
+        controller._iid(get_loader().get_char("Name"))
+
+
+def test_controller_skips_unknown_transition_control_records(
+    mock_driver: Any,
+) -> None:
+    """Records with unrelated tags are ignored, not answered."""
+    _, controller = _controller(mock_driver)
+    controller.char_control.client_update_value(_ramp_write())
+
+    write = base64.b64encode(encode_tlv(0x07, b"\x01")).decode()
+    assert controller.char_control.client_update_value(write) is None
+    assert controller.transition is not None
+
+
+def test_controller_rejects_a_malformed_update_payload(mock_driver: Any) -> None:
+    """An update record that is not TLV fails the write loudly."""
+    _, controller = _controller(mock_driver)
+    write = base64.b64encode(encode_tlv(TAG_UPDATE_TRANSITION, b"\x05")).decode()
+
+    with pytest.raises(ValueError, match="malformed transition update"):
+        controller.char_control.client_update_value(write)
+
+
+def test_controller_rejects_an_unparsable_schedule(mock_driver: Any) -> None:
+    """A schedule parse_transition_update refuses fails the write."""
+    _, controller = _controller(mock_driver)
+    write = _curve_write(
+        [_curve_point(math.nan, 0.0), _curve_point(400.0, 0.0, 60_000)]
+    )
+
+    with pytest.raises(ValueError, match="could not parse"):
+        controller.char_control.client_update_value(write)
+
+
+def test_controller_read_request_without_a_transition(mock_driver: Any) -> None:
+    """A read request while disarmed produces no response."""
+    _, controller = _controller(mock_driver)
+    request = base64.b64encode(
+        encode_tlv(
+            TAG_READ_CURRENT_TRANSITION,
+            encode_tlv(TAG_CHARACTERISTIC_IID, b"\x01"),
+        )
+    ).decode()
+
+    assert controller.char_control.client_update_value(request) is None
+
+
+def test_controller_ignores_an_empty_read_request(mock_driver: Any) -> None:
+    """A read record with an empty payload is skipped."""
+    _, controller = _controller(mock_driver)
+    controller.char_control.client_update_value(_ramp_write())
+
+    request = base64.b64encode(encode_tlv(TAG_READ_CURRENT_TRANSITION, b"")).decode()
+    assert controller.char_control.client_update_value(request) is None
+
+
+def test_controller_uses_max_multiplier_without_brightness(
+    mock_driver: Any,
+) -> None:
+    """A missing brightness value falls back to the curve's max factor."""
+    now = [NOW_MILLIS]
+    applied: list[int] = []
+    _, controller = _looped_controller(mock_driver, applied, now)
+    controller.char_brightness.value = None
+
+    controller.char_control.client_update_value(
+        _curve_write([_curve_point(300.0, -1.0), _curve_point(400.0, -1.0, 60_000)])
+    )
+
+    # multiplier = max_multiplier (100): 300 + (-1.0 * 100) = 200 mireds.
+    assert applied == [200]
+
+
+def test_controller_disable_without_a_transition_is_a_noop(
+    mock_driver: Any,
+) -> None:
+    """Disabling an idle controller does not touch persistence."""
+    mock_driver.accessory_states.clear()
+    persist_before = mock_driver.persist_calls
+    _, controller = _controller(mock_driver)
+
+    controller.disable("nothing running")
+
+    assert controller.transition is None
+    assert mock_driver.persist_calls == persist_before
+
+
+def test_controller_without_an_aid_never_persists(mock_driver: Any) -> None:
+    """An accessory still waiting for its aid keeps everything in memory."""
+    acc = Accessory(mock_driver, "No Aid")
+    service = acc.add_preload_service("Lightbulb", ["Brightness", "ColorTemperature"])
+    persist_before = mock_driver.persist_calls
+    controller = AdaptiveLightingController(service, clock=lambda: NOW_MILLIS)
+
+    controller.char_control.client_update_value(_ramp_write())
+    assert controller.transition is not None
+    controller.restore()
+    controller._clear_stored_transition(acc)
+
+    assert mock_driver.persist_calls == persist_before
+
+
+def test_clear_stored_transition_without_a_key_skips_persist(
+    mock_driver: Any,
+) -> None:
+    """Clearing an absent stored transition does not write state."""
+    mock_driver.accessory_states.clear()
+    persist_before = mock_driver.persist_calls
+    _, controller = _controller(mock_driver)
+    accessory = controller.service.broker
+    assert accessory is not None  # noqa: S101
+
+    controller._clear_stored_transition(accessory)
+
+    assert mock_driver.persist_calls == persist_before
