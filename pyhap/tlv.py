@@ -135,7 +135,11 @@ def decode_ordered(data: bytes) -> list[tuple[int, bytes]]:
     """
     entries: list[tuple[int, bytes]] = []
     current = 0
-    while current + 1 < len(data):
+    while current < len(data):
+        if current + 2 > len(data):
+            # Same contract as decode: a hostile or truncated buffer must
+            # fail loudly instead of silently mis-parsing.
+            raise ValueError(f"Truncated TLV record at offset {current}")
         tag = data[current]
         length = data[current + 1]
         end = current + 2 + length

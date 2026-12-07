@@ -77,3 +77,50 @@ def test_encode_long_values(length: int, fragment_sizes: list[int]) -> None:
 
     assert encoded == _fragments(value, fragment_sizes)
     assert tlv.decode(encoded) == {b"\x01": value}
+
+
+def test_decode_ordered_preserves_order_duplicates_and_delimiters() -> None:
+    """The ordered decoder keeps every record, including empty delimiters."""
+    assert tlv.decode_ordered(b"\x02\x01\xaa\x01\x01\xbb\x00\x00") == [
+        (2, b"\xaa"),
+        (1, b"\xbb"),
+        (0, b""),
+    ]
+
+
+def test_decode_ordered_rejoins_split_values() -> None:
+    """Decoding is the inverse of encoding for values of any length."""
+    value = bytes(range(256)) * 2
+    encoded = tlv.encode(b"\x07", value)
+    assert tlv.decode_ordered(encoded) == [(7, value)]
+
+
+def test_decode_ordered_rejects_a_truncated_value() -> None:
+    """A declared length past the buffer end is an error, not a short read."""
+    with pytest.raises(ValueError, match="truncated"):
+        tlv.decode_ordered(b"\x01\x05\x00")
+
+
+def test_decode_ordered_rejects_a_truncated_record() -> None:
+    """A lone tag byte is an error, matching :func:`tlv.decode`."""
+    with pytest.raises(ValueError, match="Truncated TLV record at offset 0"):
+        tlv.decode_ordered(b"\x01")
+    # A trailing lone byte after valid records fails at its own offset.
+    with pytest.raises(ValueError, match="Truncated TLV record at offset 5"):
+        tlv.decode_ordered(b"\x01\x01\xaa\x02\x00\x03")
+
+
+def test_decode_ordered_chunk_join_boundary() -> None:
+    """A same-tag record after a 255-byte value is always merged.
+
+    TLV8 carries no continuation marker, so the decoder cannot tell a
+    chunk boundary from two real records: the previous value's length
+    being a multiple of 255 is the only signal. One byte shorter and the
+    records stay separate.
+    """
+    value = bytes(range(256))[:255]
+    data = bytes([7, 255]) + value + bytes([7, 1, 0xAB])
+    assert tlv.decode_ordered(data) == [(7, value + b"\xab")]
+
+    data = bytes([7, 254]) + value[:-1] + bytes([7, 1, 0xAB])
+    assert tlv.decode_ordered(data) == [(7, value[:-1]), (7, b"\xab")]

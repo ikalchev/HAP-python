@@ -222,9 +222,11 @@ def parse_transition_control(
     :param now_millis: The current time in unix millis; defaults to the wall clock.
         Pass an explicit value to make parsing deterministic.
     """
-    update = first_tlv_value(
-        tlv.decode_ordered(base64.b64decode(value)), TAG_UPDATE_TRANSITION
-    )
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except ValueError:
+        return None
+    update = first_tlv_value(tlv.decode_ordered(raw), TAG_UPDATE_TRANSITION)
     if not update:
         return None
     return parse_transition_update(update, now_millis=now_millis)
@@ -288,7 +290,10 @@ def parse_transition_update(
 
     min_multiplier, max_multiplier = 10, 100
     if multiplier_raw := first_tlv_value(configuration, TAG_CURVE_MULTIPLIER_RANGE):
-        multiplier = tlv.decode_ordered(multiplier_raw)
+        try:
+            multiplier = tlv.decode_ordered(multiplier_raw)
+        except ValueError:
+            multiplier = []
         if (raw_min := first_tlv_value(multiplier, TAG_RANGE_MIN)) is not None:
             min_multiplier = decode_variable_uint(raw_min)
         if (raw_max := first_tlv_value(multiplier, TAG_RANGE_MAX)) is not None:

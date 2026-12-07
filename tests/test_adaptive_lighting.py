@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from pyhap import adaptive_lighting, tlv
+from pyhap import adaptive_lighting
 from pyhap.adaptive_lighting import (
     TAG_CFG_CURVE,
     TAG_CFG_IID,
@@ -106,44 +106,6 @@ def test_encode_tlv_list_uses_the_empty_delimiter() -> None:
         encode_tlv_list(0x01, [b"\xaa", b"\xbb"]) == b"\x01\x01\xaa\x00\x00\x01\x01\xbb"
     )
     assert encode_tlv_list(0x01, []) == b"\x01\x00"
-
-
-def test_decode_ordered_preserves_order_duplicates_and_delimiters() -> None:
-    """The ordered decoder keeps every record, including empty delimiters."""
-    assert tlv.decode_ordered(b"\x02\x01\xaa\x01\x01\xbb\x00\x00") == [
-        (2, b"\xaa"),
-        (1, b"\xbb"),
-        (0, b""),
-    ]
-
-
-def test_decode_ordered_rejoins_split_values() -> None:
-    """Decoding is the inverse of encoding for values of any length."""
-    value = bytes(range(256)) * 2
-    encoded = encode_tlv(0x07, value)
-    assert tlv.decode_ordered(encoded) == [(7, value)]
-
-
-def test_decode_ordered_rejects_a_truncated_value() -> None:
-    """A declared length past the buffer end is an error, not a short read."""
-    with pytest.raises(ValueError, match="truncated"):
-        tlv.decode_ordered(b"\x01\x05\x00")
-
-
-def test_decode_ordered_chunk_join_boundary() -> None:
-    """A same-tag record after a 255-byte value is always merged.
-
-    TLV8 carries no continuation marker, so the decoder cannot tell a
-    chunk boundary from two real records: the previous value's length
-    being a multiple of 255 is the only signal. One byte shorter and the
-    records stay separate.
-    """
-    value = bytes(range(256))[:255]
-    data = bytes([7, 255]) + value + bytes([7, 1, 0xAB])
-    assert tlv.decode_ordered(data) == [(7, value + b"\xab")]
-
-    data = bytes([7, 254]) + value[:-1] + bytes([7, 1, 0xAB])
-    assert tlv.decode_ordered(data) == [(7, value[:-1]), (7, b"\xab")]
 
 
 def test_supported_transition_configuration() -> None:
@@ -266,6 +228,12 @@ def test_transition_survives_serialization() -> None:
 def test_parse_rejects_an_empty_write() -> None:
     """Clearing the characteristic does not produce a transition."""
     assert parse_transition_control(base64.b64encode(b"").decode()) is None
+
+
+def test_parse_rejects_malformed_base64() -> None:
+    """A value that is not valid base64 produces no transition."""
+    assert parse_transition_control("abc") is None
+    assert parse_transition_control("a!c=d") is None
 
 
 def _control_write(configuration: bytes) -> str:
@@ -460,9 +428,10 @@ def test_an_incomplete_curve_entry_is_skipped() -> None:
 
 
 def test_parse_transition_update_handles_garbage() -> None:
-    """A truncated update payload returns None instead of raising."""
-    assert parse_transition_update(b"\x05", now_millis=NOW_MILLIS) is None
+    """An empty update returns None; a truncated one fails loudly."""
     assert parse_transition_update(b"", now_millis=NOW_MILLIS) is None
+    with pytest.raises(ValueError, match="Truncated TLV record"):
+        parse_transition_update(b"\x05", now_millis=NOW_MILLIS)
 
 
 def test_first_tlv_value() -> None:
