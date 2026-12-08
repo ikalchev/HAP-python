@@ -176,3 +176,7 @@ filterwarnings = [
     "error::RuntimeWarning",
     "error:Exception ignored.*coroutine:pytest.PytestUnraisableExceptionWarning",
 ]
+addopts = [
+    "-n",
+    "auto",
+]

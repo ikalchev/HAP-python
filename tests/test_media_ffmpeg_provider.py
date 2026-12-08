@@ -286,7 +286,7 @@ async def test_ffmpeg_provider_pulls_once(
     await delegate.handle_answer(first, ANSWER, [])
     await delegate.handle_answer(second, ANSWER, [])
     starts = fake_ffmpeg.parent / "starts.log"
-    await wait_until(lambda: "404" in caplog.text)
+    await wait_until(lambda: "192.168.1.1:7441" in caplog.text)
 
     await delegate.handle_end(first)
     await delegate.handle_end(second)

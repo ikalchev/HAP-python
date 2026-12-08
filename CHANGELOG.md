@@ -109,6 +109,8 @@ Sections
   `pyhap.hap_handler`). `pyhap.camera` now imports the multi-tier and WebRTC
   stream services at the top, which makes the cycle gone instead of hidden in
   a deferred import.
+- Speed up test execution by enabling parallel test runs with pytest-xdist.
+  [#601](https://github.com/ikalchev/HAP-python/pull/601)
 
 ## [5.2.0] - 2026-11-07
 
