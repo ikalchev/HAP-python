@@ -1,7 +1,9 @@
 """Tests for pyhap.hsrp."""
 
 from collections.abc import Callable
+from dataclasses import replace
 import hashlib
+from hmac import compare_digest
 
 import pytest
 
@@ -10,13 +12,19 @@ from pyhap.params import get_srp_context
 from pyhap.util import long_to_bytes
 
 from .srp_controller import (
+    A_SECRET,
+    ADK,
+    CONVENTIONS,
     CTX,
     LEADING_ZERO,
     PASSWORD,
+    REJECTED,
     SALT,
     USERNAME,
+    Proof,
     int_bytes,
     pad,
+    prove,
     strip,
 )
 
@@ -142,6 +150,146 @@ def test_srp_matches_adk(case: str, send_A: Callable[[bytes], bytes]) -> None:
     assert (server.Kb, server.M, server.HAMK) == (K, M, HAMK)
     assert server.get_session_key() == int.from_bytes(K, "big")
     assert server.verify(M) == HAMK
+
+
+PAIRING_CASES = [
+    pytest.param(name, case, id=f"{name}-{case}")
+    for name in CONVENTIONS
+    for case in LEADING_ZERO
+    if (name, case) not in REJECTED
+]
+
+
+def _server_and_proof(name: str, case: str) -> tuple[Server, Proof]:
+    a, b = LEADING_ZERO[case]
+    server = Server(CTX, USERNAME, PASSWORD, s=SALT, b=b)
+    proof = prove(CONVENTIONS[name], a, server.s, server.Bb)
+    server.set_A(proof.A)
+    return server, proof
+
+
+@pytest.mark.parametrize(("name", "case"), PAIRING_CASES)
+def test_srp_accepts_controller_encoding(name: str, case: str) -> None:
+    """Verify the proof is accepted and K and HAMK follow the matched encoding."""
+    server, proof = _server_and_proof(name, case)
+    assert server.verify(proof.M) == proof.HAMK
+    assert (server.M, server.Kb, server.HAMK) == (proof.M, proof.K, proof.HAMK)
+    assert server.get_session_key() == int.from_bytes(proof.K, "big")
+
+
+@pytest.mark.parametrize(("name", "case"), PAIRING_CASES)
+def test_srp_rejects_corrupted_proof(name: str, case: str) -> None:
+    """Verify a proof with one changed byte is rejected and changes nothing."""
+    server, proof = _server_and_proof(name, case)
+    before = (server.M, server.Kb, server.HAMK)
+    for i in (0, len(proof.M) - 1):
+        corrupted = bytearray(proof.M)
+        corrupted[i] ^= 1
+        assert server.verify(bytes(corrupted)) is None
+    assert server.verify(proof.M[:-1]) is None
+    assert (server.M, server.Kb, server.HAMK) == before
+
+
+def test_srp_rejects_padding_a_sent_short() -> None:
+    """Verify a proof over a padded A is rejected if A was sent without padding.
+
+    The accessory hashes A as received in the padded-A encodings, so it does
+    not accept an encoding that pads an A the controller sent without padding.
+    """
+    a, b = LEADING_ZERO["A"]
+    server = Server(CTX, USERNAME, PASSWORD, s=SALT, b=b)
+    proof = prove(replace(ADK, send_A=strip, M_A=pad), a, SALT, server.Bb)
+    server.set_A(proof.A)
+    assert server.verify(proof.M) is None
+
+
+def test_srp_verify_before_set_a() -> None:
+    """Verify a proof before A is received is rejected, as before."""
+    assert Server(CTX, USERNAME, PASSWORD, s=SALT).verify(b"\x00" * 64) is None
+
+
+def test_srp_short_a_gets_adk_hamk() -> None:
+    """Verify a proof that fits two transcripts gets the ADK transcript's HAMK.
+
+    For an A sent without its leading zero byte, earlier HAP-python's M and K
+    equal the ADK's, but it hashed the short A into HAMK and the ADK hashes it
+    padded. The proof cannot tell them apart, so the ADK transcript wins and a
+    controller that hashes the short A into HAMK now rejects the reply.
+    """
+    a, b = LEADING_ZERO["A"]
+    server = Server(CTX, USERNAME, PASSWORD, s=SALT, b=b)
+    adk = prove(replace(ADK, send_A=strip), a, SALT, server.Bb)
+    earlier = replace(CONVENTIONS["earlier-HAP-python"], send_A=strip)
+    legacy = prove(earlier, a, SALT, server.Bb)
+    assert (legacy.A, legacy.M, legacy.K) == (adk.A, adk.M, adk.K)
+    server.set_A(adk.A)
+    assert server.verify(legacy.M) == adk.HAMK != legacy.HAMK
+
+
+@pytest.mark.parametrize(("send_A", "accepted"), [(pad, True), (strip, False)])
+def test_srp_padded_s_needs_full_width_a(
+    send_A: Callable[[bytes], bytes], accepted: bool
+) -> None:
+    """Verify the K = H(PAD(S)) transcript is accepted only for a 384-byte A.
+
+    aiohomekit 4.0.1 and fast-srp-hap send A padded; the accessory does not
+    accept their encoding over an A sent without padding.
+    """
+    a, b = LEADING_ZERO["A"][0], 132  # A and S start with a zero byte
+    server = Server(CTX, USERNAME, PASSWORD, s=SALT, b=b)
+    proof = prove(replace(CONVENTIONS["fast-srp"], send_A=send_A), a, SALT, server.Bb)
+    server.set_A(proof.A)
+    assert len(proof.A) == (384 if accepted else 383)
+    assert server.verify(proof.M) == (proof.HAMK if accepted else None)
+
+
+@pytest.mark.parametrize(
+    ("name", "accepted"), [("ADK", True), ("homekit_python", False)]
+)
+def test_srp_salt_with_leading_zero(name: str, accepted: bool) -> None:
+    """Verify a salt that starts with a zero byte, as before.
+
+    homekit_python hashes the salt without leading zero bytes, so it fails;
+    this was so before the ADK encoding too.
+    """
+    salt = b"\x00" + SALT[1:]
+    server = Server(CTX, USERNAME, PASSWORD, s=salt, b=1)
+    proof = prove(CONVENTIONS[name], A_SECRET, salt, server.Bb)
+    server.set_A(proof.A)
+    assert server.verify(proof.M) == (proof.HAMK if accepted else None)
+
+
+def test_srp_compares_every_transcript(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify verify() compares M with every transcript's proof, whichever matches."""
+    calls = []
+
+    def recording_compare_digest(a: bytes, b: bytes) -> bool:
+        calls.append((a, b))
+        return compare_digest(a, b)
+
+    monkeypatch.setattr("pyhap.hsrp.compare_digest", recording_compare_digest)
+    # With A and K starting with a zero byte, the three transcripts differ.
+    server, _ = _server_and_proof("ADK", "AK")
+    a = LEADING_ZERO["AK"][0]
+    names = ("ADK", "earlier-HAP-python", "fast-srp")
+    proofs = [prove(CONVENTIONS[name], a, SALT, server.Bb).M for name in names]
+    assert len(set(proofs)) == 3
+    for M in (*proofs, bytes(64)):
+        calls.clear()
+        assert (server.verify(M) is None) == (M not in proofs)
+        assert calls == [(M, proof) for proof in proofs]
+
+
+def test_srp_redraws_b_with_leading_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify a random b whose B starts with a zero byte is drawn again."""
+    # B for these b starts 00 6d and 00 84: the second byte's top bit set or not.
+    short_b, short_b_high, full_b = LEADING_ZERO["B"][1], 2774, LEADING_ZERO["A"][1]
+    draws = [short_b, short_b_high, full_b]
+    monkeypatch.setattr("pyhap.hsrp._random_secret", lambda length: draws.pop(0))
+    server = Server(CTX, USERNAME, PASSWORD, s=SALT)
+    assert (server.b, len(server.Bb), draws) == (full_b, CTX["N_len"] // 8, [])
+    # A given b is kept, so tests can still send a short B.
+    assert len(Server(CTX, USERNAME, PASSWORD, s=SALT, b=short_b).Bb) == 383
 
 
 def test_srp_rejects_invalid_a() -> None:
