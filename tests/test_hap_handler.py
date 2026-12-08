@@ -1,7 +1,6 @@
 """Tests for the HAPServerHandler."""
 
 import asyncio
-from dataclasses import replace
 import json
 from typing import Any, NoReturn
 from unittest.mock import patch
@@ -33,15 +32,14 @@ from pyhap.hsrp import Server
 from pyhap.service import Service
 
 from .srp_controller import (
-    ADK,
+    CONVENTIONS,
     CTX,
     LEADING_ZERO,
     PASSWORD,
+    REJECTED,
     SALT,
     USERNAME,
-    Convention,
     prove,
-    strip,
 )
 
 CLIENT_UUID = UUID("7d0d1ee9-46fe-4a56-a115-69df3f6860c1")
@@ -1126,12 +1124,6 @@ async def test_handle_resource_encrypted_allows_snapshot(
     assert await response.task == b"jpeg-data"
 
 
-CONVENTIONS: dict[str, Convention] = {
-    "ADK": ADK,
-    "ADK-short-A": replace(ADK, send_A=strip),
-}
-
-
 @pytest.mark.parametrize("case", LEADING_ZERO)
 @pytest.mark.parametrize("name", CONVENTIONS)
 def test_pair_setup_leading_zero_byte(
@@ -1140,7 +1132,8 @@ def test_pair_setup_leading_zero_byte(
     """Verify pair-setup M1-M6 when an SRP value starts with a zero byte.
 
     The controller derives HAMK and every HKDF key from its own session key,
-    so any disagreement on M, HAMK or K fails here.
+    so any disagreement on M, HAMK or K fails here. A rejected pairing
+    (REJECTED) gets an authentication error.
     """
     tags, states = hap_handler.HAP_TLV_TAGS, hap_handler.HAP_TLV_STATES
     handler = hap_handler.HAPServerHandler(driver, "peername")
@@ -1151,7 +1144,8 @@ def test_pair_setup_leading_zero_byte(
     with patch("pyhap.accessory_driver.SrpServer", return_value=server):
         m1 = tlv.encode(tags.SEQUENCE_NUM, states.M1, tags.REQUEST_TYPE, b"\x00")
         m2 = tlv.decode(handler.dispatch(request, m1).body)
-    assert (len(m2[tags.PUBLIC_KEY]) < 384) == (case == "B")  # B is sent stripped
+    # b is given, so the accessory keeps a B with a leading zero and sends it short.
+    assert (len(m2[tags.PUBLIC_KEY]) < 384) == ("B" in case)
     proof = prove(CONVENTIONS[name], a, m2[tags.SALT], m2[tags.PUBLIC_KEY])
 
     m3 = tlv.encode(
@@ -1163,6 +1157,12 @@ def test_pair_setup_leading_zero_byte(
         proof.M,
     )
     m4 = tlv.decode(handler.dispatch(request, m3).body)
+    if (name, case) in REJECTED:
+        assert m4 == {
+            tags.SEQUENCE_NUM: states.M4,
+            tags.ERROR_CODE: hap_handler.HAP_TLV_ERRORS.AUTHENTICATION,
+        }
+        return
     assert m4 == {tags.SEQUENCE_NUM: states.M4, tags.PASSWORD_PROOF: proof.HAMK}
 
     encryption_key = hap_hkdf(proof.K, handler.PAIRING_3_SALT, handler.PAIRING_3_INFO)
