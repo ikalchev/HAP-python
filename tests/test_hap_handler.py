@@ -1,6 +1,7 @@
 """Tests for the HAPServerHandler."""
 
 import asyncio
+from dataclasses import replace
 import json
 from typing import Any, NoReturn
 from unittest.mock import patch
@@ -27,7 +28,21 @@ from pyhap.characteristic import (
     CharacteristicError,
 )
 from pyhap.const import HAP_PERMISSIONS, HAP_SERVER_STATUS
+from pyhap.hap_crypto import hap_hkdf
+from pyhap.hsrp import Server
 from pyhap.service import Service
+
+from .srp_controller import (
+    ADK,
+    CTX,
+    LEADING_ZERO,
+    PASSWORD,
+    SALT,
+    USERNAME,
+    Convention,
+    prove,
+    strip,
+)
 
 CLIENT_UUID = UUID("7d0d1ee9-46fe-4a56-a115-69df3f6860c1")
 CLIENT_UUID_BYTES = str(CLIENT_UUID).upper().encode("utf-8")
@@ -1109,6 +1124,78 @@ async def test_handle_resource_encrypted_allows_snapshot(
     assert response.status_code == 200
     assert response.task is not None
     assert await response.task == b"jpeg-data"
+
+
+CONVENTIONS: dict[str, Convention] = {
+    "ADK": ADK,
+    "ADK-short-A": replace(ADK, send_A=strip),
+}
+
+
+@pytest.mark.parametrize("case", LEADING_ZERO)
+@pytest.mark.parametrize("name", CONVENTIONS)
+def test_pair_setup_leading_zero_byte(
+    driver: AccessoryDriver, name: str, case: str
+) -> None:
+    """Verify pair-setup M1-M6 when an SRP value starts with a zero byte.
+
+    The controller derives HAMK and every HKDF key from its own session key,
+    so any disagreement on M, HAMK or K fails here.
+    """
+    tags, states = hap_handler.HAP_TLV_TAGS, hap_handler.HAP_TLV_STATES
+    handler = hap_handler.HAPServerHandler(driver, "peername")
+    request = h11.Request(method="POST", target="/pair-setup", headers=[("host", "t")])
+    a, b = LEADING_ZERO[case]
+
+    server = Server(CTX, USERNAME, PASSWORD, s=SALT, b=b)
+    with patch("pyhap.accessory_driver.SrpServer", return_value=server):
+        m1 = tlv.encode(tags.SEQUENCE_NUM, states.M1, tags.REQUEST_TYPE, b"\x00")
+        m2 = tlv.decode(handler.dispatch(request, m1).body)
+    assert (len(m2[tags.PUBLIC_KEY]) < 384) == (case == "B")  # B is sent stripped
+    proof = prove(CONVENTIONS[name], a, m2[tags.SALT], m2[tags.PUBLIC_KEY])
+
+    m3 = tlv.encode(
+        tags.SEQUENCE_NUM,
+        states.M3,
+        tags.PUBLIC_KEY,
+        proof.A,
+        tags.PASSWORD_PROOF,
+        proof.M,
+    )
+    m4 = tlv.decode(handler.dispatch(request, m3).body)
+    assert m4 == {tags.SEQUENCE_NUM: states.M4, tags.PASSWORD_PROOF: proof.HAMK}
+
+    encryption_key = hap_hkdf(proof.K, handler.PAIRING_3_SALT, handler.PAIRING_3_INFO)
+    controller_key = hap_hkdf(proof.K, handler.PAIRING_4_SALT, handler.PAIRING_4_INFO)
+    accessory_key = hap_hkdf(proof.K, handler.PAIRING_5_SALT, handler.PAIRING_5_INFO)
+    cipher = ChaCha20Poly1305(encryption_key)
+    private_key = ed25519.Ed25519PrivateKey.generate()
+    public_key = private_key.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    )
+    signature = private_key.sign(controller_key + CLIENT_UUID_BYTES + public_key)
+    sub_tlv = tlv.encode(
+        tags.USERNAME,
+        CLIENT_UUID_BYTES,
+        tags.PUBLIC_KEY,
+        public_key,
+        tags.PROOF,
+        signature,
+    )
+    encrypted = cipher.encrypt(b"\x00\x00\x00\x00PS-Msg05", sub_tlv, b"")
+    m5 = tlv.encode(tags.SEQUENCE_NUM, states.M5, tags.ENCRYPTED_DATA, encrypted)
+    with patch.object(driver, "async_persist"):
+        response = handler.dispatch(request, m5)
+    assert response.pairing_changed
+
+    m6 = tlv.decode(response.body)
+    assert m6[tags.SEQUENCE_NUM] == states.M6
+    reply = tlv.decode(
+        cipher.decrypt(b"\x00\x00\x00\x00PS-Msg06", m6[tags.ENCRYPTED_DATA], b"")
+    )
+    ed25519.Ed25519PublicKey.from_public_bytes(reply[tags.PUBLIC_KEY]).verify(
+        reply[tags.PROOF], accessory_key + reply[tags.USERNAME] + reply[tags.PUBLIC_KEY]
+    )
 
 
 def test_pairing_two_rejects_zero_a(driver: AccessoryDriver) -> None:

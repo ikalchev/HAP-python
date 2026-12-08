@@ -29,6 +29,14 @@ def bytes_to_long(s: bytes) -> int:
 
 
 class Server:
+    """Server side of SRP-6a pair-setup, in the encoding of Apple's HomeKit ADK.
+
+    After ``set_A()``, ``Kb`` holds the session key bytes: the full 64-byte
+    digest, which can start with a zero byte. Callers derive the pair-setup
+    keys from ``Kb``; ``get_session_key()`` returns the same key as an integer,
+    which loses leading zero bytes.
+    """
+
     def __init__(
         self,
         ctx: dict[str, Any],
@@ -81,9 +89,6 @@ class Server:
     def _get_k(self) -> int:
         return self._hexdigest_int16(self.Nb + self._padN(self.gb))
 
-    def _get_K(self) -> int:
-        return self._hexdigest_int16(self.Sb)
-
     def _padN(self, bytestr: Any) -> Any:
         return bytestr.rjust(self.N_len // 8, b"\x00")
 
@@ -92,14 +97,12 @@ class Server:
         Avu = self.A * pow(self.v, self.u, self.N)
         return pow(Avu, self.b, self.N)
 
-    def _get_M(self) -> bytes:
+    def _get_M(self, A: bytes, B: bytes, K: bytes) -> bytes:
         hN = self._digest(self.Nb)
         hG = self._digest(self.gb)
         hGroup = bytes(hN[i] ^ hG[i] for i in range(0, len(hN)))
         hU = self._digest(self.I)
-        assert self.Ab is not None  # noqa: S101
-        assert self.Kb is not None  # noqa: S101
-        return self._digest(hGroup + hU + self.s + self.Ab + self.Bb + self.Kb)
+        return self._digest(hGroup + hU + self.s + A + B + K)
 
     def set_A(self, bytes_A: bytes) -> None:
         if len(bytes_A) > self.N_len // 8:
@@ -118,17 +121,16 @@ class Server:
         self.Ab = bytes_A
         self.S = self._derive_premaster_secret()
         self.Sb = long_to_bytes(self.S)
-        self.K = self._get_K()
-        self.Kb = long_to_bytes(self.K)
-        self.M = self._get_M()
-        self.HAMK = self._get_HAMK()
+        # Like Apple's HomeKit ADK: K is the full 64-byte digest of S without
+        # leading zero bytes; M hashes A and B without leading zero bytes, and
+        # HAMK hashes A padded to the group length.
+        self.Kb = self._digest(self.Sb)
+        self.K = bytes_to_long(self.Kb)
+        self.M = self._get_M(bytes_A.lstrip(b"\x00"), self.Bb, self.Kb)
+        self.HAMK = self._get_HAMK(self._padN(bytes_A), self.M, self.Kb)
 
-    def _get_HAMK(self) -> bytes:
-        # Called from set_A, after Ab/M/Kb are all assigned.
-        assert self.Ab is not None  # noqa: S101
-        assert self.M is not None  # noqa: S101
-        assert self.Kb is not None  # noqa: S101
-        return self._digest(self.Ab + self.M + self.Kb)
+    def _get_HAMK(self, A: bytes, M: bytes, K: bytes) -> bytes:
+        return self._digest(A + M + K)
 
     def get_challenge(self) -> tuple[bytes, Any]:
         return (self.s, self.B)

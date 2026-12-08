@@ -1,5 +1,6 @@
 """Tests for pyhap.hsrp."""
 
+from collections.abc import Callable
 import hashlib
 
 import pytest
@@ -7,6 +8,17 @@ import pytest
 from pyhap.hsrp import Server, bytes_to_long
 from pyhap.params import get_srp_context
 from pyhap.util import long_to_bytes
+
+from .srp_controller import (
+    CTX,
+    LEADING_ZERO,
+    PASSWORD,
+    SALT,
+    USERNAME,
+    int_bytes,
+    pad,
+    strip,
+)
 
 DUMMY_A = b"Ve\xce\xd4\x90LExKD\x9d7\x16\\@\xb6\xb8\x9f\x01\x1a]\x86\xa4\x1c"
 
@@ -52,14 +64,84 @@ def test_srp_basic() -> None:
     )
     assert verifier.g == 5
 
-    assert (
-        verifier.verify(verifier.M)
-        == b"\xe1\x00\xcf\xe2\x98\xaf\x1e\x02tb\x0b\xfclKF\xee\x1b\x80\xf6\x90\xb7\x8a"
-        b"\x9f\x133y#>\x8d"
-        b"/\xc1\x88\x93\x8eh\tN\x9b\xda\xc2-\x1a(\xe3\xca\x0bf\xf3\xc4\xca\xc4\xec\xfa"
-        b"/\xec\xb7\x16\x81\xdd%\xc9i\xf9\x90"
+    # The ADK computes HAMK = H(PAD(A) | M | K), also for a short A.
+    assert verifier.verify(verifier.M) == bytes.fromhex(
+        "1c2758dfa9779bb7ba40d9c6572c504aeb12fe1957fdec2ab639a5c486db50f2"
+        "cf4abb9bb06aa74fe00a142125e24f618821f784649fe63d83e48a19768ef27d"
     )
     assert verifier.verify(b"wrong") is None
+
+
+# K, M and HAMK computed by Apple's HomeKit ADK (commit fb201f9): the
+# HAP_srp_* functions of PAL/Crypto/OpenSSL/HAPOpenSSL.c, compiled unchanged
+# and called as HAP/HAPPairingPairSetup.c calls them, for salt SALT, setup
+# code PASSWORD and the secrets in LEADING_ZERO.
+ADK_VECTORS = {
+    "A": (
+        "4b5baa7952b5045bf1b74cfb50ded0b7d9b199de3eb7afcb40d0b800f06cd853"
+        "07c7adb2d7d4fd7d9885bc7a0f7e0dc37d3d2fdc473dedef3e3401619eb50535",
+        "140fcf4a994cd8e0d3eed07acb88436cc3a451dd39b5f4e7ee1d47e014c098da"
+        "1f0dcb76f00b77ced5771d74b7ee36caa01687f2c389b8c85bbd6a60e7043a9d",
+        "d15230f64a902fcf33eb0101f95d04155e68f7e37659a484158e7ecb89ff9f53"
+        "335a9cc51509579d3cf54b97ef293cbe176ac11ede7345e0ce07989f75fb0d65",
+    ),
+    "B": (
+        "239e9984598404d19ea23e185da80f1888b40865017dd936852e4f4b6358d221"
+        "61c16a7f23558dc8b0f179b6caf83f13a47ac1a1651184eca838f2450cef11eb",
+        "044c0201c753801e09ee6135fc7cc9c0b22c4750c3cf88077118e250c77d414d"
+        "f9bfdbd98611b4dab3fc2ba9ab43385db9fb28a4499804f2bee5a8df1c5072cb",
+        "29b00575cb1a75ceabd8be4d18f98e83da6c8e92e2c2dce7be00bf16bd852172"
+        "728907a33ec22ecb4d2409b321e166cd179dbd3895d4c92e9733dab2c5539655",
+    ),
+    "S": (
+        "bd7d4e2e39de92ee0e62a527d3d2008301044aaeea099bcfadac17e6ce110e71"
+        "f1218070016e575ffc02bde9036e2f5a12410f45b08111aed99e2d39ba51ac06",
+        "1803addfe29d9d8dbc04e31d285ec4fc122748e16a3aa026d9508d4102e3f628"
+        "906bc9d089044fe5cdbe468bb92011226578777e5bc722a4b08a7e8594876533",
+        "d3c49dc2d4841da9699712a0b8d77f0f3b334d1010db11a5da9f159c523bd2c4"
+        "a2e1d06c949067e990adb0bf5c14b7a918191bb07fe6a3125be9e091a8a41164",
+    ),
+    "K": (
+        "00ce1cc668a41b660530bf15ea8d812dc2210ed85fc557919f915eeb46b3ae61"
+        "bdaa810b428104a21c21c1eff63580caccb51bb40c5672d99bc219341b02213f",
+        "79daa0f123e54426f886fdcb3a4bc8e88633321fd58517a2d260982df1f28976"
+        "07b51db43492353a6fff3a96944c007bca5db8ed9262b84d51a8e64afd98bf31",
+        "e31c52562d1f05a834ce985cac377aadec4008e60e13d763ead408b9ea1bbb2c"
+        "87deb545f1de3b8c09f7387d15feca9f3aa705cd031f287f68800b251d412e6d",
+    ),
+    "M": (
+        "b8a3a96f6c2572f4d4a376cfbb4034b5ebc98eb8a41cb0ce9456b75124daec28"
+        "b61341390e411fae5e9498d677b9bcd04abed2da1cd232079a418f0dd78b9dd0",
+        "00f14a5d00e22046200835ff4e68127ffe6b85fc52e3d307394e6118e6b63111"
+        "88ba08c3fcd835c8bbc85a2b2a4119f31632257561aed482792afe914709e576",
+        "95a9155a451ec438c4f6102997001c5918c552e9379f409aba999891d2d0ba06"
+        "18e61874b9afe311a7a60a04259fa18a8a4992c6bff4b52ae5c2e59cba87f62d",
+    ),
+    "HAMK": (
+        "a7d502b4eec2a12bd459fc1b6c9d8c907e1782fd3bcc78f4b34c49850d4021c1"
+        "de13665400771bbad117f3c7cb26596c31b0e646e97b287dca23fabf1a2fc96d",
+        "7bfe1aa731819ea73afffd94c255c7f97daa70f64eaf7073f86a395e6975490e"
+        "894397a41660d2b337d046f49f7a9bcffab94773ca8737ae01f9af4cca9c871a",
+        "00629d7b711cdb242c3331add5ef3fda782f2f5d1dab0b4e560c9a59b08320ed"
+        "35e9a7b3894c202652bb8155e7b5493366e1e78e1cc14097815f144eba792ede",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("case", "send_A"),
+    [("A", pad), ("A", strip), *((case, pad) for case in ("B", "S", "K", "M", "HAMK"))],
+    ids=["A-padded", "A-stripped", "B", "S", "K", "M", "HAMK"],
+)
+def test_srp_matches_adk(case: str, send_A: Callable[[bytes], bytes]) -> None:
+    """Verify K, M and HAMK match the ADK when one value starts with a zero byte."""
+    a, b = LEADING_ZERO[case]
+    server = Server(CTX, USERNAME, PASSWORD, s=SALT, b=b)
+    server.set_A(send_A(int_bytes(pow(CTX["g"], a, CTX["N"]))))
+    K, M, HAMK = (bytes.fromhex(value) for value in ADK_VECTORS[case])
+    assert (server.Kb, server.M, server.HAMK) == (K, M, HAMK)
+    assert server.get_session_key() == int.from_bytes(K, "big")
+    assert server.verify(M) == HAMK
 
 
 def test_srp_rejects_invalid_a() -> None:

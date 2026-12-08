@@ -379,10 +379,9 @@ class HAPServerHandler:
         tags = HAP_TLV_TAGS
         encrypted_data = tlv_objects[tags.ENCRYPTED_DATA]
 
-        session_key = self.accessory_handler.srp_verifier.get_session_key()
-        hkdf_enc_key = hap_hkdf(
-            long_to_bytes(session_key), self.PAIRING_3_SALT, self.PAIRING_3_INFO
-        )
+        session_key = self.accessory_handler.srp_verifier.Kb
+        assert session_key is not None  # noqa: S101  # set in M3
+        hkdf_enc_key = hap_hkdf(session_key, self.PAIRING_3_SALT, self.PAIRING_3_INFO)
 
         try:
             decrypted_data = ChaCha20Poly1305(hkdf_enc_key).decrypt(
@@ -429,10 +428,9 @@ class HAPServerHandler:
         @type encryption_key: bytes
         """
         logger.debug("%s: Pairing [4/5]", self.client_address)
-        session_key = self.accessory_handler.srp_verifier.get_session_key()
-        output_key = hap_hkdf(
-            long_to_bytes(session_key), self.PAIRING_4_SALT, self.PAIRING_4_INFO
-        )
+        session_key = self.accessory_handler.srp_verifier.Kb
+        assert session_key is not None  # noqa: S101  # set in M3
+        output_key = hap_hkdf(session_key, self.PAIRING_4_SALT, self.PAIRING_4_INFO)
 
         data = output_key + client_username_bytes + client_ltpk
         verifying_key = ed25519.Ed25519PublicKey.from_public_bytes(client_ltpk)
@@ -454,10 +452,9 @@ class HAPServerHandler:
         Parameters are as for _pairing_four.
         """
         logger.debug("%s: Pairing [5/5]", self.client_address)
-        session_key = self.accessory_handler.srp_verifier.get_session_key()
-        output_key = hap_hkdf(
-            long_to_bytes(session_key), self.PAIRING_5_SALT, self.PAIRING_5_INFO
-        )
+        session_key = self.accessory_handler.srp_verifier.Kb
+        assert session_key is not None  # noqa: S101  # set in M3
+        output_key = hap_hkdf(session_key, self.PAIRING_5_SALT, self.PAIRING_5_INFO)
 
         server_public = self.state.public_key.public_bytes(
             encoding=serialization.Encoding.Raw,
