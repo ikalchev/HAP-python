@@ -110,6 +110,9 @@ Sections
 
 ### Fixed
 
+- `HAPServerProtocol.close` no longer raises when `write_eof()` fails on an
+  already disconnected socket, so `HAPServer.async_stop` always closes the
+  listening server ([#591](https://github.com/ikalchev/HAP-python/issues/591)).
 - Drop the write response of a coroutine setter that answers only after its
   connection closed. The per-connection response was kept under the closed
   connection's address forever, where a later connection reusing the address

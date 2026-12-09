@@ -188,8 +188,23 @@ class HAPServerProtocol(asyncio.Protocol):
         if self.response is not None and self.response.task is not None:
             task = self.response.task
             task.get_loop().call_soon(task.cancel)
-        self._transport.write_eof()
-        self._transport.close()
+        # The peer may already have half-closed or reset the socket, in which
+        # case write_eof() raises, e.g. ENOTCONN. That must not escape, or
+        # callers such as HAPServer.async_stop() abort before they close the
+        # listening server, and the transport itself is never closed.
+        transport = self.transport
+        if transport is None or transport.is_closing():
+            return
+        try:
+            if transport.can_write_eof():
+                transport.write_eof()
+        except (OSError, RuntimeError) as exc:
+            logger.debug(
+                "%s: Could not write EOF while closing: %s",
+                self.peername,
+                exc,
+            )
+        transport.close()
 
     def queue_event(self, data: dict[str, Any], immediate: bool) -> None:
         """Queue an event for sending."""
