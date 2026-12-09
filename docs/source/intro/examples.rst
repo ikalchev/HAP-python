@@ -31,7 +31,10 @@ device.
        applied, surviving restarts through the accessory state. The
        example also shows the consumer side of the protocol: it updates
        the characteristic every interval but paces event notifications
-       to subscribers at the schedule's ``notify_threshold``.
+       to subscribers at the schedule's ``notify_threshold``. Its writes
+       go through a :class:`~pyhap.delegates.CharacteristicDelegate`, and
+       the controller's service gate disarms the schedule on a manual
+       colour write.
    * - ``TV.py``, ``FakeFan.py``, ``DisplaySwitch.py``
      - TVs, fans and switches: services with several linked characteristics.
    * - ``AudioReceiver.py``
@@ -49,6 +52,18 @@ device.
      - An accessory that fetches its state over HTTP.
    * - ``busy_home.py``
      - A bridge with many accessories of mixed kinds.
+   * - ``busy_lock.py``
+     - Answering with a HAP status: a lock that refuses commands with
+       RESOURCE_BUSY while its bolt is moving, and an offline sensor whose
+       reads answer a status instead of a value
+       (:class:`pyhap.errors.HapStatusError`).
+   * - ``delegate_lightbulb.py``
+     - The delegate interface end to end: one
+       :class:`~pyhap.delegates.CharacteristicDelegate` serving several
+       characteristics through the context, a
+       :class:`~pyhap.delegates.ServiceDelegate` gate refusing a grouped
+       write, async ``on_get``/``on_set`` and ``HapStatusError`` refusals
+       (see :doc:`/api/delegates`).
 
 To run one, install the repository and run the file with the project's
 virtualenv active — or copy it into your own script and adapt it. The

@@ -285,8 +285,11 @@ async def test_ffmpeg_provider_pulls_once(
     await delegate.handle_solicit_offer(second, MEDIUM, AUDIO)
     await delegate.handle_answer(first, ANSWER, [])
     await delegate.handle_answer(second, ANSWER, [])
+    # Wait for the start itself, not a log line: a leaked task of an earlier
+    # test can log the fake's "404" line into this test's capture before the
+    # process here wrote its start log.
+    await wait_until(lambda: len(started(fake_ffmpeg)) == 1)
     starts = fake_ffmpeg.parent / "starts.log"
-    await wait_until(lambda: "192.168.1.1:7441" in caplog.text)
 
     await delegate.handle_end(first)
     await delegate.handle_end(second)
