@@ -251,3 +251,9 @@ def stream_camera(
         )
 
     return _make
+
+
+def pytest_collection_finish(session: pytest.Session) -> None:
+    """Keep the per-test gc.collect() from rescanning import-time objects."""
+    gc.collect()
+    gc.freeze()
