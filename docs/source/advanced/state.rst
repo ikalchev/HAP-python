@@ -50,6 +50,11 @@ matter operationally:
   <pyhap.accessory_driver.AccessoryDriver.async_persist>` — call it whenever
   you changed something that should survive a restart; it is cheap to call
   often.
+* :meth:`AccessoryDriver.async_stop
+  <pyhap.accessory_driver.AccessoryDriver.async_stop>` waits for pending
+  saves to finish, so once the driver has stopped no write can hit the state
+  file anymore. Editing the file offline after ``stop`` — e.g. with
+  :func:`pyhap.client.add_client_pairing` — is therefore safe.
 
 When it is loaded
 =================

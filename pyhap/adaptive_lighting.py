@@ -17,9 +17,8 @@ values to accessories and persisting state are left to the consumer.
 """
 
 import base64
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-import inspect
 import logging
 import math
 import struct
@@ -28,6 +27,8 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from pyhap import tlv
 from pyhap.characteristic import Characteristic
+from pyhap.context import CharReadContext, CharWriteContext, ServiceWriteContext
+from pyhap.delegates import CharacteristicDelegate, ServiceDelegate
 from pyhap.service import Service
 
 if TYPE_CHECKING:
@@ -410,6 +411,44 @@ def interpolate(transition: ActiveTransition, now_millis: int) -> float | None:
     return None if point is None else point[0]
 
 
+class _TransitionControlDelegate(CharacteristicDelegate):
+    """Serve the ``TransitionControl`` characteristic through the controller.
+
+    Reads answer the status of the running transition, writes arm, renew
+    or stop the schedule and return the acknowledgement the writing
+    connection reads back.
+    """
+
+    def __init__(self, controller: "AdaptiveLightingController") -> None:
+        self._controller = controller
+
+    async def on_get(self, context: CharReadContext) -> Any:
+        return self._controller._build_control_response(context)
+
+    async def on_set(self, value: Any, context: CharWriteContext) -> Any:
+        return self._controller._handle_transition_control_write(value, context)
+
+
+class _ColorWriteGate(ServiceDelegate):
+    """Disarm adaptive lighting when a controller writes the colour itself.
+
+    The gate of the lightbulb service: it sees every write of the
+    service before the per-characteristic delegates run, so a write of
+    ``ColorTemperature`` disarms the schedule while the write itself is
+    still applied by the characteristic's own delegate or legacy setter.
+    """
+
+    def __init__(self, controller: "AdaptiveLightingController") -> None:
+        self._controller = controller
+
+    async def on_set(
+        self, values: Mapping[Characteristic, Any], context: ServiceWriteContext
+    ) -> None:
+        controller = self._controller
+        if not controller.applying and controller.char_color_temp in values:
+            controller.disable("manual colour change")
+
+
 class AdaptiveLightingController:
     """Drive a Lightbulb service from the schedule the Home app sends.
 
@@ -434,17 +473,25 @@ class AdaptiveLightingController:
     which owns the characteristic writes and their notifications.
 
     Everything the controller does runs on the driver's event loop:
-    characteristic setter callbacks are invoked there, so ``loop`` must
-    be ``driver.loop`` and :meth:`restore` — which also reaches
-    ``driver.async_persist`` — must be called from accessory code that
-    already runs on that loop. ``loop.call_later`` is not thread-safe,
-    so the controller cannot be armed or ticked from another thread.
+    the delegates are invoked there, so ``loop`` must be ``driver.loop``
+    and :meth:`restore` — which also reaches ``driver.async_persist`` —
+    must be called from accessory code that already runs on that loop.
+    ``loop.call_later`` is not thread-safe, so the controller cannot be
+    armed or ticked from another thread.
+
+    The controller wires itself with delegates, like the rest of pyhap:
+    a :class:`~pyhap.delegates.CharacteristicDelegate` serves
+    ``TransitionControl``'s reads and writes, and a
+    :class:`~pyhap.delegates.ServiceDelegate` gate of the service
+    disarms adaptive lighting when a paired controller writes
+    ``ColorTemperature`` itself, like Apple expects. The gate owns the
+    service's delegate, so give the service no other one; handle the
+    individual characteristics with characteristic delegates or the
+    legacy callbacks instead. Local ``set_value`` calls run no delegate,
+    so the controller's own applies never disarm it.
 
     Create the controller after the service characteristics are
-    configured: the ``ColorTemperature`` setter callback is wrapped so a
-    colour temperature written by a paired controller disarms adaptive
-    lighting, like Apple expects. Local ``set_value`` calls do not run
-    setter callbacks, so the controller's own applies never disarm it.
+    configured.
     """
 
     def __init__(
@@ -501,35 +548,15 @@ class AdaptiveLightingController:
             should_notify=False,
         )
         self.char_active_count.set_value(0, should_notify=False)
-        self.char_control.setter_callback = self._handle_transition_control_write
-        self.char_control.getter_callback = self._build_control_response
+        self.char_control.delegate = _TransitionControlDelegate(self)
         self.char_control.set_value("", should_notify=False)
-        self._wrap_color_temp_setter()
-
-    def _wrap_color_temp_setter(self) -> None:
-        """Disarm adaptive lighting when the client writes the colour itself.
-
-        The wrapper forwards the write to the setter the consumer had
-        configured, preserving a ``sender_client_addr`` parameter when the
-        original setter declares one.
-        """
-        previous = self.char_color_temp.setter_callback
-        try:
-            parameters = inspect.signature(previous).parameters if previous else {}
-        except (TypeError, ValueError):
-            parameters = {}
-        wants_addr = "sender_client_addr" in parameters
-
-        def setter(value: Any, sender_client_addr: Any = None) -> Any:
-            if not self.applying:
-                self.disable("manual colour change")
-            if previous is None:
-                return None
-            if wants_addr:
-                return previous(value, sender_client_addr)
-            return previous(value)
-
-        self.char_color_temp.setter_callback = setter
+        if service._legacy is None:
+            raise ValueError(
+                f"{service.display_name} already has a ServiceDelegate; the"
+                " adaptive lighting controller needs the service gate - move"
+                " your checks to characteristic delegates"
+            )
+        service.delegate = _ColorWriteGate(self)
 
     def _required_characteristic(self, name: str) -> Characteristic:
         """Return a characteristic the adaptive lighting protocol needs."""
@@ -574,7 +601,9 @@ class AdaptiveLightingController:
             )
         return iid
 
-    def _handle_transition_control_write(self, value: str) -> str | None:
+    def _handle_transition_control_write(
+        self, value: str, context: CharWriteContext
+    ) -> str | None:
         """Start, renew or stop the schedule the Home app just wrote.
 
         Returns the base64 TLV8 acknowledgement the controller expects back.
@@ -600,8 +629,8 @@ class AdaptiveLightingController:
             ):
                 responses.append(response)
 
-        # client_update_value stored the raw request as the characteristic
-        # value; put the status of the running transition back.
+        # The driver stored the raw request as the characteristic value for
+        # the write; put the status of the running transition back.
         self.char_control.value = self._build_control_response()
         if not responses:
             return None
@@ -814,7 +843,7 @@ class AdaptiveLightingController:
             ),
         )
 
-    def _build_control_response(self) -> str:
+    def _build_control_response(self, context: CharReadContext | None = None) -> str:
         """Answer a control read with the status of the running transition."""
         return base64.b64encode(self._status_tlv()).decode()
 
