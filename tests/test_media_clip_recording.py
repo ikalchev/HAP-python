@@ -466,6 +466,47 @@ async def test_recording_nobody_reads_is_bounded(
     await delegate.close()
 
 
+class StallingRecorder(BurstRecorder):
+    """A recorder whose transcoder writes its output and then stalls."""
+
+    async def start(self, _command: list[str], _prebuffer: float) -> None:
+        self.recording = True
+        assert self.on_data is not None
+        self.on_data(self.output)
+
+
+class StallingProvider(BurstProvider):
+    """Leases a channel whose recorder is a :class:`StallingRecorder`."""
+
+    def __init__(self, output: bytes) -> None:
+        self.recorder = StallingRecorder(output)
+
+
+async def test_recording_without_a_fragment_in_time_ends_its_clip() -> None:
+    """Verify a recording whose first fragment is late fails and ends its clip."""
+    delegate = ClipRecordingMediaDelegate(
+        cast(Any, StallingProvider(INIT)), MEDIUM, first_video_timeout=0.2
+    )
+    assert delegate.first_video_timeout == 0.2
+    stream = delegate.record(selected(), audio=False)
+    assert (await anext(stream)).data == INIT
+    assert delegate.clips.recording
+    with pytest.raises(RecordingError, match=r"No video to record within 0\.2 s"):
+        await anext(stream)
+    assert not delegate.recording
+    assert not delegate.clips.recording
+    assert delegate._expiry is not None
+    await delegate.close()
+
+
+def test_first_video_timeout_must_be_positive() -> None:
+    """Verify the clip delegate refuses a bound that is not positive."""
+    with pytest.raises(ValueError, match="first_video_timeout must be positive"):
+        ClipRecordingMediaDelegate(
+            cast(Any, BurstProvider(INIT)), MEDIUM, first_video_timeout=0
+        )
+
+
 # --- Through a channel, in process and in the worker --------------------------
 
 

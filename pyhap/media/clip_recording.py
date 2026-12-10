@@ -64,6 +64,7 @@ from . import cmaf
 from .clip_buffer import NTP_SECOND, Clip, ClipBuffer
 from .recording import MAX_BUFFER_BYTES, passthrough_ffmpeg_args
 from .recording_delegate import (
+    DEFAULT_FIRST_VIDEO_TIMEOUT,
     DEFAULT_PREBUFFER_MS,
     ChannelProvider,
     RecordingMediaDelegate,
@@ -178,6 +179,9 @@ class ClipRecordingMediaDelegate(RecordingMediaDelegate):
     :param clips: The buffer to keep the fragments in, by default a new
         :class:`~pyhap.media.clip_buffer.ClipBuffer`.
     :param retention: Seconds the fragments stay after a recording ended.
+    :param first_video_timeout: Seconds a recording waits for its first
+        fragment, see
+        :class:`~pyhap.media.recording_delegate.RecordingMediaDelegate`.
     :ivar clips: The fragments of the newest recording.
     """
 
@@ -190,10 +194,18 @@ class ClipRecordingMediaDelegate(RecordingMediaDelegate):
         ffmpeg: str | None = None,
         clips: ClipBuffer | None = None,
         retention: float = CLIP_RETENTION,
+        first_video_timeout: float = DEFAULT_FIRST_VIDEO_TIMEOUT,
     ) -> None:
-        """Configure the delegate; :meth:`arm` starts buffering."""
+        """Configure the delegate; :meth:`arm` starts buffering.
+
+        :raises ValueError: If ``first_video_timeout`` is not positive.
+        """
         super().__init__(
-            source_provider, tier, prebuffer_ms=prebuffer_ms, ffmpeg=ffmpeg
+            source_provider,
+            tier,
+            prebuffer_ms=prebuffer_ms,
+            ffmpeg=ffmpeg,
+            first_video_timeout=first_video_timeout,
         )
         self.clips = clips if clips is not None else ClipBuffer()
         self.retention = retention
