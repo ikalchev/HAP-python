@@ -2761,6 +2761,7 @@ async def test_accessory_level_callbacks_with_a_failure(
     }
 
 
+@pytest.mark.timeout(30)
 async def test_start_stop_sync_acc(async_zeroconf: Any) -> None:
     with (
         patch("pyhap.accessory_driver.HAPServer.async_stop", new_callable=MagicMock),
@@ -2789,6 +2790,7 @@ async def test_start_stop_sync_acc(async_zeroconf: Any) -> None:
         assert not driver.loop.is_closed()
 
 
+@pytest.mark.timeout(30)
 async def test_start_stop_async_acc(async_zeroconf: Any) -> None:
     """Verify run_at_interval closes the driver."""
     with (
