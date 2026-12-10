@@ -23,9 +23,18 @@ device.
        setter callbacks driving the state.
    * - ``TemperatureSensor.py``
      - A sensor reporting a value periodically from ``run``.
-   * - ``MotionSensor.py``, ``adaptive_lightbulb.py``
-     - A sensor that triggers characteristics on motion; a light that
-       changes its value from a background ``run`` task.
+   * - ``MotionSensor.py``
+     - A sensor that triggers characteristics on motion.
+   * - ``adaptive_lightbulb.py``
+     - A light driven by ``AdaptiveLightingController``: the Home app's
+       colour curve is decoded, interpolated every update interval and
+       applied, surviving restarts through the accessory state. The
+       example also shows the consumer side of the protocol: it updates
+       the characteristic every interval but paces event notifications
+       to subscribers at the schedule's ``notify_threshold``. Its writes
+       go through a :class:`~pyhap.delegates.CharacteristicDelegate`, and
+       the controller's service gate disarms the schedule on a manual
+       colour write.
    * - ``TV.py``, ``FakeFan.py``, ``DisplaySwitch.py``
      - TVs, fans and switches: services with several linked characteristics.
    * - ``AudioReceiver.py``

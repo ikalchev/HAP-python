@@ -456,6 +456,8 @@ class AccessoryDriver:
 
         self.persist_file = os.path.expanduser(persist_file)
         self.encoder = encoder or AccessoryEncoder()
+        # In-flight background state writes, drained by async_stop.
+        self._persist_tasks: set[asyncio.Task[None]] = set()
         # Topics ("aid.iid") with the connections subscribed to them, see
         # HAPConnectionHandle.
         self.topics: dict[str, set[HAPConnectionHandle]] = {}
@@ -673,6 +675,12 @@ class AccessoryDriver:
         )
 
         await self.async_add_job(accessory.stop)
+
+        # Wait for pending state writes so that a stopped driver cannot
+        # clobber the persist file afterwards (e.g. an offline edit made
+        # after stop, see pyhap.client.state.add_client_pairing).
+        while self._persist_tasks:
+            await asyncio.gather(*self._persist_tasks, return_exceptions=True)
 
         logger.debug(
             "AccessoryDriver for %s stopped successfully", accessory.display_name
@@ -1050,10 +1058,16 @@ class AccessoryDriver:
     def async_persist(self) -> None:
         """Saves the state of the accessory.
 
-        Must be run in the event loop.
+        Must be run in the event loop. The write runs as a background task;
+        :meth:`async_stop` waits for pending writes, so once the driver has
+        stopped no write can hit the persist file anymore.
         """
         logger.debug("Scheduling write of accessory state to disk")
-        util.async_create_background_task(self.loop.run_in_executor(None, self.persist))
+        task = util.async_create_background_task(
+            self.loop.run_in_executor(None, self.persist)
+        )
+        self._persist_tasks.add(task)
+        task.add_done_callback(self._persist_tasks.discard)
 
     def persist(self) -> None:
         """Save the state of the accessory to the persist file.

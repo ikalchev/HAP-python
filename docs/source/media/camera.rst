@@ -129,7 +129,14 @@ before the motion event:
     camera = Camera({..., "recording": {"delegate": recording}}, driver, "Camera")
 
 The channel comes from the same provider as the live sessions, so a channel
-that is also watched live is pulled once. Observed with iOS and tvOS 27: hubs
+that is also watched live is pulled once. It must deliver H.265: a recording
+whose first fragment has not come ``first_video_timeout`` seconds (10 s by
+default) after the hub asked, e.g. from an H.264 camera or one that sends
+nothing or stalls once its channel is open, fails and the hub is told so
+instead of waiting. Opening the channel counts toward that time but is not cut
+short: an input resolver and the media worker's own request timeout decide how
+long it takes. A camera whose keyframe interval is longer than the bound needs
+a prebuffer. Observed with iOS and tvOS 27: hubs
 do not upload the HDS recordings of a camera that also has ``multi_tier``,
 so they never appear in the Home app. Use recording on cameras without it,
 or let the camera upload its clips itself, see below.
@@ -253,7 +260,9 @@ option lets a camera leave them out.
 :attr:`~pyhap.camera.Camera.recording_audio_active` tell whether the hub turned
 recording and its audio on. To react to a change, override
 :meth:`~pyhap.camera.Camera.recording_state_changed`; it runs once per burst of
-writes from the hub, after the state is saved. The recording settings survive
+writes from the hub, after the state is saved. The camera closes a running
+recording before that when the hub turned recording off or changed its audio
+setting. The recording settings survive
 a restart, see :ref:`advanced-state-camera`. With the ``sensors`` option,
 :attr:`~pyhap.camera.Camera.camera_zones` holds the motion zones the
 controller drew.
@@ -426,6 +435,16 @@ controller answers. It needs the ``WebRTC`` extra
 
 Pass ``on_audio`` to receive the controller's talkback as Opus packets.
 
+A controller may name itself by an mDNS ``.local`` name in its answer. The
+delegate resolves such names with the Zeroconf instance of the camera's
+driver: the one it advertises with, or the ``async_zeroconf_instance`` the
+application gave it, which has to run on the driver's loop. It asks for at
+most four names and waits up to two seconds for them, at most a quarter of
+the ``hook_timeout`` the answer has: with a short one, an answer that takes
+more than a second is missed. Without an instance, and for a name that does
+not resolve, the controller is only reached when its own connectivity checks
+get to the camera.
+
 .. _media-camera-without-h264:
 
 A camera without H.264
@@ -487,3 +506,14 @@ binds the port, decrypts and depacketizes, and calls
 :meth:`Camera.talkback_audio_received <pyhap.camera.Camera.talkback_audio_received>`
 with the audio payload of each packet — however your platform wants to
 consume it.
+
+To replace the entire receive path (UDP socket, SRTP, RTP parse, and
+playback), override
+:meth:`pyhap.camera.Camera.create_talkback_receiver`. It must return an
+object that implements
+:class:`pyhap.camera_talkback.TalkbackReceiverProtocol`.
+The receiver is created during ``set_endpoints`` and started after the
+stream is successfully configured (with the negotiated audio codec
+available). The default implementation returns a
+:class:`pyhap.camera_talkback.TalkbackReceiver` that calls
+:meth:`pyhap.camera.Camera.talkback_audio_received`.

@@ -1,6 +1,7 @@
 """Tests for the HAPServer."""
 
 import asyncio
+import errno
 from unittest.mock import MagicMock, patch
 
 from pyhap import hap_server
@@ -8,6 +9,8 @@ from pyhap.accessory import Accessory
 from pyhap.accessory_driver import AccessoryDriver
 from pyhap.connection import HAPConnectionHandle
 from pyhap.hap_protocol import HAPServerProtocol
+
+from .test_hap_protocol import RaisingEOFTransport
 
 
 async def test_we_can_start_stop(driver: AccessoryDriver) -> None:
@@ -22,6 +25,37 @@ async def test_we_can_start_stop(driver: AccessoryDriver) -> None:
     server.connections[HAPConnectionHandle(client_1_addr_info, 1)] = MagicMock()
     server.connections[HAPConnectionHandle(client_2_addr_info, 2)] = MagicMock()
     server.async_stop()
+
+
+async def test_stop_closes_server_when_write_eof_fails() -> None:
+    """Test stop closes every connection and the server if write_eof fails."""
+    loop = asyncio.get_event_loop()
+    with (
+        patch("pyhap.accessory_driver.AsyncZeroconf"),
+        patch("pyhap.accessory_driver.AccessoryDriver.persist"),
+    ):
+        driver = AccessoryDriver(loop=loop)
+    driver.add_accessory(Accessory(driver, "TestAcc"))
+
+    server = hap_server.HAPServer(("0.0.0.0", None), driver)
+    await server.async_start(loop)
+    assert server.server is not None
+
+    transports = []
+    for port in (44433, 33444):
+        transport = RaisingEOFTransport(OSError(errno.ENOTCONN, "Socket not connected"))
+        transport._extra["peername"] = ("1.2.3.4", port)
+        protocol = HAPServerProtocol(loop, server.connections, driver)
+        protocol.connection_made(transport)
+        transports.append(transport)
+    assert len(server.connections) == 2
+
+    server.async_stop()
+
+    assert all(transport.close_calls == 1 for transport in transports)
+    assert not server.connections
+    assert not server.server.is_serving()
+    await server.server.wait_closed()
 
 
 async def test_we_can_connect() -> None:

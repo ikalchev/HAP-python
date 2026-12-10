@@ -5,14 +5,16 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 import contextlib
+import functools
 import logging
+import math
 import os
 import pathlib
 import signal
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -22,6 +24,7 @@ from pyhap.media.worker import (  # noqa: E402
     MAX_MESSAGE,
     MediaWorker,
     MediaWorkerError,
+    RemoteMediaSource,
     RemoteWebRTCSender,
     encode_message,
     log_file,
@@ -382,6 +385,83 @@ def ignore_message(message: dict[str, Any], blob: bytes) -> None:
     """Drop a message from the worker, as if it never answered."""
 
 
+@pytest.mark.parametrize("separate_process", [False, True], ids=["thread", "process"])
+async def test_blocked_caller_keeps_the_worker(
+    separate_process: bool, tmp_path: pathlib.Path
+) -> None:
+    """Verify a request answered while the caller's loop was blocked succeeds."""
+    worker = MediaWorker(
+        separate_process=separate_process, log_dir=tmp_path, request_timeout=0.5
+    )
+    running = await worker.open_source()
+    source = await open_source_with_blocked_loop(worker)
+    assert not source.closed
+    assert not running.closed
+    assert worker.running
+    await worker.close()
+
+
+async def test_blocked_caller_waits_for_a_late_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify an answer that comes in just after the caller's loop ran again counts."""
+    worker = MediaWorker(request_timeout=0.5)
+    await worker.start()
+    # As from a worker thread that was held up together with the caller's loop.
+    late = functools.partial(
+        asyncio.get_running_loop().call_later, 0.01, worker._dispatch
+    )
+    monkeypatch.setattr(worker, "_dispatch", late)
+    source = await open_source_with_blocked_loop(worker)
+    assert not source.closed
+    await worker.close()
+
+
+@pytest.mark.parametrize("separate_process", [False, True], ids=["thread", "process"])
+async def test_stuck_worker_with_requests_in_their_tail_logs_no_error(
+    monkeypatch: pytest.MonkeyPatch, separate_process: bool, tmp_path: pathlib.Path
+) -> None:
+    """Verify requests waiting out their timeout end without a loop error."""
+    errors: list[dict[str, Any]] = []
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "call_exception_handler", errors.append)
+    worker = MediaWorker(
+        separate_process=separate_process, log_dir=tmp_path, request_timeout=0.5
+    )
+    await worker.start()
+    monkeypatch.setattr(worker, "_dispatch", ignore_message)
+    first = asyncio.ensure_future(worker.open_source())
+    # The second is still in its tail when the first stops the worker.
+    await asyncio.sleep(0.05)
+    second = asyncio.ensure_future(worker.open_source())
+    results = await asyncio.gather(first, second, return_exceptions=True)
+    assert all(isinstance(result, MediaWorkerError) for result in results)
+    await asyncio.sleep(0.1)
+    assert errors == []
+    monkeypatch.undo()
+    await worker.close()
+
+
+@pytest.mark.parametrize("timeout", [math.inf, None], ids=["inf", "none"])
+async def test_request_without_a_finite_timeout(timeout: float | None) -> None:
+    """Verify a worker whose requests may wait forever still answers them."""
+    worker = MediaWorker(request_timeout=cast(float, timeout))
+    source = await worker.open_source()
+    assert not source.closed
+    await worker.close()
+
+
+async def open_source_with_blocked_loop(worker: MediaWorker) -> RemoteMediaSource:
+    """Open a source and block the loop past the timeout once the request is sent."""
+    request = asyncio.ensure_future(worker.open_source())
+    while not worker._pending:
+        await asyncio.sleep(0)
+    # Python 3.11 writes a request one turn of the loop after it is pending.
+    await asyncio.sleep(0)
+    time.sleep(1)
+    return await request
+
+
 async def test_oversized_request_is_refused(
     worker: MediaWorker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -466,6 +546,49 @@ async def test_worker_crash_ends_its_sources(worker: MediaWorker) -> None:
     again = await worker.open_source()
     assert worker.pid != pid
     assert not again.closed
+
+
+# Stands in for the recording transcoder: names a file in the directory it is
+# given after its process ID, then runs until it is stopped.
+TRANSCODER = """
+import os, sys, time
+open(os.path.join(sys.argv[1], f"{os.getpid()}.pid"), "w").close()
+time.sleep(60)
+"""
+
+
+def transcoders(directory: pathlib.Path) -> list[int]:
+    """The process IDs of the transcoders started in ``directory`` that still run."""
+    running = []
+    for path in directory.glob("*.pid"):
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(int(path.stem), 0)
+            running.append(int(path.stem))
+    return running
+
+
+@pytest.mark.parametrize("separate_process", [False, True], ids=["thread", "process"])
+async def test_cancelled_recording_start_leaves_no_transcoder(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, separate_process: bool
+) -> None:
+    """Verify a recording whose start is cancelled mid-request ends in the worker."""
+    worker = MediaWorker(separate_process=separate_process, log_dir=tmp_path / "log")
+    recorder = await worker.open_recorder(await worker.open_source(), prebuffer=0)
+    command = [sys.executable, "-c", TRANSCODER, str(tmp_path)]
+    # The worker starts the transcoder, its answer does not arrive in time.
+    monkeypatch.setattr(worker, "_dispatch", ignore_message)
+    starting = asyncio.ensure_future(recorder.start(command, 0))
+    await wait_until(lambda: len(transcoders(tmp_path)) == 1)
+    monkeypatch.undo()
+    starting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await starting
+    assert not recorder.recording
+    await recorder.start(command, 0)
+    assert recorder.recording
+    await recorder.stop()
+    assert transcoders(tmp_path) == []
+    await worker.close()
 
 
 async def wait_for_line(path: pathlib.Path, text: str) -> str:

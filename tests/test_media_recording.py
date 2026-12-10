@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 import os
 import shutil
 import sys
@@ -260,6 +261,35 @@ def test_ring_closed_source() -> None:
     ring.on_source_closed("gone")
     assert reasons == ["gone"]
     assert ring.snapshot(4.0) == []
+
+
+@pytest.mark.parametrize(
+    ("pause", "arrivals"),
+    [(3.0, [106.0, 107.0]), (4.0, []), (12.0, [])],
+)
+def test_ring_hands_out_no_stale_media(pause: float, arrivals: list[float]) -> None:
+    """Verify media that stopped coming for the ring's seconds is not handed out."""
+    clock = Clock()
+    ring = PrebufferRing(4.0, clock=clock)
+    for second in range(8):
+        clock.now = 100.0 + second
+        ring.on_source_video(unit(second % 2 == 0, second), 1)
+    clock.now += pause
+    assert [item.arrival for item in ring.snapshot(4.0)] == arrivals
+
+
+def test_ring_starts_over_at_an_irap_after_a_pause() -> None:
+    """Verify media that comes after a pause is handed out from its first IRAP."""
+    clock = Clock()
+    ring = PrebufferRing(4.0, clock=clock)
+    ring.on_source_video(unit(True), 1)
+    clock.now = 112.0
+    ring.on_source_video(unit(False, 1), 1)
+    ring.on_source_audio(audio(1))
+    assert ring.snapshot(4.0) == []
+    ring.on_source_video(unit(True, 2), 1)
+    ring.on_source_video(unit(False, 3), 1)
+    assert [item.unit for item in ring.snapshot(4.0)] == [unit(True, 2), unit(False, 3)]
 
 
 def test_timestamps_map_to_a_common_timeline() -> None:
@@ -583,6 +613,35 @@ async def test_one_recording_at_a_time() -> None:
         await recorder.start(CAT, 4.0)
         with pytest.raises(RuntimeError):
             await recorder.start(CAT, 4.0)
+    finally:
+        await recorder.close()
+        source.close()
+
+
+async def _stop(recorder: Recorder, _source: MediaSource) -> None:
+    await recorder.stop()
+
+
+async def _close_source(_recorder: Recorder, source: MediaSource) -> None:
+    source.close("gone")
+
+
+@pytest.mark.parametrize("end", [_stop, _close_source], ids=["stop", "source-closed"])
+async def test_end_while_the_transcoder_starts(
+    end: Callable[[Recorder, MediaSource], Awaitable[None]],
+) -> None:
+    """Verify a stop or source end while the transcoder starts leaves none."""
+    source = MediaSource()
+    await source.start()
+    recorder = Recorder(source, prebuffer=4.0)
+    try:
+        starting = asyncio.ensure_future(recorder.start(CAT, 4.0))
+        await asyncio.sleep(0)
+        await end(recorder, source)
+        with pytest.raises(RuntimeError, match="stopped while it started"):
+            await starting
+        assert not recorder.recording
+        assert recorder._process is None
     finally:
         await recorder.close()
         source.close()

@@ -645,6 +645,8 @@ class Camera(Accessory):
             Additional optional values are:
 
             - srtp - boolean, defaults to False. Whether the camera supports SRTP.
+            - stream_count - integer, defaults to 1. The maximum number of
+              simultaneous streams supported by the camera.
             - talkback - boolean, defaults to False. Whether the camera supports
               receiving two-way ("talkback") audio from the controller during a
               live view session. When enabled, a "Speaker"
@@ -692,6 +694,8 @@ class Camera(Accessory):
               service was taken from a paired camera, the hubs stopped
               recording it and did not start again when it came back
               (observed once).
+            - recording_audio - boolean, defaults to False. Whether audio recording
+              is initially enabled.
             - start_stream_cmd - string specifying the command to be executed to start
               the stream. The string can contain the keywords, corresponding to the
               video and audio configuration that was negotiated between the camera
@@ -757,6 +761,12 @@ class Camera(Accessory):
         self._selected_recording_config = None
         # Last selection that decoded, the char may hold a rejected write.
         self._selected_recording_raw = None
+        # Logged once, a camera built after the driver loaded its state
+        # restores twice.
+        self._selection_dropped_logged = False
+        # A recording refused without a selection, logged once until the hub
+        # selects.
+        self._no_selection_logged = False
         self._recording_defaults = {}
         self._save_pending = False
         self._recording_changed = False
@@ -766,6 +776,8 @@ class Camera(Accessory):
         self._hds_listener = None
         self._hds_connections = set()
         self._recording_stream = None
+        # Whether the hub had recording audio on when it opened that stream.
+        self._recording_stream_audio = False
         recording = options.get("recording")
         recording_media = (
             recording.get("delegate") if isinstance(recording, dict) else None
@@ -1601,6 +1613,7 @@ class Camera(Accessory):
             hksv_recording.SelectedRecordingConfiguration.decode(base64_to_bytes(value))
         )
         self._selected_recording_raw = value
+        self._no_selection_logged = False
         self.recording_configuration_selected(self._selected_recording_config)
 
     def recording_configuration_selected(self, configuration: Any) -> None:
@@ -1611,6 +1624,8 @@ class Camera(Accessory):
 
         Persistence does not use the characteristic setters, so subclasses may
         set their own and should override this hook rather than the setters.
+        A running recording is already closed when the hub turned recording
+        off or changed whether recordings include audio.
         """
 
     def publish(
@@ -1676,6 +1691,13 @@ class Camera(Accessory):
         recording_changed, self._recording_changed = self._recording_changed, False
         self.driver.async_persist()
         if recording_changed:
+            stream = self._recording_stream
+            if stream is not None and not (
+                self.recording_active
+                and self.recording_audio_active == self._recording_stream_audio
+            ):
+                # Before the disarm task runs, which would fail the recording.
+                stream.close(hds_recording.RecordingReason.NOT_ALLOWED)
             self._arm_recording_media()
             self.recording_state_changed()
 
@@ -1766,8 +1788,22 @@ class Camera(Accessory):
         # The hub does not select again after a restart, so keep the selection
         # unless the supported configuration changed.
         selected = stored.get(SELECTED_RECORDING_CHAR)
-        stale = stored.get("supported_hash") != self._supported_recording_hash()
-        if not selected or stale:
+        if not selected:
+            return
+        if stored.get("supported_hash") != self._supported_recording_hash():
+            # Only worth a warning while the hub has recording on.
+            if self.recording_active and not self._selection_dropped_logged:
+                self._selection_dropped_logged = True
+                # The refusals that follow have the same cause.
+                self._no_selection_logged = True
+                logger.warning(
+                    "%s: the supported recording configuration changed, so the "
+                    "configuration the hub selected was dropped and recordings "
+                    "are refused until the hub selects one again. Turning "
+                    "recording off and on in the Home app should make it select "
+                    "one",
+                    self.display_name,
+                )
             return
         try:
             config = hksv_recording.SelectedRecordingConfiguration.decode(
@@ -1866,8 +1902,17 @@ class Camera(Accessory):
         if self._recording_stream is not None and self._recording_stream.streaming:
             return reasons.BUSY
         if self._selected_recording_config is None:
+            if not self._no_selection_logged:
+                self._no_selection_logged = True
+                logger.warning(
+                    "%s: refused a recording, the hub has not selected a "
+                    "recording configuration. Turning recording off and on in "
+                    "the Home app should make it select one",
+                    self.display_name,
+                )
             return reasons.INVALID_CONFIGURATION
         self._recording_stream = manager
+        self._recording_stream_audio = self.recording_audio_active
         return None
 
     async def _start_stream(self, objs: dict[bytes, Any], reconfigure: bool) -> None:
@@ -2188,7 +2233,13 @@ class Camera(Accessory):
     ) -> TalkbackReceiverProtocol:
         """Create the talkback audio receiver.
 
-        Override this method to provide a custom talkback receiver.
+        Override to replace the entire receive path (UDP, SRTP, RTP parse, and
+        playback), for example to hand it to an external media pipeline. The
+        returned object must implement
+        :class:`pyhap.camera_talkback.TalkbackReceiverProtocol`.
+
+        The default returns a :class:`pyhap.camera_talkback.TalkbackReceiver`
+        that calls :meth:`talkback_audio_received` for each payload.
 
         :param session_id: The session ID this audio belongs to.
         :param srtp_key_and_salt: The audio SRTP master key concatenated with the
@@ -2430,12 +2481,17 @@ class Camera(Accessory):
         """Start the HDS listener on the HAP server's listen address(es).
 
         ``run()`` calls this. Call it directly when ``run()`` is not awaited.
-        Does nothing without the recording service.
+        Does nothing without the recording service. If
+        :meth:`stop_recording_transport` is called while this still starts,
+        nothing is left listening or armed.
         """
         if self._recording_service is not None:
+            generation = self._hds_generation
             await self._ensure_hds_listener()
-            self._recording_media_running = True
-            self._arm_recording_media()
+            # A stop that came in meanwhile has closed the delegate already.
+            if generation == self._hds_generation:
+                self._recording_media_running = True
+                self._arm_recording_media()
 
     @property
     def recording_transport_port(self) -> int | None:
@@ -2653,7 +2709,7 @@ class Camera(Accessory):
 
     async def reconfigure_stream(
         self, session_info: dict[str, Any], stream_config: dict[str, Any]
-    ) -> None:
+    ) -> bool:  # ty: ignore[invalid-implicit-return]
         """Reconfigure the stream so that it uses the given ``stream_config``.
 
         :param session_info: The session object for the session that needs to

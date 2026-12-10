@@ -50,6 +50,11 @@ matter operationally:
   <pyhap.accessory_driver.AccessoryDriver.async_persist>` — call it whenever
   you changed something that should survive a restart; it is cheap to call
   often.
+* :meth:`AccessoryDriver.async_stop
+  <pyhap.accessory_driver.AccessoryDriver.async_stop>` waits for pending
+  saves to finish, so once the driver has stopped no write can hit the state
+  file anymore. Editing the file offline after ``stop`` — e.g. with
+  :func:`pyhap.client.add_client_pairing` — is therefore safe.
 
 When it is loaded
 =================
@@ -115,9 +120,34 @@ A :class:`~pyhap.camera.Camera` stores its recording settings under its AID:
 whether recording and its audio are on, the selected recording configuration
 and the camera operating mode (snapshots, HomeKit camera active). Hubs do not
 select a configuration again after a restart, so the camera restores the
-selection, unless its supported recording configuration changed. The 17.99
-values a controller writes, like the global operating mode and the motion
-zones, are kept as well. A new home resets all of it.
+selection, unless its supported recording configuration changed. Changing
+what a paired camera advertises, like its recording resolutions or prebuffer,
+therefore drops the selection: the camera logs a warning and refuses
+recordings until the hub selects a configuration again. Turning recording off
+and on in the Home app should make it select one. The 17.99 values a
+controller writes, like the global operating mode and the motion zones, are
+kept as well. A new home resets all of it.
+
+What an adaptive lighting controller keeps
+==========================================
+
+The :class:`~pyhap.adaptive_lighting.AdaptiveLightingController` stores the
+active transition schedule under its AID in the ``adaptive_lighting`` key
+every time the Home app arms or disables it, through the usual
+``driver.accessory_state``/``async_persist`` pair. On restart the consumer
+calls :meth:`AdaptiveLightingController.restore
+<pyhap.adaptive_lighting.AdaptiveLightingController.restore>` — typically
+from ``Accessory.restore_accessory_state`` — which re-arms the schedule and
+its update loop, unless the curve already ended or the stored value is
+unreadable, in which case it is discarded. See
+:ref:`api-adaptive-lighting` and the ``adaptive_lightbulb.py`` example.
+
+The controller is not thread-safe: its characteristic callbacks and its
+update timer run on the driver's event loop, so pass ``driver.loop`` as
+its ``loop`` and call ``restore()`` from accessory code that already
+runs there — ``loop.call_later`` and ``driver.async_persist`` must not
+be reached from another thread. Once :meth:`~pyhap.adaptive_lighting.AdaptiveLightingController.stop`
+has run at teardown, ``restore()`` stays a no-op.
 
 A camera with a :class:`~pyhap.camera_buffer.BufferController` also keeps what
 a hub provisioned for its clip uploads: the client key and certificate, the
