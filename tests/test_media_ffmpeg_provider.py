@@ -285,10 +285,15 @@ async def test_ffmpeg_provider_pulls_once(
     await delegate.handle_solicit_offer(second, MEDIUM, AUDIO)
     await delegate.handle_answer(first, ANSWER, [])
     await delegate.handle_answer(second, ANSWER, [])
+    redacted_404 = "rtsps://192.168.1.1:7441/<redacted> 404"
     # Wait for the start itself, not a log line: a leaked task of an earlier
     # test can log the fake's "404" line into this test's capture before the
     # process here wrote its start log.
     await wait_until(lambda: len(started(fake_ffmpeg)) == 1)
+    # Wait until the fake's "404" line is logged before ending the sessions:
+    # close() SIGTERMs ffmpeg, which can kill the fake before it writes that
+    # line (its SIGTERM handler is installed only after the writes).
+    await wait_until(lambda: redacted_404 in caplog.text)
     starts = fake_ffmpeg.parent / "starts.log"
 
     await delegate.handle_end(first)
@@ -301,7 +306,7 @@ async def test_ffmpeg_provider_pulls_once(
     assert "-b:a 24000" in line
     assert worker.senders[0].options["source"] is worker.sources[0]
     assert provider.pool.counts() == {}
-    assert "rtsps://192.168.1.1:7441/<redacted> 404" in caplog.text
+    assert redacted_404 in caplog.text
     assert "T0k3n" not in caplog.text
 
 
