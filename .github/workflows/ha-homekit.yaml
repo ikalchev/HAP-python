@@ -31,21 +31,21 @@ jobs:
 
     steps:
       - name: Check out home-assistant/core
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: home-assistant/core
           ref: ${{ inputs.ha_ref }}
           path: core
 
       - name: Check out HAP-python under test
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: ${{ inputs.hap_repo }}
           ref: ${{ inputs.hap_ref }}
           path: HAP-python
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version-file: core/.python-version
 

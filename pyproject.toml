@@ -180,3 +180,7 @@ filterwarnings = [
     # warnings with pytest.warns, which sees through this filter.
     "ignore:The legacy (setter|getter)_callback is deprecated:DeprecationWarning",
 ]
+addopts = [
+    "-n",
+    "logical",
+]

@@ -38,6 +38,8 @@ def test_suite_fails_on_unawaited_coroutine(tmp_path: pathlib.Path) -> None:
             str(REPO_ROOT / "pyproject.toml"),
             "-p",
             "no:cacheprovider",
+            "-n",
+            "0",
             "-q",
             str(test_file),
         ],
