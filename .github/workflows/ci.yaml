@@ -5,7 +5,7 @@ on:
   - pull_request
 
 jobs:
-  tests:
+  build:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -13,9 +13,9 @@ jobs:
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
 
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@v7
     - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v6
+      uses: actions/setup-python@v7
       with:
         python-version: ${{ matrix.python-version }}
     - name: Install dependencies
@@ -24,30 +24,8 @@ jobs:
         pip install tox tox-gh
     - name: Test with tox
       run: tox -- -n 8
-
-  lint-and-docs:
-    runs-on: ubuntu-latest
-
-    steps:
-    - uses: actions/checkout@v5
-    - name: ruff check
-      uses: astral-sh/ruff-action@v4.1.0
-      with:
-        args: check
-        src: pyhap tests benchmarks scripts/gen_hap_types.py
-    - name: ruff format check
-      uses: astral-sh/ruff-action@v4.1.0
-      with:
-        args: format --check
-        src: pyhap tests benchmarks scripts/gen_hap_types.py
-    - name: Set up Python
-      uses: actions/setup-python@v6
-      with:
-        python-version: 3.15
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install tox tox-gh
+    - name: Lint with tox
+      run: TOXENV=lint tox
     - name: Type check with tox
       run: TOXENV=ty tox
     - name: Docs with tox
@@ -57,11 +35,11 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@v7
     - name: Set up Python
-      uses: actions/setup-python@v6
+      uses: actions/setup-python@v7
       with:
-        python-version: 3.15
+        python-version: "3.15"
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip

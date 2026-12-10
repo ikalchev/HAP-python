@@ -320,6 +320,14 @@ def stream_camera(
 
 
 def pytest_collection_finish(session: pytest.Session) -> None:
-    """Keep the per-test gc.collect() from rescanning import-time objects."""
+    """Reduce test execution time by avoiding repeated GC scans.
+
+    Collect garbage created during test collection, then freeze the
+    remaining tracked objects so per-test gc.collect() calls don't
+    repeatedly scan long-lived objects imported during collection.
+
+    Frozen objects are never collected, so a leak in one of them that
+    only becomes garbage during a test is not reported.
+    """
     gc.collect()
     gc.freeze()
