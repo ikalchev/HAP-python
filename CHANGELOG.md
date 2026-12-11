@@ -16,7 +16,7 @@ Sections
 ### Developers
 -->
 
-## [Unreleased]
+## [6.0.0] - 2026-12-11
 
 ### Added
 - `pyhap.client`: a HAP client (controller) package speaking the real
@@ -139,6 +139,11 @@ Sections
 
 ### Changed
 
+- Regenerate the service/characteristic catalog from current Apple metadata:
+  adds the `ProximityControl` service and `ProximityControlEnabled`
+  characteristic, `ManuallyDisabled` is now `uint8` (0/1) and
+  `RecordingAudioActive` is admin-only for writes.
+  [#605](https://github.com/ikalchev/HAP-python/pull/605)
 - Add Python 3.14 and 3.15 to the supported versions (tox envs, CI matrix, and
   package classifiers).
 - Break the import cycle between the camera and its stream services:
