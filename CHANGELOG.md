@@ -41,6 +41,7 @@ Sections
   out the pairing assumptions (pair-verify only; pair the identity with
   `AccessoryDriver.pair` first) and the cross-machine steps. Covered by the
   new integration tests in `tests/integration/`.
+  [#582](https://github.com/ikalchev/HAP-python/pull/582)
 - `python -m pyhap.client` CLI for offline controller management:
   `new -f client.state` creates a persistent controller identity and prints
   the public (uuid + public key) JSON to register elsewhere; `register -f
@@ -73,6 +74,7 @@ Sections
   delegate — the wrapper of the legacy callbacks without any — answers,
   and reading the legacy callbacks of a delegate-wired object raises
   `ValueError`.
+  [#584](https://github.com/ikalchev/HAP-python/pull/584)
 - `HapStatusError` (`pyhap.errors`): a callback answers a curated HAP status
   code by raising it, so a busy or refusing accessory no longer fails with
   the generic `-70402`. A legacy callback may raise it too.
@@ -99,6 +101,7 @@ Sections
   lightbulb service disarms the schedule when a controller writes
   `ColorTemperature` itself — no legacy callback and no
   `sender_client_addr` parameter anywhere in the module.
+  [#589](https://github.com/ikalchev/HAP-python/pull/589)
 - Camera talkback receive path is extensible: override
   `Camera.create_talkback_receiver()` to return a custom
   implementation of `TalkbackReceiverProtocol` instead of the
@@ -107,6 +110,26 @@ Sections
   configuration (at least `a_codec`).
   [#564](https://github.com/ikalchev/HAP-python/pull/564)
   [#585](https://github.com/ikalchev/HAP-python/pull/585)
+- HomeKit Secure Video 17.99 camera support: camera capabilities, motion
+  zones and the global operating mode service
+  ([#532](https://github.com/ikalchev/HAP-python/pull/532)), the multi-tier
+  RTP and WebRTC stream services
+  ([#545](https://github.com/ikalchev/HAP-python/pull/545)) built on a shared
+  media core and source pool
+  ([#546](https://github.com/ikalchev/HAP-python/pull/546)), multi-tier
+  streaming sessions from that pool
+  ([#547](https://github.com/ikalchev/HAP-python/pull/547)), HKSV clip
+  recording with a prebuffer
+  ([#548](https://github.com/ikalchev/HAP-python/pull/548)), WebRTC streaming
+  for remote live view
+  ([#549](https://github.com/ikalchev/HAP-python/pull/549)), the audio
+  receiver category
+  ([#554](https://github.com/ikalchev/HAP-python/pull/554)), and trims and
+  fixes to those services
+  ([#551](https://github.com/ikalchev/HAP-python/pull/551)).
+- Adaptive Lighting transition codec and interpolator behind the
+  `TransitionControl` characteristic.
+  [#588](https://github.com/ikalchev/HAP-python/pull/588)
 
 ### Fixed
 
@@ -136,6 +159,28 @@ Sections
   talkback traffic no longer causes recurring authentication
   failures.
   [#587](https://github.com/ikalchev/HAP-python/pull/587)
+- Fix `tlv.encode` for values of 510, 765, ... bytes.
+  [#533](https://github.com/ikalchev/HAP-python/pull/533)
+- Pin the DTLS maximum protocol version to 1.2.
+- Hold requests and events while a delayed response is pending, and count the
+  data still held when the next response is delayed.
+  [#526](https://github.com/ikalchev/HAP-python/pull/526)
+  [#527](https://github.com/ikalchev/HAP-python/pull/527)
+- Harden HKSV recording: end a running recording when the hub turns recording
+  off or changes its audio, fail a recording that gets no video in time
+  instead of leaving the hub waiting, leave media from before an outage out
+  of the prebuffer, stop a cancelled recording start in the worker, do not
+  arm the recording delegate when a stop overtakes the transport start, warn
+  when a changed recording configuration drops the hub's selection, and keep
+  the media worker when the caller's loop was blocked past a request's
+  timeout.
+  [#570](https://github.com/ikalchev/HAP-python/pull/570)
+  [#571](https://github.com/ikalchev/HAP-python/pull/571)
+  [#572](https://github.com/ikalchev/HAP-python/pull/572)
+  [#573](https://github.com/ikalchev/HAP-python/pull/573)
+  [#574](https://github.com/ikalchev/HAP-python/pull/574)
+  [#575](https://github.com/ikalchev/HAP-python/pull/575)
+  [#576](https://github.com/ikalchev/HAP-python/pull/576)
 
 ### Changed
 
@@ -144,8 +189,31 @@ Sections
   characteristic, `ManuallyDisabled` is now `uint8` (0/1) and
   `RecordingAudioActive` is admin-only for writes.
   [#605](https://github.com/ikalchev/HAP-python/pull/605)
-- Add Python 3.14 and 3.15 to the supported versions (tox envs, CI matrix, and
-  package classifiers).
+- Require Python 3.11 or newer
+  ([#542](https://github.com/ikalchev/HAP-python/pull/542)), and add Python
+  3.14 and 3.15 to the supported versions (tox envs, CI matrix, and package
+  classifiers).
+- Enforce the `pr`, `pw`, `ev` and `wr` permissions
+  ([#535](https://github.com/ikalchev/HAP-python/pull/535)) and admin-only
+  characteristic access
+  ([#538](https://github.com/ikalchev/HAP-python/pull/538)).
+- Await async characteristic setters before answering the write.
+  [#537](https://github.com/ikalchev/HAP-python/pull/537)
+- Tell accessories when a connection closes, check the Setup Endpoints
+  addresses, keep the Setup Endpoints answer per connection, and format
+  stream command arguments one by one.
+  [#543](https://github.com/ikalchev/HAP-python/pull/543)
+  [#544](https://github.com/ikalchev/HAP-python/pull/544)
+- Keep `ConfiguredName`, `IsConfigured` and `DisplayOrder` writable
+  ([#565](https://github.com/ikalchev/HAP-python/pull/565)), let the
+  multi-tier service announce a configured accessory address
+  ([#577](https://github.com/ikalchev/HAP-python/pull/577)), and keep the
+  required characteristics of existing services stable in the catalog
+  ([#579](https://github.com/ikalchev/HAP-python/pull/579)).
+- Performance: 62% fewer allocations in HDS protocol encoding (one shared
+  buffer) ([#552](https://github.com/ikalchev/HAP-python/pull/552)), and 43x
+  faster talkback sender checks on IPv4/IPv6 mismatch
+  ([#529](https://github.com/ikalchev/HAP-python/pull/529)).
 - Break the import cycle between the camera and its stream services:
   `parse_setup_address` moved from `pyhap.camera` to `pyhap.util` (still
   importable from `pyhap.camera`) and `RESPONSE_TIMEOUT` moved from
@@ -188,15 +256,19 @@ Sections
   passing them to `configure_char`, warns `DeprecationWarning`. They keep
   working, wrapped into the delegate calls; move new code to the delegates.
 
-### Fixed
+### Developers
 
-- Drop the write response of a coroutine setter that answers only after its
-  connection closed. The per-connection response was kept under the closed
-  connection's address forever, where a later connection reusing the address
-  could read it, e.g. a Setup Endpoints answer with its session's SRTP keys.
-- Cancel tasks still pending on the loop before `AccessoryDriver.start`
-  closes it, so e.g. a `run_at_interval` wrapper is not destroyed pending at
-  shutdown ("Task was destroyed but it is pending!").
+- Revived the documentation and added an `AGENTS.md` and AI skills
+  ([#553](https://github.com/ikalchev/HAP-python/pull/553)), documented the
+  camera recording state, motion and persistence
+  ([#555](https://github.com/ikalchev/HAP-python/pull/555)), removed the
+  outdated Avahi/Bonjour requirement
+  ([#597](https://github.com/ikalchev/HAP-python/pull/597)), and updated the
+  changelog and camera documentation
+  ([#598](https://github.com/ikalchev/HAP-python/pull/598)).
+- Added an on-demand workflow running the Home Assistant homekit tests
+  against a HAP-python ref, and an on-demand benchmark workflow with a
+  benchmark suite for the HAP server.
 
 ### Breaking Changes
 
