@@ -1119,12 +1119,15 @@
       "minValue": 0
    },
    "ManuallyDisabled": {
-      "Format": "bool",
+      "Format": "uint8",
       "Permissions": [
          "pr",
          "ev"
       ],
-      "UUID": "00000227-0000-1000-8000-0026BB765291"
+      "UUID": "00000227-0000-1000-8000-0026BB765291",
+      "maxValue": 1,
+      "minStep": 1,
+      "minValue": 0
    },
    "Manufacturer": {
       "Format": "string",
@@ -1552,6 +1555,18 @@
       "minStep": 1,
       "minValue": 0
    },
+   "ProximityControlEnabled": {
+      "AdminOnlyAccess": [
+         "write"
+      ],
+      "Format": "bool",
+      "Permissions": [
+         "pr",
+         "pw",
+         "ev"
+      ],
+      "UUID": "00000316-0000-1000-8000-0026BB765291"
+   },
    "RTPStreamingControl": {
       "Format": "tlv8",
       "Permissions": [
@@ -1576,6 +1591,9 @@
       "UUID": "00000244-0000-1000-8000-0026BB765291"
    },
    "RecordingAudioActive": {
+      "AdminOnlyAccess": [
+         "write"
+      ],
       "Format": "uint8",
       "Permissions": [
          "pr",

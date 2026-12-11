@@ -656,6 +656,13 @@
       ],
       "UUID": "000000A2-0000-1000-8000-0026BB765291"
    },
+   "ProximityControl": {
+      "OptionalCharacteristics": [],
+      "RequiredCharacteristics": [
+         "ProximityControlEnabled"
+      ],
+      "UUID": "00000315-0000-1000-8000-0026BB765291"
+   },
    "SecuritySystem": {
       "OptionalCharacteristics": [
          "Name",
