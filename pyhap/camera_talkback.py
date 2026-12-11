@@ -29,12 +29,9 @@ import logging
 import socket
 import struct
 import threading
-from typing import cast
+from typing import Any, Protocol, cast
 
-try:
-    import pylibsrtp
-except ImportError:  # pragma: no cover - exercised via requires_talkback()
-    pylibsrtp = None
+import pylibsrtp
 
 logger = logging.getLogger(__name__)
 
@@ -42,8 +39,12 @@ RTP_HEADER_LEN = 12
 
 
 def talkback_available() -> bool:
-    """Whether the optional dependency for talkback support is installed."""
-    return pylibsrtp is not None
+    """Whether talkback is supported, always since pylibsrtp is a dependency.
+
+    Deprecated: kept for callers of the optional dependency check, it will be
+    removed in a future release.
+    """
+    return True
 
 
 @dataclass
@@ -115,11 +116,39 @@ def is_allowed_sender(addr: tuple[str, int], controller_address: str | None) -> 
     if controller_address is None:
         return True
     source = addr[0]
+    if (":" in source) ^ (":" in controller_address):
+        # Only IPv6 literals contain ":", and IPv4 never equals IPv6.
+        return False
     try:
         return ipaddress.ip_address(source) == ipaddress.ip_address(controller_address)
     except ValueError:
         # Not an IP literal (e.g. a hostname); fall back to string comparison.
         return source == controller_address
+
+
+class TalkbackReceiverProtocol(Protocol):
+    """Listens for the HomeKit camera talkback (two-way) audio of one session."""
+
+    @property
+    def local_port(self) -> int:
+        """The local port this receiver is bound to.
+
+        This is the value that must be reported in the ``AUDIO_RTP_PORT`` field
+        of the ``Accessory Address`` TLV in the ``SetupEndpoints`` response, so
+        that the controller knows where to send the talkback audio.
+        """
+
+    def start(self, audio_config: dict[str, Any]) -> None:
+        """Start listening for incoming audio.
+
+        :param audio_config: Audio configuration, as negotiated with the HAP client.
+            Implementations can only use part of these. Available key:
+
+            - a_codec - Audio codec
+        """
+
+    def stop(self) -> None:
+        """Stop listening and release the socket."""
 
 
 class TalkbackReceiver:
@@ -145,12 +174,6 @@ class TalkbackReceiver:
         is_ipv6: bool = False,
         controller_address: str | None = None,
     ) -> None:
-        if pylibsrtp is None:
-            raise RuntimeError(
-                "Talkback support requires the 'pylibsrtp' package. "
-                "Install it with: pip install HAP-python[Talkback]"
-            )
-
         policy = pylibsrtp.Policy(
             key=srtp_key_and_salt,
             ssrc_type=pylibsrtp.Policy.SSRC_ANY_INBOUND,
@@ -181,14 +204,15 @@ class TalkbackReceiver:
         """
         return cast(int, self._sock.getsockname()[1])
 
-    def start(self) -> None:
+    def start(self, audio_config: dict[str, Any]) -> None:
         """Start listening for incoming audio in a background thread."""
         self._thread.start()
 
     def stop(self) -> None:
         """Stop listening and release the socket."""
         self._stop_event.set()
-        self._thread.join(timeout=2)
+        if self._thread.ident is not None:
+            self._thread.join(timeout=2)
         self._sock.close()
 
     def _run(self) -> None:
@@ -196,10 +220,7 @@ class TalkbackReceiver:
             try:
                 data, addr = self._sock.recvfrom(2048)
             except TimeoutError:
-                # socket.timeout aliases TimeoutError from Python 3.10 on, but
-                # is an OSError subclass on 3.9, which this project supports,
-                # so catching TimeoutError here would kill the receiver thread
-                # on the first (0.5s) poll timeout on Python 3.9.
+                # The 0.5 s poll timeout, check the stop event again.
                 continue
             except OSError:
                 break
@@ -211,6 +232,14 @@ class TalkbackReceiver:
                 )
                 continue
             try:
+                if 192 <= data[1] <= 223:  # RTCP packet
+                    decrypted = self._session.unprotect_rtcp(data)
+                    logger.debug(
+                        "Received SRTCP: type=%d, length=%d",
+                        decrypted[1],
+                        len(decrypted),
+                    )
+                    continue
                 rtp_plain = self._session.unprotect(data)
                 packet = parse_rtp_packet(rtp_plain)
             except Exception:

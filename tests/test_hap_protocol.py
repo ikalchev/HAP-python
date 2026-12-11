@@ -2,18 +2,25 @@
 
 import asyncio
 import contextlib
+import errno
 import time
 from typing import Any, NoReturn, cast
 from unittest.mock import MagicMock, Mock, patch
+from uuid import uuid1
 
 from cryptography.exceptions import InvalidTag
+import pytest
 
 from pyhap import hap_handler, hap_protocol
 from pyhap.accessory import Accessory, Bridge, get_topic
 from pyhap.accessory_driver import AccessoryDriver
+from pyhap.characteristic import Characteristic
+from pyhap.connection import HAPConnectionHandle
 from pyhap.const import HAP_REPR_AID, HAP_REPR_IID, HAP_REPR_VALUE
 from pyhap.hap_crypto import HAPCrypto, hap_hkdf
 from pyhap.hap_handler import HAPResponse
+from pyhap.service import Service
+from tests.conftest import run_scheduled_jobs
 
 
 class MockTransport(asyncio.Transport):
@@ -25,6 +32,10 @@ class MockTransport(asyncio.Transport):
         self, high: int | None = None, low: int | None = None
     ) -> None:
         """Set the write buffer limits."""
+
+    def can_write_eof(self) -> bool:
+        """Return True as TCP transports can write EOF."""
+        return True
 
     def write_eof(self) -> None:
         """Write EOF to the stream."""
@@ -83,39 +94,43 @@ def test_connection_management(driver: AccessoryDriver) -> None:
     addr_info2 = ("1.2.3.5", 6)
 
     transport = MagicMock(get_extra_info=Mock(return_value=addr_info))
-    connections = {}
+    connections: dict[Any, Any] = {}
     driver.add_accessory(Accessory(driver, "TestAcc"))
-    driver.async_subscribe_client_topic(addr_info, "1.1", True)
-    driver.async_subscribe_client_topic(addr_info, "2.2", True)
-    driver.async_subscribe_client_topic(addr_info2, "1.1", True)
+
+    hap_proto = hap_protocol.HAPServerProtocol(loop, connections, driver)
+    hap_proto.connection_made(transport)
+    connection = hap_proto.connection_handle
+    assert connection is not None
+    other = HAPConnectionHandle(addr_info2, 4096)
+    driver.async_subscribe_client_topic(connection, "1.1", True)
+    driver.async_subscribe_client_topic(connection, "2.2", True)
+    driver.async_subscribe_client_topic(other, "1.1", True)
 
     assert "1.1" in driver.topics
     assert "2.2" in driver.topics
 
-    assert addr_info in driver.topics["1.1"]
-    assert addr_info in driver.topics["2.2"]
-    assert addr_info2 in driver.topics["1.1"]
+    assert connection in driver.topics["1.1"]
+    assert connection in driver.topics["2.2"]
+    assert other in driver.topics["1.1"]
 
-    hap_proto = hap_protocol.HAPServerProtocol(loop, connections, driver)
-    hap_proto.connection_made(transport)
     assert len(connections) == 1
-    assert connections[addr_info] == hap_proto
+    assert connections[connection] == hap_proto
     hap_proto.connection_lost(None)
     assert len(connections) == 0
     assert "1.1" in driver.topics
     assert "2.2" not in driver.topics
-    assert addr_info not in driver.topics["1.1"]
-    assert addr_info2 in driver.topics["1.1"]
+    assert connection not in driver.topics["1.1"]
+    assert other in driver.topics["1.1"]
 
     hap_proto.connection_made(transport)
     assert len(connections) == 1
-    assert connections[addr_info] == hap_proto
+    assert connections[hap_proto.connection_handle] == hap_proto
     hap_proto.close()
     assert len(connections) == 0
 
     hap_proto.connection_made(transport)
     assert len(connections) == 1
-    assert connections[addr_info] == hap_proto
+    assert connections[hap_proto.connection_handle] == hap_proto
     hap_proto.connection_lost(None)
     assert len(connections) == 0
 
@@ -345,10 +360,11 @@ def test_get_accessories_without_crypto(driver: AccessoryDriver) -> None:
     assert b"-70401" in writer.call_args_list[0][0][0]
 
 
-def test_get_accessories_with_crypto(driver: AccessoryDriver) -> None:
+async def test_get_accessories_with_crypto(driver: AccessoryDriver) -> None:
     """Verify an encrypt accessories request."""
-    loop = MagicMock()
+    loop = asyncio.get_running_loop()
     transport = MagicMock()
+    transport.is_closing = Mock(return_value=False)
     connections = {}
     driver.add_accessory(Accessory(driver, "TestAcc"))
 
@@ -364,15 +380,17 @@ def test_get_accessories_with_crypto(driver: AccessoryDriver) -> None:
             b"\r\n"
             b""
         )
+        await run_scheduled_jobs()
 
     hap_proto.close()
     assert b"accessories" in b"".join(writelines.call_args_list[0][0])
 
 
-def test_get_characteristics_with_crypto(driver: AccessoryDriver) -> None:
+async def test_get_characteristics_with_crypto(driver: AccessoryDriver) -> None:
     """Verify an encrypt characteristics request."""
-    loop = MagicMock()
+    loop = asyncio.get_running_loop()
     transport = MagicMock()
+    transport.is_closing = Mock(return_value=False)
     connections = {}
 
     acc = Accessory(driver, "TestAcc", aid=1)
@@ -393,12 +411,14 @@ def test_get_characteristics_with_crypto(driver: AccessoryDriver) -> None:
             b"\r\n"
             b""
         )
+        await run_scheduled_jobs()
         hap_proto.data_received(
             b"GET /characteristics?id=1.5 HTTP/1.1\r\n"
             b"Host: HASS\\032Bridge\\032YPHW\\032B223AD._hap._tcp.local\r\n"
             b"\r\n"
             b""
         )
+        await run_scheduled_jobs()
 
     hap_proto.close()
     joined0 = b"".join(writelines.call_args_list[0][0])
@@ -412,10 +432,11 @@ def test_get_characteristics_with_crypto(driver: AccessoryDriver) -> None:
     assert b"TestAcc" in joined1
 
 
-def test_set_characteristics_with_crypto(driver: AccessoryDriver) -> None:
+async def test_set_characteristics_with_crypto(driver: AccessoryDriver) -> None:
     """Verify an encrypt characteristics request."""
-    loop = MagicMock()
+    loop = asyncio.get_running_loop()
     transport = MagicMock()
+    transport.is_closing = Mock(return_value=False)
     connections = {}
 
     acc = Accessory(driver, "TestAcc", aid=1)
@@ -433,11 +454,12 @@ def test_set_characteristics_with_crypto(driver: AccessoryDriver) -> None:
         hap_proto.data_received(
             b"PUT /characteristics HTTP/1.1\r\n"
             b"Host: HASS12\\032AD1C22._hap._tcp.local\r\n"
-            b"Content-Length: 49\r\n"
+            b"Content-Length: 50\r\n"
             b"Content-Type: application/hap+json\r\n"
             b"\r\n"
-            b'{"characteristics":[{"aid":1,"iid":9,"ev":true}]}'
+            b'{"characteristics":[{"aid":1,"iid":11,"ev":true}]}'
         )
+        await run_scheduled_jobs()
 
     hap_proto.close()
     assert (
@@ -458,17 +480,18 @@ def test_crypto_failure_closes_connection(driver: AccessoryDriver) -> None:
     hap_proto.connection_made(transport)
 
     _enable_encryption(hap_proto)
-    assert connections[addr_info] == hap_proto
+    assert connections[hap_proto.connection_handle] == hap_proto
     with patch.object(hap_proto.hap_crypto, "decrypt", side_effect=InvalidTag):
         hap_proto.data_received(b"any")
 
     assert len(connections) == 0
 
 
-def test_empty_encrypted_data(driver: AccessoryDriver) -> None:
+async def test_empty_encrypted_data(driver: AccessoryDriver) -> None:
     """Verify an encrypt request when we start with an empty block."""
-    loop = MagicMock()
+    loop = asyncio.get_running_loop()
     transport = MagicMock()
+    transport.is_closing = Mock(return_value=False)
     connections = {}
 
     driver.add_accessory(Accessory(driver, "TestAcc"))
@@ -485,6 +508,7 @@ def test_empty_encrypted_data(driver: AccessoryDriver) -> None:
             b"\r\n"
             b""
         )
+        await run_scheduled_jobs()
 
     hap_proto.close()
     assert b"accessories" in b"".join(writelines.call_args_list[0][0])
@@ -536,7 +560,7 @@ async def test_camera_snapshot_connection_closed(driver: AccessoryDriver) -> Non
     # get_snapshot/async_get_snapshot are camera-only methods, not part
     # of Accessory's interface; attach them dynamically so the handler
     # dispatches to them.
-    acc.async_get_snapshot = _async_get_snapshot  # ty: ignore[unresolved-attribute]
+    acc.async_get_snapshot = _async_get_snapshot  # ty: ignore[missing-attribute]
     driver.add_accessory(acc)
 
     hap_proto = hap_protocol.HAPServerProtocol(loop, connections, driver)
@@ -606,7 +630,7 @@ async def test_camera_snapshot_works_sync(driver: AccessoryDriver) -> None:
     acc = Accessory(driver, "TestAcc")
     # Camera-only snapshot method, attached dynamically so the
     # handler dispatches to it.
-    acc.get_snapshot = _get_snapshot  # ty: ignore[unresolved-attribute]
+    acc.get_snapshot = _get_snapshot  # ty: ignore[missing-attribute]
     driver.add_accessory(acc)
 
     hap_proto = hap_protocol.HAPServerProtocol(loop, connections, driver)
@@ -646,7 +670,7 @@ async def test_camera_snapshot_works_async(driver: AccessoryDriver) -> None:
     # get_snapshot/async_get_snapshot are camera-only methods, not part
     # of Accessory's interface; attach them dynamically so the handler
     # dispatches to them.
-    acc.async_get_snapshot = _async_get_snapshot  # ty: ignore[unresolved-attribute]
+    acc.async_get_snapshot = _async_get_snapshot  # ty: ignore[missing-attribute]
     driver.add_accessory(acc)
 
     hap_proto = hap_protocol.HAPServerProtocol(loop, connections, driver)
@@ -706,8 +730,8 @@ def _delayed_snapshot_protocol(
         return b"snap%d" % number
 
     acc = Accessory(driver, "TestAcc")
-    acc.async_get_snapshot = _async_get_snapshot  # ty: ignore[unresolved-attribute]
-    acc.snapshot_calls = calls  # ty: ignore[unresolved-attribute]
+    acc.async_get_snapshot = _async_get_snapshot  # ty: ignore[missing-attribute]
+    acc.snapshot_calls = calls  # ty: ignore[missing-attribute]
     driver.add_accessory(acc)
     hap_proto = hap_protocol.HAPServerProtocol(MagicMock(), {}, driver)
     hap_proto.connection_made(transport)
@@ -726,7 +750,7 @@ async def test_request_waits_for_delayed_response(driver: AccessoryDriver) -> No
         assert writelines.call_args_list == []
         transport.close.assert_not_called()
         # The second request is not dispatched before the first is answered.
-        assert acc.snapshot_calls == [1]  # ty: ignore[unresolved-attribute]
+        assert acc.snapshot_calls == [1]  # ty: ignore[missing-attribute]
 
         release.set()
         await _await_response(hap_proto)
@@ -747,7 +771,9 @@ async def test_events_wait_for_delayed_response(driver: AccessoryDriver) -> None
     release = asyncio.Event()
     hap_proto, acc, _ = _delayed_snapshot_protocol(driver, release)
     assert acc.aid is not None
-    driver.topics[get_topic(acc.aid, 9)] = {hap_proto.peername}
+    handle = hap_proto.connection_handle
+    assert handle is not None
+    driver.topics[get_topic(acc.aid, 9)] = {handle}
 
     with patch.object(hap_proto.transport, "writelines") as writelines:
         hap_proto.data_received(SNAPSHOT_REQUEST)
@@ -847,7 +873,9 @@ async def test_events_coalesce_after_delayed_response(
     release = asyncio.Event()
     hap_proto, acc, _ = _delayed_snapshot_protocol(driver, release)
     assert acc.aid is not None
-    driver.topics[get_topic(acc.aid, 9)] = {hap_proto.peername}
+    handle = hap_proto.connection_handle
+    assert handle is not None
+    driver.topics[get_topic(acc.aid, 9)] = {handle}
 
     with patch.object(hap_proto.transport, "writelines") as writelines:
         hap_proto.data_received(SNAPSHOT_REQUEST)
@@ -897,7 +925,7 @@ async def test_camera_snapshot_timeout_async(driver: AccessoryDriver) -> None:
     # get_snapshot/async_get_snapshot are camera-only methods, not part
     # of Accessory's interface; attach them dynamically so the handler
     # dispatches to them.
-    acc.async_get_snapshot = _async_get_snapshot  # ty: ignore[unresolved-attribute]
+    acc.async_get_snapshot = _async_get_snapshot  # ty: ignore[missing-attribute]
     driver.add_accessory(acc)
 
     hap_proto = hap_protocol.HAPServerProtocol(loop, connections, driver)
@@ -923,6 +951,103 @@ async def test_camera_snapshot_timeout_async(driver: AccessoryDriver) -> None:
     assert b"-70402" in b"".join(writelines.call_args_list[0][0])
 
     hap_proto.close()
+
+
+ASYNC_PUT_REQUEST = (
+    b"PUT /characteristics HTTP/1.1\r\n"
+    b"Host: HASS12\\032AD1C22._hap._tcp.local\r\n"
+    b"Content-Length: 58\r\n"
+    b"Content-Type: application/hap+json\r\n"
+    b"\r\n"
+    b'{"characteristics":[{"aid":1,"iid":9,"value":0,"r":true}]}'
+)
+ASYNC_PUT_RESPONSE = (
+    b"HTTP/1.1 207 Multi-Status\r\n"
+    b"Content-Type: application/hap+json\r\n"
+    b"Content-Length: 60\r\n\r\n"
+    b'{"characteristics":[{"status":0,"value":1,"aid":1,"iid":9}]}'
+)
+
+
+def _async_setter_protocol(
+    driver: AccessoryDriver, setter_done: asyncio.Event
+) -> hap_protocol.HAPServerProtocol:
+    """A connection to an accessory whose char 1.9 has an async setter.
+
+    The setter waits for ``setter_done`` and answers 1 in the write response.
+    """
+    transport = MagicMock()
+    transport.is_closing = Mock(return_value=False)
+
+    async def _setter(_value: int) -> int:
+        await setter_done.wait()
+        return 1
+
+    acc = Accessory(driver, "TestAcc")
+    service = Service(uuid1(), "Test Service")
+    char = Characteristic(
+        "Value", uuid1(), {"Format": "int", "Permissions": ["pr", "pw", "wr"]}
+    )
+    char.setter_callback = _setter
+    service.add_characteristic(char)
+    acc.add_service(service)
+    driver.add_accessory(acc)
+    assert acc.iid_manager.get_iid(char) == 9
+
+    # The server's connections, as a real protocol is given them: the
+    # driver keeps a write response only of a connection it may still
+    # answer, see ``AccessoryDriver._is_open``.
+    hap_proto = hap_protocol.HAPServerProtocol(
+        MagicMock(), driver.http_server.connections, driver
+    )
+    hap_proto.connection_made(transport)
+    _enable_encryption(hap_proto)
+    return hap_proto
+
+
+async def test_set_characteristics_async_setter_write_response(
+    driver: AccessoryDriver,
+) -> None:
+    """The write response of an async setter is sent once the setter is done."""
+    setter_done = asyncio.Event()
+    hap_proto = _async_setter_protocol(driver, setter_done)
+
+    with patch.object(hap_proto.transport, "writelines") as writelines:
+        hap_proto.data_received(ASYNC_PUT_REQUEST)
+        writelines.assert_not_called()
+        setter_done.set()
+        await _await_response(hap_proto)
+
+    hap_proto.close()
+    assert b"".join(writelines.call_args_list[0][0]) == ASYNC_PUT_RESPONSE
+
+
+async def test_get_pipelined_behind_async_setter(driver: AccessoryDriver) -> None:
+    """A GET behind an async write is answered after the 207, with the new value."""
+    setter_done = asyncio.Event()
+    hap_proto = _async_setter_protocol(driver, setter_done)
+
+    with patch.object(hap_proto.transport, "writelines") as writelines:
+        hap_proto.data_received(
+            ASYNC_PUT_REQUEST
+            + b"GET /characteristics?id=1.9 HTTP/1.1\r\n"
+            + b"Host: HASS12\\032AD1C22._hap._tcp.local\r\n\r\n"
+        )
+        await asyncio.sleep(0)
+        writelines.assert_not_called()
+        setter_done.set()
+        await _await_response(hap_proto)
+        await run_scheduled_jobs()
+
+    hap_proto.close()
+    assert writelines.call_count == 2
+    assert b"".join(writelines.call_args_list[0][0]) == ASYNC_PUT_RESPONSE
+    assert b"".join(writelines.call_args_list[1][0]) == (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Content-Type: application/hap+json\r\n"
+        b"Content-Length: 49\r\n\r\n"
+        b'{"characteristics":[{"aid":1,"iid":9,"value":1}]}'
+    )
 
 
 def test_upgrade_to_encrypted(driver: AccessoryDriver) -> None:
@@ -1004,13 +1129,87 @@ def test_close_keeps_newer_connection_with_same_peername(
     new_proto = hap_protocol.HAPServerProtocol(loop, connections, driver)
     new_proto.connection_made(transport)
     _pair_verify(new_proto, b"newkey")
-    assert connections[old_proto.peername] is new_proto
+    # The newer connection has its own handle, even on a reused address.
+    assert connections[new_proto.connection_handle] is new_proto
 
     old_proto.close()
 
-    assert connections[new_proto.peername] is new_proto
+    assert connections[new_proto.connection_handle] is new_proto
+    assert old_proto.connection_handle not in connections
     assert old_proto.derive_key(b"salt", b"info") is None
     assert new_proto.derive_key(b"salt", b"info") is not None
+
+
+class RaisingEOFTransport(MockTransport):
+    """A transport whose write_eof fails, e.g. as the peer already half-closed."""
+
+    def __init__(self, error: Exception) -> None:
+        """Create the transport."""
+        super().__init__()
+        self.error = error
+        self.write_eof_calls = 0
+        self.close_calls = 0
+
+    def write_eof(self) -> None:
+        """Fail like a socket that was already shut down by the peer."""
+        self.write_eof_calls += 1
+        raise self.error
+
+    def close(self) -> None:
+        """Close the stream."""
+        self.close_calls += 1
+        super().close()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError(errno.ENOTCONN, "Socket not connected"),
+        OSError(errno.EPIPE, "Broken pipe"),
+        RuntimeError("Cannot call write() after write_eof()"),
+    ],
+)
+def test_close_when_write_eof_fails(driver: AccessoryDriver, error: Exception) -> None:
+    """Test close still closes the transport when write_eof raises."""
+    connections: dict[Any, Any] = {}
+    driver.add_accessory(Accessory(driver, "TestAcc"))
+    transport = RaisingEOFTransport(error)
+    hap_proto = hap_protocol.HAPServerProtocol(MagicMock(), connections, driver)
+    hap_proto.connection_made(transport)
+
+    hap_proto.close()
+
+    assert transport.write_eof_calls == 1
+    assert transport.close_calls == 1
+    assert transport.is_closing() is True
+
+
+def test_close_skips_write_eof_when_unsupported(driver: AccessoryDriver) -> None:
+    """Test close does not call write_eof when the transport cannot."""
+    driver.add_accessory(Accessory(driver, "TestAcc"))
+    transport = RaisingEOFTransport(OSError(errno.ENOTCONN, "Socket not connected"))
+    hap_proto = hap_protocol.HAPServerProtocol(MagicMock(), {}, driver)
+    hap_proto.connection_made(transport)
+
+    with patch.object(transport, "can_write_eof", return_value=False):
+        hap_proto.close()
+
+    assert transport.write_eof_calls == 0
+    assert transport.close_calls == 1
+
+
+def test_close_when_transport_already_closing(driver: AccessoryDriver) -> None:
+    """Test close does not write EOF to a transport that is already closing."""
+    driver.add_accessory(Accessory(driver, "TestAcc"))
+    transport = RaisingEOFTransport(OSError(errno.ENOTCONN, "Socket not connected"))
+    hap_proto = hap_protocol.HAPServerProtocol(MagicMock(), {}, driver)
+    hap_proto.connection_made(transport)
+    transport.close()
+
+    hap_proto.close()
+
+    assert transport.write_eof_calls == 0
+    assert transport.close_calls == 1
 
 
 async def test_pairing_changed(driver: AccessoryDriver) -> None:
@@ -1070,7 +1269,7 @@ async def test_camera_snapshot_throws_an_exception(driver: AccessoryDriver) -> N
     # get_snapshot/async_get_snapshot are camera-only methods, not part
     # of Accessory's interface; attach them dynamically so the handler
     # dispatches to them.
-    acc.async_get_snapshot = _async_get_snapshot  # ty: ignore[unresolved-attribute]
+    acc.async_get_snapshot = _async_get_snapshot  # ty: ignore[missing-attribute]
     driver.add_accessory(acc)
 
     hap_proto = hap_protocol.HAPServerProtocol(loop, connections, driver)
@@ -1104,12 +1303,12 @@ async def test_camera_snapshot_times_out(driver: AccessoryDriver) -> None:
     connections = {}
 
     def _get_snapshot(*_: Any) -> NoReturn:
-        raise asyncio.TimeoutError("timeout")
+        raise TimeoutError("timeout")
 
     acc = Accessory(driver, "TestAcc")
     # Camera-only snapshot method, attached dynamically so the
     # handler dispatches to it.
-    acc.get_snapshot = _get_snapshot  # ty: ignore[unresolved-attribute]
+    acc.get_snapshot = _get_snapshot  # ty: ignore[missing-attribute]
     driver.add_accessory(acc)
 
     hap_proto = hap_protocol.HAPServerProtocol(loop, connections, driver)
@@ -1221,9 +1420,9 @@ async def test_does_not_timeout(driver: AccessoryDriver) -> None:
         assert hap_proto_close.called is False
 
 
-def test_explicit_close(driver: AccessoryDriver) -> None:
+async def test_explicit_close(driver: AccessoryDriver) -> None:
     """Test an explicit connection close."""
-    loop = MagicMock()
+    loop = asyncio.get_running_loop()
 
     transport = MockTransport()
     connections = {}
@@ -1249,6 +1448,7 @@ def test_explicit_close(driver: AccessoryDriver) -> None:
             b"\r\n"
             b""
         )
+        await run_scheduled_jobs()
         hap_proto.data_received(
             b"GET /characteristics?id=1.5 HTTP/1.1\r\n"
             b"Connection: close\r\n"
@@ -1256,6 +1456,7 @@ def test_explicit_close(driver: AccessoryDriver) -> None:
             b"\r\n"
             b""
         )
+        await run_scheduled_jobs()
 
     join0 = b"".join(writelines.call_args_list[0][0])
     assert b"Content-Length:" in join0

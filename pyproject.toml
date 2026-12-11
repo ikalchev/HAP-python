@@ -8,27 +8,28 @@ license = "Apache-2.0"
 description = "HomeKit Accessory Protocol implementation in python"
 readme = "README.md"
 authors = [{ name = "Ivan Kalchev" }]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "Intended Audience :: End Users/Desktop",
     "Natural Language :: English",
     "Operating System :: OS Independent",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Home Automation",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = [
-    "async_timeout;python_version<'3.11'",
     "cryptography",
     "chacha20poly1305-reuseable",
     "orjson>=3.7.2",
     "zeroconf>=0.36.2",
     "h11",
+    "pylibsrtp>=0.10",
 ]
 dynamic = ["version"]
 
@@ -37,8 +38,11 @@ QRCode = [
     "base36",
     "pyqrcode",
 ]
-Talkback = [
-    "pylibsrtp",
+# Kept for existing installs: two-way audio needs nothing extra.
+Talkback = []
+WebRTC = [
+    "ifaddr>=0.2",
+    "pyOpenSSL>=24.3",
 ]
 bench = [
     "psutil",
@@ -61,7 +65,7 @@ version = { attr = "pyhap.const.__version__" }
 
 [tool.ruff]
 line-length = 88
-target-version = "py310"
+target-version = "py311"
 # Directories previously excluded from black.
 exclude = ["generated"]
 
@@ -80,6 +84,8 @@ select = [
     "BLE", # flake8-blind-except: broad excepts must opt out per use
     "UP", # pyupgrade
     "ANN", # flake8-annotations
+    "E721", # type-comparison: use isinstance(x, T) instead of type(x) == T
+    "RUF006", # asyncio-dangling-task: keep a reference to create_task/ensure_future results
 ]
 ignore = [
     "ANN401", # Any is sometimes the honest type; prefer precise types
@@ -134,17 +140,18 @@ known-first-party = [
 dynamic-function-decorator-return = "error"
 missing-type-argument = "error"
 possibly-unresolved-reference = "warn"
-unsound-return-statement = "error"
+unsound-return = "error"
 
 [tool.ty.src]
 include = [
     "pyhap",
     "tests",
     "benchmarks",
+    "scripts",
 ]
 
 [tool.ty.environment]
-python-version = "3.10"
+python-version = "3.11"
 
 [tool.pytest.ini_options]
 testpaths = [
@@ -155,3 +162,25 @@ norecursedirs = [
     "testing_config",
 ]
 asyncio_mode = "auto"
+# Catch awaitables that are never awaited: an un-awaited coroutine raises
+# RuntimeWarning("coroutine ... was never awaited") when it is finalized;
+# the error filter turns that into an exception inside the coroutine's
+# __del__, which surfaces as an unraisable "Exception ignored while
+# finalizing coroutine ..." (pytest.PytestUnraisableExceptionWarning) and is
+# promoted to a test failure by the second entry.
+#
+# Pending tasks destroyed at
+# loop shutdown ("Task was destroyed but it is pending!") only log on the
+# asyncio logger and are caught by the guard fixture in tests/conftest.py.
+filterwarnings = [
+    "error::RuntimeWarning",
+    "error:Exception ignored.*coroutine:pytest.PytestUnraisableExceptionWarning",
+    # The legacy-semantics tests are the compatibility contract; they
+    # intentionally use the deprecated callbacks. Dedicated tests assert the
+    # warnings with pytest.warns, which sees through this filter.
+    "ignore:The legacy (setter|getter)_callback is deprecated:DeprecationWarning",
+]
+addopts = [
+    "-n",
+    "logical",
+]

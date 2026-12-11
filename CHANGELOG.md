@@ -16,6 +16,288 @@ Sections
 ### Developers
 -->
 
+## [6.0.0] - 2026-12-11
+
+### Added
+- `pyhap.client`: a HAP client (controller) package speaking the real
+  protocol - pair-verify, encrypted transport, characteristic reads/writes,
+  event subscriptions and `EVENT` push frames. Moved out of
+  `benchmarks/client.py` (now `pyhap.client.HAPClient`) and extended with
+  batch reads/writes, unsubscribe, raw event access and
+  `ClientIdentity.save`/`load` for persisting the controller identity (UUID
+  + private key, written atomically with 0600 permissions), plus the
+  `HAPClient.new_persistent(filepath=...)` convenience that loads the
+  identity from a file or creates and backs it up there. The accessory LTPK
+  is optional: pass it once (raw bytes via `accessory_ltpk=`, or read from
+  the accessory's state file via `accessory_state=` /
+  `load_accessory_ltpk`) to pin it in the file (trust on first use; a
+  conflicting pinned LTPK raises `ValueError` — migrating to another
+  accessory means editing the client file), or
+  omit it for an encrypted but unauthenticated session. Also
+  `add_client_pairing(state_file, identity)` registers a client identity in
+  the accessory's `accessory.state` offline (atomic write, no driver
+  needed), for running the client on a different machine than the
+  accessory. The API docs spell
+  out the pairing assumptions (pair-verify only; pair the identity with
+  `AccessoryDriver.pair` first) and the cross-machine steps. Covered by the
+  new integration tests in `tests/integration/`.
+  [#582](https://github.com/ikalchev/HAP-python/pull/582)
+- `python -m pyhap.client` CLI for offline controller management:
+  `new -f client.state` creates a persistent controller identity and prints
+  the public (uuid + public key) JSON to register elsewhere; `register -f
+  client.json -a accessory.state` adds the pairing to the accessory's state
+  file without a running driver; `list -a accessory.state` prints
+  `<uuid>: <permissions>`; `deregister -a accessory.state <uuid> [--yes]`
+  removes a pairing (guarded, since removing the last admin wipes all
+  pairings). Also `load_accessory_state`/`save_accessory_state`/
+  `remove_client_pairing` in `pyhap.client` for the programmatic equivalent.
+- Test tooling that fails on awaitables that are never awaited: pytest now
+  promotes `RuntimeWarning` ("coroutine ... was never awaited", surfacing as
+  `PytestUnraisableExceptionWarning` under the error filter) to test
+  failures via `filterwarnings` in `pyproject.toml`, a guard fixture in
+  `tests/conftest.py` fails any test during which asyncio logs "Task was
+  destroyed but it is pending!", and ruff's `RUF006` flags
+  `create_task`/`ensure_future` results that are not kept. Together with the
+  `_noop()` side effect of the `async_zeroconf` mock, this makes the existing
+  start/stop tests fail if the driver ever stops awaiting the broadcast
+  awaitables zeroconf returns (the
+  [#580](https://github.com/ikalchev/HAP-python/pull/580) bug class).
+  `tests/test_asyncio_guards.py` guards the `filterwarnings` config itself.
+- Characteristic and service delegates (`pyhap.delegates`) with request
+  contexts (`pyhap.context`): the reads, writes and event subscriptions of a
+  characteristic dispatch to a delegate — every call an awaited coroutine
+  function under a request deadline, with a frozen context carrying the
+  controller's connection, identity and privileges. A service delegate is
+  the pre-check of the grouped writes of its service: it may refuse them by
+  raising `HapStatusError`, which restores the previous values and notifies
+  nobody. `delegate` is never `None`: without an assigned one the default
+  delegate — the wrapper of the legacy callbacks without any — answers,
+  and reading the legacy callbacks of a delegate-wired object raises
+  `ValueError`.
+  [#584](https://github.com/ikalchev/HAP-python/pull/584)
+- `HapStatusError` (`pyhap.errors`): a callback answers a curated HAP status
+  code by raising it, so a busy or refusing accessory no longer fails with
+  the generic `-70402`. A legacy callback may raise it too.
+  [#75](https://github.com/ikalchev/HAP-python/issues/75)
+- Async getters: `GET /characteristics` and `GET /accessories` await the
+  `on_get` of every readable characteristic under the request deadline — a
+  legacy getter wrapped into the delegate — so a getter may do IO. A getter
+  that fails or misses the deadline answers per characteristic
+  (`-70402` / `-70408`).
+- Connection lifecycle hooks on `Accessory`: `client_connected` and
+  `client_verified`, async and isolated like the existing
+  `client_disconnected`.
+- A stable per-connection identity (`HAPConnectionHandle`,
+  `pyhap.connection`), which camera streaming sessions are keyed by: a new
+  connection reusing a closed one's address can no longer control its
+  sessions.
+- `accessories/busy_lock.py`, an example accessory that refuses a lock with
+  `RESOURCE_BUSY` instead of answering a silent failure.
+- `accessories/delegate_lightbulb.py`, an example accessory built on
+  delegates, contexts and `HapStatusError`.
+- `pyhap.adaptive_lighting.AdaptiveLightingController` is wired with
+  delegates like the rest of pyhap: a `CharacteristicDelegate` serves the
+  `TransitionControl` reads and writes, and a `ServiceDelegate` gate of the
+  lightbulb service disarms the schedule when a controller writes
+  `ColorTemperature` itself — no legacy callback and no
+  `sender_client_addr` parameter anywhere in the module.
+  [#589](https://github.com/ikalchev/HAP-python/pull/589)
+- Camera talkback receive path is extensible: override
+  `Camera.create_talkback_receiver()` to return a custom
+  implementation of `TalkbackReceiverProtocol` instead of the
+  built-in `TalkbackReceiver`. The receiver is started only after
+  the stream starts successfully and is given the negotiated audio
+  configuration (at least `a_codec`).
+  [#564](https://github.com/ikalchev/HAP-python/pull/564)
+  [#585](https://github.com/ikalchev/HAP-python/pull/585)
+- HomeKit Secure Video 17.99 camera support: camera capabilities, motion
+  zones and the global operating mode service
+  ([#532](https://github.com/ikalchev/HAP-python/pull/532)), the multi-tier
+  RTP and WebRTC stream services
+  ([#545](https://github.com/ikalchev/HAP-python/pull/545)) built on a shared
+  media core and source pool
+  ([#546](https://github.com/ikalchev/HAP-python/pull/546)), multi-tier
+  streaming sessions from that pool
+  ([#547](https://github.com/ikalchev/HAP-python/pull/547)), HKSV clip
+  recording with a prebuffer
+  ([#548](https://github.com/ikalchev/HAP-python/pull/548)), WebRTC streaming
+  for remote live view
+  ([#549](https://github.com/ikalchev/HAP-python/pull/549)), the audio
+  receiver category
+  ([#554](https://github.com/ikalchev/HAP-python/pull/554)), and trims and
+  fixes to those services
+  ([#551](https://github.com/ikalchev/HAP-python/pull/551)).
+- Adaptive Lighting transition codec and interpolator behind the
+  `TransitionControl` characteristic.
+  [#588](https://github.com/ikalchev/HAP-python/pull/588)
+
+### Fixed
+
+- `HAPServerProtocol.close` no longer raises when `write_eof()` fails on an
+  already disconnected socket, so `HAPServer.async_stop` always closes the
+  listening server ([#591](https://github.com/ikalchev/HAP-python/issues/591)).
+- Drop the write response of a coroutine setter that answers only after its
+  connection closed. The per-connection response was kept under the closed
+  connection's address forever, where a later connection reusing the address
+  could read it, e.g. a Setup Endpoints answer with its session's SRTP keys.
+- Cancel tasks still pending on the loop before `AccessoryDriver.start`
+  closes it, so e.g. a `run_at_interval` wrapper is not destroyed pending at
+  shutdown ("Task was destroyed but it is pending!").
+- Stop full test-suite runs on macOS from producing `Python-*.ips` crash
+  reports ([#558](https://github.com/ikalchev/HAP-python/issues/558)).
+- Await the mDNS broadcast tasks returned by zeroconf's
+  `async_register_service`, `async_unregister_service`, and
+  `async_update_service`. Shutdown no longer leaves a pending
+  `_async_broadcast_service` task ("Task was destroyed but it is
+  pending!"), and after a server restart HomeKit clients more
+  reliably observe the disconnect and reconnect.
+  [#580](https://github.com/ikalchev/HAP-python/pull/580)
+- Show pairing information again when the last client is unpaired.
+  [#586](https://github.com/ikalchev/HAP-python/pull/586)
+- Handle SRTCP packets in the talkback receiver (use
+  `unprotect_rtcp` for RTCP-range packet types) so mixed RTP/RTCP
+  talkback traffic no longer causes recurring authentication
+  failures.
+  [#587](https://github.com/ikalchev/HAP-python/pull/587)
+- Fix `tlv.encode` for values of 510, 765, ... bytes.
+  [#533](https://github.com/ikalchev/HAP-python/pull/533)
+- Pin the DTLS maximum protocol version to 1.2.
+- Hold requests and events while a delayed response is pending, and count the
+  data still held when the next response is delayed.
+  [#526](https://github.com/ikalchev/HAP-python/pull/526)
+  [#527](https://github.com/ikalchev/HAP-python/pull/527)
+- Harden HKSV recording: end a running recording when the hub turns recording
+  off or changes its audio, fail a recording that gets no video in time
+  instead of leaving the hub waiting, leave media from before an outage out
+  of the prebuffer, stop a cancelled recording start in the worker, do not
+  arm the recording delegate when a stop overtakes the transport start, warn
+  when a changed recording configuration drops the hub's selection, and keep
+  the media worker when the caller's loop was blocked past a request's
+  timeout.
+  [#570](https://github.com/ikalchev/HAP-python/pull/570)
+  [#571](https://github.com/ikalchev/HAP-python/pull/571)
+  [#572](https://github.com/ikalchev/HAP-python/pull/572)
+  [#573](https://github.com/ikalchev/HAP-python/pull/573)
+  [#574](https://github.com/ikalchev/HAP-python/pull/574)
+  [#575](https://github.com/ikalchev/HAP-python/pull/575)
+  [#576](https://github.com/ikalchev/HAP-python/pull/576)
+
+### Changed
+
+- Regenerate the service/characteristic catalog from current Apple metadata:
+  adds the `ProximityControl` service and `ProximityControlEnabled`
+  characteristic, `ManuallyDisabled` is now `uint8` (0/1) and
+  `RecordingAudioActive` is admin-only for writes.
+  [#605](https://github.com/ikalchev/HAP-python/pull/605)
+- Require Python 3.11 or newer
+  ([#542](https://github.com/ikalchev/HAP-python/pull/542)), and add Python
+  3.14 and 3.15 to the supported versions (tox envs, CI matrix, and package
+  classifiers).
+- Enforce the `pr`, `pw`, `ev` and `wr` permissions
+  ([#535](https://github.com/ikalchev/HAP-python/pull/535)) and admin-only
+  characteristic access
+  ([#538](https://github.com/ikalchev/HAP-python/pull/538)).
+- Await async characteristic setters before answering the write.
+  [#537](https://github.com/ikalchev/HAP-python/pull/537)
+- Tell accessories when a connection closes, check the Setup Endpoints
+  addresses, keep the Setup Endpoints answer per connection, and format
+  stream command arguments one by one.
+  [#543](https://github.com/ikalchev/HAP-python/pull/543)
+  [#544](https://github.com/ikalchev/HAP-python/pull/544)
+- Keep `ConfiguredName`, `IsConfigured` and `DisplayOrder` writable
+  ([#565](https://github.com/ikalchev/HAP-python/pull/565)), let the
+  multi-tier service announce a configured accessory address
+  ([#577](https://github.com/ikalchev/HAP-python/pull/577)), and keep the
+  required characteristics of existing services stable in the catalog
+  ([#579](https://github.com/ikalchev/HAP-python/pull/579)).
+- Performance: 62% fewer allocations in HDS protocol encoding (one shared
+  buffer) ([#552](https://github.com/ikalchev/HAP-python/pull/552)), and 43x
+  faster talkback sender checks on IPv4/IPv6 mismatch
+  ([#529](https://github.com/ikalchev/HAP-python/pull/529)).
+- Break the import cycle between the camera and its stream services:
+  `parse_setup_address` moved from `pyhap.camera` to `pyhap.util` (still
+  importable from `pyhap.camera`) and `RESPONSE_TIMEOUT` moved from
+  `pyhap.hap_handler` to `pyhap.const` (still importable from
+  `pyhap.hap_handler`). `pyhap.camera` now imports the multi-tier and WebRTC
+  stream services at the top, which makes the cycle gone instead of hidden in
+  a deferred import.
+- Speed up test execution by enabling parallel test runs with pytest-xdist
+  and reducing garbage-collection overhead.
+  [#601](https://github.com/ikalchev/HAP-python/pull/601)
+- A failing getter answers its own status per characteristic instead of
+  failing the whole `/accessories` response.
+- One dispatch pipeline for every write and read: the legacy callbacks run
+  wrapped inside the delegate calls, so a characteristic without a delegate
+  and one with one take the same path — the values are stored, the written
+  services' pre-checks run first (a legacy grouped setter of a service or an
+  accessory among them), then each written characteristic's `on_set`, and
+  a refused or failed write is restored and notifies nobody. An explicit
+  `null` write answers `-70410`, like before, without reaching a callback.
+- A camera delegate hook gets at most `hook_timeout` seconds, or as long as
+  the request has left: whichever ends first, the answer still fits in the
+  request.
+- The camera stack (stream management, recording, operating mode, multi-tier
+  and WebRTC) dispatches through delegates and contexts internally; the
+  author-facing camera methods keep their signatures.
+- The driver's per-controller state is keyed by the connection, not by its
+  address: event subscriptions, prepared timed writes, write responses and
+  the server's connections, all by `HAPConnectionHandle`. Nothing of a
+  closed connection reaches a later one that reuses its address, and a
+  write response that arrives only after its connection closed is dropped
+  instead of kept. A direct call (`driver.set_characteristics` and
+  friends) without a connection acts as a virtual connection of its
+  client address, so its prepared writes and read-backs pair up across
+  calls as before.
+
+### Deprecated
+
+- The legacy callbacks: assigning `setter_callback` or `getter_callback` on
+  a characteristic, `setter_callback` on a service or an accessory, or
+  passing them to `configure_char`, warns `DeprecationWarning`. They keep
+  working, wrapped into the delegate calls; move new code to the delegates.
+
+### Developers
+
+- Revived the documentation and added an `AGENTS.md` and AI skills
+  ([#553](https://github.com/ikalchev/HAP-python/pull/553)), documented the
+  camera recording state, motion and persistence
+  ([#555](https://github.com/ikalchev/HAP-python/pull/555)), removed the
+  outdated Avahi/Bonjour requirement
+  ([#597](https://github.com/ikalchev/HAP-python/pull/597)), and updated the
+  changelog and camera documentation
+  ([#598](https://github.com/ikalchev/HAP-python/pull/598)).
+- Added an on-demand workflow running the Home Assistant homekit tests
+  against a HAP-python ref, and an on-demand benchmark workflow with a
+  benchmark suite for the HAP server.
+
+### Breaking Changes
+
+- Direct calls answer at once, optimistically: `driver.set_characteristics`
+  answers a plain success and runs the setters as a job, and
+  `driver.get_characteristics` / `driver.get_accessories` answer the stored
+  values and run the reads as a job — a write response or a getter's fresh
+  value is no longer part of the synchronous answer. The HAP representation
+  (`to_HAP`) answers the stored value; a fresh answer comes from the read
+  path.
+- A legacy grouped setter — `Service.setter_callback` or
+  `Accessory.setter_callback` — runs *before* the per-characteristic
+  setters, as the pre-check of its service or accessory, and its
+  `HapStatusError` now refuses the writes (restores the values, notifies
+  nobody) instead of answering a status after they were applied.
+- The notify chain takes the writing connection, not its address: the
+  third parameter of `Accessory.publish` and `Camera.publish` and the
+  second of `Characteristic.client_update_value`,
+  `Characteristic.client_update_finished` and `Characteristic.notify`
+  is a `HAPConnectionHandle` (or `None`), so a controller is not sent its
+  own write back even while another connection reuses its address.
+  `AccessoryDriver.derive_session_key` takes the connection instead of its
+  address (`AccessoryDriver.prepare` and the other direct-call entry points
+  keep their signatures, taking an optional `connection`).
+- A legacy setter is always called with the value alone: the
+  `(value, sender_client_addr)` two-argument form, detected by parameter
+  name, is gone. What a callback needs to know about the writer arrives
+  through a delegate's context instead.
+
 ## [5.2.0] - 2026-11-07
 
 - Harden the pairing flow: validate TLV records, reject SRP A values divisible

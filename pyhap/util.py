@@ -3,20 +3,15 @@ import base64
 from collections.abc import Awaitable, Callable
 import functools
 import inspect
+import ipaddress
 import random
 import socket
-import sys
 from typing import Any, cast
 from uuid import UUID
 
 import orjson
 
 from .const import BASE_UUID
-
-if sys.version_info >= (3, 11):
-    from asyncio import timeout as async_timeout
-else:
-    from async_timeout import timeout as async_timeout
 
 ALPHANUM = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 HEX_DIGITS = "0123456789ABCDEF"
@@ -134,6 +129,29 @@ def byte_bool(boolv: Any) -> bytes:
     return b"\x01" if boolv else b"\x00"
 
 
+def parse_setup_address(
+    value: bytes, is_ipv6: bool
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """Return the controller address of a Setup Endpoints write.
+
+    The address must be an IP address of the announced version, without an
+    IPv6 scope ID. ``str()`` gives its canonical form, e.g. ``fd00::1`` for
+    ``FD00:0::1``.
+
+    :raises ValueError: If the address is anything else.
+    """
+    try:
+        address = value.decode("utf-8")
+        parsed = ipaddress.ip_address(address)
+    except ValueError as ex:
+        raise ValueError(f"invalid address {value!r}") from ex
+    if isinstance(parsed, ipaddress.IPv6Address) and parsed.scope_id is not None:
+        raise ValueError(f"address {address!r} has a scope ID")
+    if parsed.version != (6 if is_ipv6 else 4):
+        raise ValueError(f"address {address!r} does not match its IP version")
+    return parsed
+
+
 async def event_wait(event: asyncio.Event, timeout: float) -> bool:
     """Wait for the given event to be set or for the timeout to expire.
 
@@ -147,9 +165,9 @@ async def event_wait(event: asyncio.Event, timeout: float) -> bool:
     :rtype: bool
     """
     try:
-        async with async_timeout(timeout):
+        async with asyncio.timeout(timeout):
             await event.wait()
-    except asyncio.TimeoutError:
+    except TimeoutError:
         pass
     return event.is_set()
 

@@ -4,6 +4,7 @@ import asyncio
 from io import StringIO
 from typing import Any
 from unittest.mock import AsyncMock, patch
+import warnings
 
 import pytest
 
@@ -11,6 +12,7 @@ from pyhap import accessory
 from pyhap.accessory import Accessory, Bridge
 from pyhap.accessory_driver import AccessoryDriver
 from pyhap.const import (
+    CATEGORY_AUDIO_RECEIVER,
     CATEGORY_CAMERA,
     CATEGORY_TARGET_CONTROLLER,
     CATEGORY_TELEVISION,
@@ -45,6 +47,28 @@ class TestAccessory(Accessory):
 
 def test_acc_init(mock_driver: Any) -> None:
     Accessory(mock_driver, "Test Accessory")
+
+
+def test_legacy_setter_warns_deprecated(mock_driver: Any) -> None:
+    """Assigning a legacy grouped setter announces its deprecation."""
+    acc = Accessory(mock_driver, "Test Accessory")
+    assert acc.setter_callback is None
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        acc.setter_callback = lambda values: None  # noqa: E731
+    (warning,) = caught
+    assert warning.category is DeprecationWarning
+    assert "legacy setter_callback is deprecated" in str(warning.message)
+    # The warning names the assigning code, not the library.
+    assert warning.filename == __file__
+
+    assert acc.setter_callback is not None
+
+    # Removing stays silent.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        acc.setter_callback = None
 
 
 def test_acc_with_custom_iid_manager(mock_driver: Any) -> None:
@@ -201,6 +225,13 @@ def test_xhm_uri(mock_driver: Any) -> None:
     )
     mock_driver.state.setup_id = "BBBB"
     assert acc_1.xhm_uri() == "X-HM://00VPU8UEKBBBB"
+
+    acc_1.category = CATEGORY_AUDIO_RECEIVER
+    mock_driver.state = State(
+        address="1.2.3.4", mac="AA::BB::CC::DD::EE", pincode=b"323-23-1212", port=44
+    )
+    mock_driver.state.setup_id = "BBBB"
+    assert acc_1.xhm_uri() == "X-HM://00XOVCWDOBBBB"
 
 
 def test_set_info_service(mock_driver: Any) -> None:

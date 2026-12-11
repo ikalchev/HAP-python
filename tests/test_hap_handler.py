@@ -1,10 +1,11 @@
 """Tests for the HAPServerHandler."""
 
+import asyncio
 import json
 from typing import Any, NoReturn
 from unittest.mock import patch
 from urllib.parse import urlparse
-from uuid import UUID
+from uuid import UUID, uuid1
 
 from chacha20poly1305_reuseable import ChaCha20Poly1305Reusable as ChaCha20Poly1305
 from cryptography.hazmat.primitives import serialization
@@ -18,8 +19,17 @@ from pyhap.accessory_driver import (
     MAX_FAILED_PAIRING_ATTEMPTS,
     AccessoryDriver,
 )
-from pyhap.characteristic import CharacteristicError
+from pyhap.characteristic import (
+    HAP_FORMAT_INT,
+    PROP_FORMAT,
+    PROP_PERMISSIONS,
+    Characteristic,
+    CharacteristicError,
+)
 from pyhap.const import HAP_PERMISSIONS, HAP_SERVER_STATUS
+from pyhap.context import CharReadContext
+from pyhap.delegates import CharacteristicDelegate
+from pyhap.service import Service
 
 CLIENT_UUID = UUID("7d0d1ee9-46fe-4a56-a115-69df3f6860c1")
 CLIENT_UUID_BYTES = str(CLIENT_UUID).upper().encode("utf-8")
@@ -689,7 +699,7 @@ def test_handle_set_handle_set_characteristics_unencrypted(
     assert response.status_code == 401
 
 
-def test_handle_set_handle_set_characteristics_encrypted(
+async def test_handle_set_handle_set_characteristics_encrypted(
     driver: AccessoryDriver,
 ) -> None:
     """Verify an encrypted set_characteristics."""
@@ -706,12 +716,14 @@ def test_handle_set_handle_set_characteristics_encrypted(
     handler.response = response
     handler.request_body = b'{"characteristics":[{"aid":1,"iid":10,"ev":true}]}'
     handler.handle_set_characteristics()
+    assert response.task is not None
+    await response.task
 
     assert response.status_code == 204
     assert response.body == b""
 
 
-def test_handle_set_handle_set_characteristics_encrypted_pid_missing_prepare(
+async def test_handle_set_handle_set_characteristics_encrypted_pid_missing_prepare(
     driver: AccessoryDriver,
 ) -> None:
     """Verify an encrypted set_characteristics with a missing prepare."""
@@ -727,15 +739,17 @@ def test_handle_set_handle_set_characteristics_encrypted_pid_missing_prepare(
     response = hap_handler.HAPResponse()
     handler.response = response
     handler.request_body = (
-        b'{"pid":123,"characteristics":[{"aid":1,"iid":9,"ev":true}]}'
+        b'{"pid":123,"characteristics":[{"aid":1,"iid":11,"ev":true}]}'
     )
     handler.handle_set_characteristics()
+    assert response.task is not None
+    await response.task
 
     assert response.status_code == 207
     assert b"-70410" in response.body
 
 
-def test_handle_set_handle_set_characteristics_encrypted_with_prepare(
+async def test_handle_set_handle_set_characteristics_encrypted_with_prepare(
     driver: AccessoryDriver,
 ) -> None:
     """Verify an encrypted set_characteristics with a prepare."""
@@ -759,15 +773,17 @@ def test_handle_set_handle_set_characteristics_encrypted_with_prepare(
     response = hap_handler.HAPResponse()
     handler.response = response
     handler.request_body = (
-        b'{"pid":123,"characteristics":[{"aid":1,"iid":9,"ev":true}]}'
+        b'{"pid":123,"characteristics":[{"aid":1,"iid":11,"ev":true}]}'
     )
     handler.handle_set_characteristics()
+    assert response.task is not None
+    await response.task
 
     assert response.status_code == 204
     assert response.body == b""
 
 
-def test_handle_set_handle_set_characteristics_encrypted_with_multiple_prepare(
+async def test_handle_set_handle_set_characteristics_encrypted_with_multiple_prepare(
     driver: AccessoryDriver,
 ) -> None:
     """Verify an encrypted set_characteristics with multiple prepares."""
@@ -797,9 +813,11 @@ def test_handle_set_handle_set_characteristics_encrypted_with_multiple_prepare(
     response = hap_handler.HAPResponse()
     handler.response = response
     handler.request_body = (
-        b'{"pid":123,"characteristics":[{"aid":1,"iid":9,"ev":true}]}'
+        b'{"pid":123,"characteristics":[{"aid":1,"iid":11,"ev":true}]}'
     )
     handler.handle_set_characteristics()
+    assert response.task is not None
+    await response.task
 
     assert response.status_code == 204
     assert response.body == b""
@@ -827,7 +845,7 @@ def test_handle_set_handle_encrypted_with_invalid_prepare(
     assert response.body == b'{"status":-70410}'
 
 
-def test_handle_set_handle_set_characteristics_encrypted_with_expired_ttl(
+async def test_handle_set_handle_set_characteristics_encrypted_with_expired_ttl(
     driver: AccessoryDriver,
 ) -> None:
     """Verify an encrypted set_characteristics with a prepare expired."""
@@ -851,15 +869,17 @@ def test_handle_set_handle_set_characteristics_encrypted_with_expired_ttl(
     response = hap_handler.HAPResponse()
     handler.response = response
     handler.request_body = (
-        b'{"pid":123,"characteristics":[{"aid":1,"iid":9,"ev":true}]}'
+        b'{"pid":123,"characteristics":[{"aid":1,"iid":11,"ev":true}]}'
     )
     handler.handle_set_characteristics()
+    assert response.task is not None
+    await response.task
 
     assert response.status_code == 207
     assert b"-70410" in response.body
 
 
-def test_handle_set_handle_set_characteristics_encrypted_with_wrong_pid(
+async def test_handle_set_handle_set_characteristics_encrypted_with_wrong_pid(
     driver: AccessoryDriver,
 ) -> None:
     """Verify an encrypted set_characteristics with wrong pid."""
@@ -883,9 +903,11 @@ def test_handle_set_handle_set_characteristics_encrypted_with_wrong_pid(
     response = hap_handler.HAPResponse()
     handler.response = response
     handler.request_body = (
-        b'{"pid":456,"characteristics":[{"aid":1,"iid":9,"ev":true}]}'
+        b'{"pid":456,"characteristics":[{"aid":1,"iid":11,"ev":true}]}'
     )
     handler.handle_set_characteristics()
+    assert response.task is not None
+    await response.task
 
     assert response.status_code == 207
     assert b"-70410" in response.body
@@ -910,7 +932,7 @@ def test_handle_set_handle_prepare_not_encrypted(driver: AccessoryDriver) -> Non
     assert response.status_code == 401
 
 
-def test_handle_set_handle_set_characteristics_encrypted_with_exception(
+async def test_handle_set_handle_set_characteristics_encrypted_with_exception(
     driver: AccessoryDriver,
 ) -> None:
     """Verify an encrypted set_characteristics."""
@@ -930,8 +952,10 @@ def test_handle_set_handle_set_characteristics_encrypted_with_exception(
 
     response = hap_handler.HAPResponse()
     handler.response = response
-    handler.request_body = b'{"characteristics":[{"aid":1,"iid":11,"value":1}]}'
+    handler.request_body = b'{"characteristics":[{"aid":1,"iid":12,"value":1}]}'
     handler.handle_set_characteristics()
+    assert response.task is not None
+    await response.task
 
     assert response.status_code == 207
     assert b"-70402" in response.body
@@ -981,7 +1005,7 @@ async def test_attempt_to_pair_when_already_paired(driver: AccessoryDriver) -> N
     }
 
 
-def test_handle_get_characteristics_encrypted(driver: AccessoryDriver) -> None:
+async def test_handle_get_characteristics_encrypted(driver: AccessoryDriver) -> None:
     """Verify an encrypted get_characteristics."""
     acc = Accessory(driver, "TestAcc", aid=1)
     assert acc.aid == 1
@@ -998,6 +1022,8 @@ def test_handle_get_characteristics_encrypted(driver: AccessoryDriver) -> None:
     handler.parsed_url = urlparse(handler.path)
 
     handler.handle_get_characteristics()
+    assert response.task is not None
+    await response.task
 
     assert response.status_code == 200
     decoded_response = json.loads(response.body.decode())
@@ -1010,12 +1036,63 @@ def test_handle_get_characteristics_encrypted(driver: AccessoryDriver) -> None:
         handler.response = response
         handler.path = "/characteristics?id=1.10"
         handler.handle_get_characteristics()
+    assert response.task is not None
+    await response.task
 
     assert response.status_code == 207
     decoded_response = json.loads(response.body.decode())
     assert "characteristics" in decoded_response
     assert "status" in decoded_response["characteristics"][0]
     assert decoded_response["characteristics"][0]["status"] == -70402
+
+
+@pytest.mark.parametrize(
+    ("reader", "expected"),
+    [
+        pytest.param(("1.2.3.4", 5), b'"value":7', id="writer"),
+        pytest.param(("5.6.7.8", 9), b'"value":0', id="other-controller"),
+    ],
+)
+async def test_handle_get_characteristics_write_response_per_client(
+    driver: AccessoryDriver, reader: tuple[str, int], expected: bytes
+) -> None:
+    """Only the client that wrote reads the write response back."""
+    acc = Accessory(driver, "TestAcc", aid=1)
+    service = Service(uuid1(), "Test Service")
+    char = Characteristic(
+        "Value",
+        uuid1(),
+        {PROP_FORMAT: HAP_FORMAT_INT, PROP_PERMISSIONS: ["pr", "pw", "wr"]},
+    )
+    char.setter_callback = lambda _value: 7
+    service.add_characteristic(char)
+    acc.add_service(service)
+    driver.add_accessory(acc)
+    iid = acc.iid_manager.get_iid(char)
+
+    writer = hap_handler.HAPServerHandler(driver, ("1.2.3.4", 5))
+    writer.is_encrypted = True
+    writer.response = hap_handler.HAPResponse()
+    writer.request_body = (
+        b'{"characteristics":[{"aid":1,"iid":%d,"value":5,"r":true}]}' % iid
+    )
+    writer.handle_set_characteristics()
+    assert writer.response.task is not None
+    await writer.response.task
+    assert b'"value":7' in writer.response.body
+
+    handler = hap_handler.HAPServerHandler(driver, reader)
+    handler.is_encrypted = True
+    response = hap_handler.HAPResponse()
+    handler.response = response
+    handler.path = f"/characteristics?id=1.{iid}"
+    handler.parsed_url = urlparse(handler.path)
+    handler.handle_get_characteristics()
+    assert response.task is not None
+    await response.task
+
+    assert response.status_code == 200
+    assert expected in response.body
 
 
 def test_handle_resource_unencrypted_rejected(driver: AccessoryDriver) -> None:
@@ -1194,3 +1271,166 @@ def test_invalid_pairing_three(driver: AccessoryDriver) -> None:
         hap_handler.HAP_TLV_TAGS.SEQUENCE_NUM: hap_handler.HAP_TLV_STATES.M6,
         hap_handler.HAP_TLV_TAGS.ERROR_CODE: hap_handler.HAP_TLV_ERRORS.AUTHENTICATION,
     }
+
+
+def _dispatch_write_to_async_setter(
+    driver: AccessoryDriver, setter: Any, body: bytes
+) -> hap_handler.HAPResponse:
+    """Dispatch a characteristics write to a wr characteristic with ``setter``."""
+    acc = Accessory(driver, "TestAcc")
+    service = Service(uuid1(), "Test Service")
+    char = Characteristic(
+        "Value", uuid1(), {"Format": "int", "Permissions": ["pr", "pw", "wr"]}
+    )
+    char.setter_callback = setter
+    service.add_characteristic(char)
+    acc.add_service(service)
+    driver.add_accessory(acc)
+    assert acc.iid_manager.get_iid(char) == 9
+
+    handler = hap_handler.HAPServerHandler(driver, "peername")
+    handler.is_encrypted = True
+    request = h11.Request(
+        method="PUT", target="/characteristics", headers=[(b"host", b"t")]
+    )
+    return handler.dispatch(request, body)
+
+
+async def _async_return_one(_value: int) -> int:
+    await asyncio.sleep(0)
+    return 1
+
+
+async def _async_sleep(_value: int) -> None:
+    await asyncio.sleep(10)
+
+
+@pytest.mark.parametrize(
+    ("body", "status_code", "headers", "response_body"),
+    [
+        pytest.param(
+            b'{"characteristics":[{"aid":1,"iid":9,"value":0,"r":true}]}',
+            207,
+            [("Content-Type", "application/hap+json")],
+            b'{"characteristics":[{"status":0,"value":1,"aid":1,"iid":9}]}',
+            id="write-response",
+        ),
+        pytest.param(
+            b'{"characteristics":[{"aid":1,"iid":9,"value":0}]}',
+            204,
+            [],
+            b"",
+            id="no-write-response",
+        ),
+    ],
+)
+async def test_handle_set_characteristics_async_setter(
+    driver: AccessoryDriver,
+    body: bytes,
+    status_code: int,
+    headers: list[tuple[str, str]],
+    response_body: bytes,
+) -> None:
+    """A write to an async setter is answered once the setter is done."""
+    response = _dispatch_write_to_async_setter(driver, _async_return_one, body)
+
+    assert response.task is not None
+    assert await response.task == response_body
+    assert response.status_code == status_code
+    assert response.headers == headers
+
+
+async def test_handle_set_characteristics_async_setter_timeout(
+    driver: AccessoryDriver,
+) -> None:
+    """An async setter that does not finish in time answers -70408 for its char."""
+    with patch.object(hap_handler, "RESPONSE_TIMEOUT", 0.01):
+        response = _dispatch_write_to_async_setter(
+            driver, _async_sleep, b'{"characteristics":[{"aid":1,"iid":9,"value":0}]}'
+        )
+        assert response.task is not None
+        assert await response.task == (
+            b'{"characteristics":[{"status":-70408,"aid":1,"iid":9}]}'
+        )
+    assert response.status_code == 207
+
+
+class _GetOneDelegate(CharacteristicDelegate):
+    """Answers reads with 1."""
+
+    async def on_get(self, context: CharReadContext) -> int:
+        return 1
+
+
+class _SlowGetDelegate(CharacteristicDelegate):
+    """Never answers a read in time."""
+
+    async def on_get(self, context: CharReadContext) -> None:
+        await asyncio.sleep(10)
+
+
+def _dispatch_read_to_delegate(
+    driver: AccessoryDriver, delegate: CharacteristicDelegate, target: str
+) -> hap_handler.HAPResponse:
+    """Dispatch a GET to a readable characteristic with ``delegate``."""
+    acc = Accessory(driver, "TestAcc")
+    service = Service(uuid1(), "Test Service")
+    char = Characteristic(
+        "Value", uuid1(), {"Format": "int", "Permissions": ["pr", "pw"]}
+    )
+    char.delegate = delegate
+    service.add_characteristic(char)
+    acc.add_service(service)
+    driver.add_accessory(acc)
+    assert acc.iid_manager.get_iid(char) == 9
+
+    handler = hap_handler.HAPServerHandler(driver, "peername")
+    handler.is_encrypted = True
+    request = h11.Request(method="GET", target=target, headers=[(b"host", b"t")])
+    return handler.dispatch(request, None)
+
+
+async def test_handle_get_characteristics_waits_for_delegate(
+    driver: AccessoryDriver,
+) -> None:
+    """A read of a delegate char is answered once on_get is done."""
+    response = _dispatch_read_to_delegate(
+        driver, _GetOneDelegate(), "/characteristics?id=1.9"
+    )
+
+    assert response.task is not None
+    assert await response.task == b'{"characteristics":[{"aid":1,"iid":9,"value":1}]}'
+    assert response.status_code == 200
+    assert response.headers == [("Content-Type", "application/hap+json")]
+
+
+async def test_handle_get_characteristics_delegate_timeout(
+    driver: AccessoryDriver,
+) -> None:
+    """A slow on_get answers -70408 for its characteristic."""
+    with patch.object(hap_handler, "RESPONSE_TIMEOUT", 0.01):
+        response = _dispatch_read_to_delegate(
+            driver, _SlowGetDelegate(), "/characteristics?id=1.9"
+        )
+        assert response.task is not None
+        assert await response.task == (
+            b'{"characteristics":[{"aid":1,"iid":9,"status":-70408}]}'
+        )
+    assert response.status_code == 207
+
+
+async def test_handle_accessories_waits_for_delegate(driver: AccessoryDriver) -> None:
+    """An accessories request is answered once its delegate reads are done."""
+    response = _dispatch_read_to_delegate(driver, _GetOneDelegate(), "/accessories")
+
+    assert response.task is not None
+    body = json.loads(await response.task)
+    (rep,) = [
+        rep
+        for acc_rep in body["accessories"]
+        for service_rep in acc_rep["services"]
+        for rep in service_rep["characteristics"]
+        if rep["iid"] == 9
+    ]
+    assert rep["value"] == 1
+    assert response.status_code == 200
