@@ -109,7 +109,7 @@ async def test_manually_disabled(driver: Any) -> None:
     """Test the device turning the camera off stops streaming."""
     camera = _camera(driver, global_operating_mode=OPTIONAL)
     camera.set_manually_disabled(True)
-    assert _char(camera, GLOBAL, "ManuallyDisabled").value is True
+    assert _char(camera, GLOBAL, "ManuallyDisabled").value == 1
     assert camera.streaming_allowed is False
     assert camera.homekit_camera_active is True
     camera.set_manually_disabled(False)
