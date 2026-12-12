@@ -20,6 +20,7 @@ from pyhap.media.recording import (
     PrebufferRing,
     Recorder,
     _Timestamps,
+    passthrough_ffmpeg_args,
     recording_ffmpeg_args,
 )
 from pyhap.media.source import MediaSource
@@ -356,6 +357,141 @@ def test_ffmpeg_args_silent_and_hardware() -> None:
     assert "anullsrc" in " ".join(
         recording_ffmpeg_args(selected(), audio=True, source_audio=False)
     )
+
+
+def test_passthrough_args_copy_the_video() -> None:
+    """Verify H.265 is copied as hvc1 and only the sound follows the selection."""
+    args = passthrough_ffmpeg_args(selected(), audio=True, ffmpeg="ff")
+    joined = " ".join(args)
+    assert args[0] == "ff"
+    assert "-f mpegts -i pipe:0" in joined
+    assert "-map 0:v:0 -c:v copy -tag:v hvc1" in joined
+    assert "-map 0:a:0 -c:a aac -profile:a aac_low -ac 1 -ar 32000 -b:a 64k" in joined
+    assert "anullsrc" not in joined
+    assert "-shortest" not in joined
+    assert args[-5:] == [
+        "-f",
+        "mp4",
+        "-movflags",
+        "frag_keyframe+empty_moov+default_base_moof+skip_trailer",
+        "pipe:1",
+    ]
+    # Nothing of the video selection applies, and ffmpeg dates no fragment.
+    for option in ("-vf", "-r", "-b:v", "-g", "-profile:v", "-force_key_frames"):
+        assert option not in args
+    assert "-write_prft" not in args
+
+
+@pytest.mark.parametrize(
+    ("audio", "source_audio"), [(False, True), (True, False), (False, False)]
+)
+def test_passthrough_args_silent(audio: bool, source_audio: bool) -> None:
+    """Verify a silent track when the hub or the channel has no sound."""
+    args = passthrough_ffmpeg_args(
+        selected(sample_rate=hr.AudioSampleRate.KHZ_16),
+        audio=audio,
+        source_audio=source_audio,
+    )
+    joined = " ".join(args)
+    assert "-f lavfi -i anullsrc=r=16000:cl=mono" in joined
+    assert "-c:v copy -tag:v hvc1 -map 1:a:0 -c:a aac" in joined
+    assert "-ar 16000" in joined
+    assert args[-6] == "-shortest"
+
+
+def test_passthrough_and_transcode_share_the_container() -> None:
+    """Verify both commands read and fragment the same way."""
+    transcode = recording_ffmpeg_args(selected(), audio=True)
+    passthrough = passthrough_ffmpeg_args(selected(), audio=True)
+    assert (
+        passthrough[: passthrough.index("-map")]
+        == (transcode[: transcode.index("-map")])
+    )
+    assert (
+        passthrough[passthrough.index("0:a:0") - 1 :]
+        == (transcode[transcode.index("0:a:0") - 1 :])
+    )
+
+
+@pytest.mark.timeout(30)
+async def test_recorder_dates_a_recording_by_its_first_picture() -> None:
+    """Verify the origin is when the first buffered IRAP picture arrived."""
+    source = MediaSource()
+    ports = await source.start()
+    sender = Source(ports)
+    recorder = Recorder(source, prebuffer=4.0)
+    events: list[tuple[str, float]] = []
+    recorder.on_origin = lambda origin: events.append(("origin", origin))
+    recorder.on_data = lambda _chunk: events.append(("data", 0.0))
+    try:
+        sender.send_video([TRAIL])
+        before = time.time()
+        sender.send_video(KEYFRAME)
+        await wait_until(
+            lambda: sum(i.unit is not None for i in recorder.ring.snapshot(0)) == 1
+        )
+        after = time.time()
+        sender.send_video([TRAIL])
+        await wait_until(
+            lambda: sum(i.unit is not None for i in recorder.ring.snapshot(0)) == 2
+        )
+        # The recording starts later; its origin stays in the past.
+        await asyncio.sleep(0.3)
+        await recorder.start(CAT, 4.0)
+        started = time.time()
+        assert [name for name, _ in events] == ["origin"]
+        origin = events[0][1]
+        assert before - 0.05 <= origin <= after + 0.05
+        assert started - origin >= 0.3
+        sender.send_video(KEYFRAME)
+        await wait_until(lambda: len(events) >= 2)
+        # Told once, before the recording's first data.
+        assert [name for name, _ in events].count("origin") == 1
+        assert events[1][0] == "data"
+    finally:
+        await recorder.close()
+        sender.close()
+        source.close()
+
+
+@pytest.mark.timeout(30)
+async def test_recorder_dates_a_recording_without_buffer() -> None:
+    """Verify the origin of a recording without buffer is its first live IRAP."""
+    source = MediaSource()
+    ports = await source.start()
+    sender = Source(ports)
+    recorder = Recorder(source, prebuffer=0.0)
+    origins: list[float] = []
+
+    def failing(origin: float) -> None:
+        origins.append(origin)
+        raise RuntimeError("boom")
+
+    recorder.on_origin = failing
+    chunks: list[bytes] = []
+    recorder.on_data = chunks.append
+    try:
+        await recorder.start(CAT, 0.0)
+        started = time.time()
+        assert origins == []
+        sender.send_video([TRAIL])
+        await asyncio.sleep(0.2)
+        assert origins == []
+        sender.send_video(KEYFRAME)
+        await wait_until(lambda: len(origins) == 1)
+        assert started + 0.15 <= origins[0] <= time.time()
+        # A failing callback does not end the recording.
+        await wait_until(lambda: len(pes_payloads_safe(chunks)) >= 1)
+        assert recorder.recording
+        await recorder.stop()
+        # The next recording is told its origin anew.
+        await recorder.start(CAT, 0.0)
+        sender.send_video(KEYFRAME)
+        await wait_until(lambda: len(origins) == 2)
+    finally:
+        await recorder.close()
+        sender.close()
+        source.close()
 
 
 async def test_recorder_starts_with_buffered_media() -> None:

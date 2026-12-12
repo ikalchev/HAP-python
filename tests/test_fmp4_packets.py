@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from pyhap import hds_recording
-from pyhap.hds_recording import fmp4_recording_packets
+from pyhap.hds_recording import fmp4_recording_packets, fmp4_recording_segments
 
 
 def _box(box_type: bytes, body: bytes = b"\x00" * 8) -> bytes:
@@ -51,6 +51,15 @@ async def test_packets_yielded_without_waiting_for_next_box() -> None:
     assert (last.data, last.is_last) == (b"", True)
     with pytest.raises(StopAsyncIteration):
         await packets.__anext__()
+
+
+@pytest.mark.asyncio
+async def test_segments_are_the_packets_without_the_last() -> None:
+    """The segments are init and fragments as bytes, with no end marker."""
+    stream = FTYP + MOOV + _box(b"styp") + FRAGMENT_1 + _box(b"prft") + FRAGMENT_2
+    segments = [s async for s in fmp4_recording_segments(_reader(stream))]
+    assert segments == [FTYP + MOOV, FRAGMENT_1, FRAGMENT_2]
+    assert [s async for s in fmp4_recording_segments(_reader(FTYP))] == []
 
 
 @pytest.mark.asyncio

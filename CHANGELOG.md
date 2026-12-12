@@ -16,6 +16,92 @@ Sections
 ### Developers
 -->
 
+## [Unreleased]
+
+### Added
+- A camera with `multi_tier` and `webrtc` that uploads its clips
+  (`"recording": {"upload": ...}`) needs no `video` and `audio` options:
+  without them it has no RTP stream management service and produces no H.264.
+  Observed with iOS and tvOS 27: such a camera is shown and recorded like
+  one with the service. Without `upload` the options stay required. Choose
+  before the camera is paired: leaving the service out changes instance IDs.
+  The camera documentation has a full example, "A camera without H.264".
+- Camera option `"recording": {"upload": recording}`: a camera uploads the
+  HomeKit Secure Video clips a home hub commands itself (HomeKit Secure Video
+  17.99, Developer Preview). `recording` is a `ClipRecordingMediaDelegate`;
+  the camera records with it, adds the Camera Buffer Management, Camera Key
+  Management and Camera Client Certificate Management services after its
+  other services and sends each clip to the hub's publishing point with the
+  new `pyhap.media.clip_upload.ClipUploader`: multivariant playlist, opening
+  media playlist and sealed initialization segment at the clip's first
+  fragment, each sealed fragment as it arrives, the closing playlist at the
+  hub's Stop. A clip whose upload fails is dropped and reported as a failed
+  session, and so is one whose upload falls behind its recording by more
+  than the clip buffer holds. A clip on its way when the camera is stopped
+  ends with the fragments already sent, one that had not started is reported
+  as failed. At most eight clips are uploaded at once. A clip holds at most
+  five minutes: the camera ends a longer one and carries on in a new clip
+  under a new session number
+  (`BufferController.continue_upload`, `BufferUpload.continues`), and a
+  hub's own cut joins that clip instead of starting another. Needs the
+  `Recording` extra, without it the camera raises `ImportError` when it is
+  built (`pyhap.media.ingest.require_http2`). With the option the camera
+  does not warn that hubs drop the HDS recordings of a multi-tier camera.
+  `Camera.stop()` ends the uploads and the recording listener also when a
+  stream cannot be closed. `Camera.clip_uploader` is the camera's uploader.
+- Camera snapshots over the HomeKit Data Stream: a camera with `recording`
+  answers `dataSend` streams of type `ipcamera.snapshot` from
+  `get_snapshot`/`async_get_snapshot`, like the `/resource` request.
+  Observed with iOS 27: a camera with the Camera Buffer Management service
+  is only asked this way.
+- `pyhap.media.cmaf`: packaging of the HomeKit Secure Video clips a camera
+  with Camera Buffer Management uploads itself. Derives the content key from
+  the Camera Key, seals segments with AES-256-GCM, builds the multivariant and
+  media playlists and reads codecs, durations and the wall clock from
+  fragmented MP4. The module does no I/O.
+- `pyhap.camera_buffer`: the Camera Buffer Management, Camera Key Management
+  and Camera Client Certificate Management services of HomeKit Secure Video
+  17.99 (Developer Preview). A `BufferController` answers a hub's certificate
+  request, keeps the client certificate, the Camera Key and the publishing
+  point in the accessory's stored state, raises Needs Update when the set is
+  incomplete or the certificate enters its last week, and hands the hub's
+  verdicts and upload commands to a `BufferDelegate`. An upload command is
+  refused without a delegate or a complete set of credentials. Only a
+  pairing with admin rights may provision the camera, write its commands
+  and read the publishing point. The stored clip session number runs ahead
+  of the numbers in use, so a camera that restarts skips some and uses none
+  twice. A motion event alone does not write the state file.
+  `Camera.buffer_controller` is the camera's controller.
+- `pyhap.media.clip_recording` and `pyhap.media.clip_buffer`: the recordings
+  of a camera that uploads its clips itself. `ClipRecordingMediaDelegate`
+  records a channel's H.265 as it is (`passthrough_ffmpeg_args`: video copied
+  under the sample entry `hvc1`, sound as AAC), puts a `prft` box with the
+  time of recording in front of each fragment and keeps the fragments in a
+  `ClipBuffer`. `ClipBufferDelegate` turns a hub's upload commands into
+  clips, asynchronous iterators over whole fragments between the start and
+  the stop time. The recorder reports when the first picture of a recording
+  arrived (`Recorder.on_origin`), also from the media worker, so a recording
+  that starts with its prebuffer is dated in the past. `pyhap.media.cmaf`
+  gained `prft_box`, `ntp_time` and `unix_time`; `pyhap.hds_recording` gained
+  `fmp4_recording_segments`.
+- `pyhap.media.ingest.IngestClient`: sends the objects of a recorded clip
+  (playlists, initialization and media segments) to a publishing point, one
+  HTTP/2 `PUT` each with mutual TLS. It sends to the publishing point's host
+  only, follows no redirect and repeats an object on a new connection after
+  a `5xx` answer or a failed connection, at most twice. The publishing point
+  address, a credential, stays out of the module's logs, results and
+  exceptions.
+  `pyhap.media.ingest.user_agent` builds the `User-Agent` a publishing point
+  expects. Needs the new `Recording` extra (`httpx` with HTTP/2).
+
+### Changed
+- A camera with `recording` now answers snapshot requests over the HomeKit
+  Data Stream (`ipcamera.snapshot`) with `get_snapshot`/`async_get_snapshot`.
+  Before, such a request was refused.
+- A multi-tier camera that records over HDS warns that hubs do not upload
+  its recordings when it starts (`Camera.run()`), no longer when it is
+  built: a `BufferController` may be built on the camera after it.
+
 ## [6.0.0] - 2026-12-11
 
 ### Added

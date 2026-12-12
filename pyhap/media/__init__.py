@@ -7,6 +7,9 @@ import their transport (``pyOpenSSL``, ``pylibsrtp``) on first use;
 the WebRTC and multi-tier sessions of :class:`pyhap.camera.Camera`, from one
 :class:`SourcePool`; :class:`RecordingMediaDelegate` records classic HomeKit
 Secure Video clips with a prebuffer from the same pool.
+:class:`ClipRecordingMediaDelegate` records for a camera that uploads its
+clips itself and keeps the fragments in a :class:`ClipBuffer`;
+:class:`ClipUploader` uploads the clips a home hub commands.
 """
 
 from __future__ import annotations
@@ -21,6 +24,9 @@ class MediaError(Exception):
 
 
 if TYPE_CHECKING:
+    from .clip_buffer import Clip, ClipBuffer
+    from .clip_recording import ClipBufferDelegate, ClipRecordingMediaDelegate
+    from .clip_upload import ClipUploader
     from .ffmpeg import FFmpegInput, FFmpegSourceProvider
     from .multi_tier import MultiTierSender
     from .multi_tier_delegate import MultiTierMediaDelegate
@@ -51,6 +57,11 @@ __all__ = [
     "AudioParams",
     "ChannelLease",
     "ChannelPull",
+    "Clip",
+    "ClipBuffer",
+    "ClipBufferDelegate",
+    "ClipRecordingMediaDelegate",
+    "ClipUploader",
     "FFmpegInput",
     "FFmpegSourceProvider",
     "IceCandidateLike",
@@ -81,6 +92,11 @@ __all__ = [
 _LAZY = {
     "ChannelLease": "pool",
     "ChannelPull": "pool",
+    "Clip": "clip_buffer",
+    "ClipBuffer": "clip_buffer",
+    "ClipBufferDelegate": "clip_recording",
+    "ClipRecordingMediaDelegate": "clip_recording",
+    "ClipUploader": "clip_upload",
     "FFmpegInput": "ffmpeg",
     "FFmpegSourceProvider": "ffmpeg",
     "WebRTCMediaSender": "pool",

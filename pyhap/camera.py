@@ -27,7 +27,7 @@ import logging
 import os
 import struct
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from pyhap import (
@@ -45,7 +45,7 @@ from pyhap.camera_talkback import TalkbackReceiver, TalkbackReceiverProtocol
 from pyhap.camera_webrtc import WebRTCConfig, WebRTCController
 from pyhap.characteristic import Characteristic
 from pyhap.connection import HAPConnectionHandle
-from pyhap.const import CATEGORY_CAMERA
+from pyhap.const import CATEGORY_CAMERA, __version__
 from pyhap.context import CharReadContext, CharWriteContext
 from pyhap.delegates import CharacteristicDelegate
 from pyhap.service import Service
@@ -56,6 +56,11 @@ from pyhap.util import (
     parse_setup_address,
     to_base64_str,
 )
+
+if TYPE_CHECKING:
+    from pyhap.camera_buffer import BufferController
+    from pyhap.media.clip_recording import ClipBufferDelegate
+    from pyhap.media.clip_upload import ClipUploader
 
 # Seconds before arming a recording delegate is tried again, doubling up to
 # the maximum while it keeps failing.
@@ -668,7 +673,27 @@ class Camera(Accessory):
               delegate, override :meth:`handle_recording_stream`. Observed
               with iOS and tvOS 27: hubs do not upload the HDS recordings of
               a camera that also has ``multi_tier``, they never appear in the
-              Home app.
+              Home app. For such a camera give ``upload`` instead of
+              ``delegate``, a
+              :class:`pyhap.media.clip_recording.ClipRecordingMediaDelegate`
+              (Developer Preview of HomeKit Secure Video 17.99,
+              experimental): it makes the recordings, and the camera uploads
+              the clips a hub commands itself, see
+              :mod:`pyhap.media.clip_upload`. This adds the Camera Buffer
+              Management, Camera Key Management and Camera Client
+              Certificate Management services after every other service and
+              needs the ``Recording`` extra, without it the camera raises
+              ``ImportError``. Anything but such a delegate raises
+              ``TypeError``, another ``delegate`` beside it ``ValueError``.
+              A camera with ``multi_tier`` that uploads its clips needs no
+              ``video`` and ``audio``: without them it has no RTP stream
+              management service and produces no H.264, so controllers that
+              do not know the 17.99 services cannot view it. Observed with
+              home hubs on tvOS 27: they record such a camera like one with
+              the service. Choose before the camera is paired: when the
+              service was taken from a paired camera, the hubs stopped
+              recording it and did not start again when it came back
+              (observed once).
             - recording_audio - boolean, defaults to False. Whether audio recording
               is initially enabled.
             - start_stream_cmd - string specifying the command to be executed to start
@@ -688,15 +713,17 @@ class Camera(Accessory):
               17.99, experimental. Adds a Camera Multi-Tier RTP Stream
               Management service per sensor, offering the sensor's video
               encodings as H.265 tiers. Needs ``webrtc``, ``sensors``,
-              ``global_operating_mode``, ``recording``, ``video`` and
-              ``audio``: iOS 27 shows a camera without the classic RTP stream
-              management service as not responding. Its services come before
-              the RTP stream management services, which then get a new
-              ``unique_id``. For a paired camera this changes instance IDs.
+              ``global_operating_mode`` and ``recording``, and either
+              ``video`` and ``audio`` or the ``upload`` of ``recording``:
+              iOS 27 shows a camera with neither the RTP stream management
+              service nor the Camera Buffer Management service as not
+              responding. Its services come before the RTP stream
+              management services, which then get a new ``unique_id``. For
+              a paired camera this changes instance IDs.
               Observed with iOS and tvOS 27: the hub does not upload the
               recordings it gets over HDS from a camera with this service, so
               they do not appear in the Home app. The camera is expected to
-              upload its recordings itself.
+              upload its recordings itself, see ``upload`` of ``recording``.
             - webrtc - :class:`pyhap.camera_webrtc.WebRTCConfig`, or a dict of
               its fields. Developer Preview of HomeKit Secure Video 17.99,
               experimental. Adds a Camera WebRTC Stream Management service per
@@ -752,9 +779,22 @@ class Camera(Accessory):
         # Whether the hub had recording audio on when it opened that stream.
         self._recording_stream_audio = False
         recording = options.get("recording")
-        self._recording_media: hds_recording.RecordingProducer | None = (
+        recording_media = (
             recording.get("delegate") if isinstance(recording, dict) else None
         )
+        clip_upload = recording.get("upload") if isinstance(recording, dict) else None
+        if clip_upload is not None:
+            if recording_media is not None and recording_media is not clip_upload:
+                raise ValueError(
+                    "The upload of the recording option makes the recordings, "
+                    "leave its delegate out"
+                )
+            self._check_clip_upload(clip_upload, options)
+            recording_media = clip_upload
+        self._recording_media: hds_recording.RecordingProducer | None = recording_media
+        # Set with the upload of the recording option.
+        self._clip_uploader: ClipUploader | None = None
+        self._clip_delegate: ClipBufferDelegate | None = None
         self._recording_media_running = False
         # What the delegate was last armed to; one task reconciles it.
         self._recording_media_armed = False
@@ -784,9 +824,11 @@ class Camera(Accessory):
         self._motion_enabled_char: Characteristic | None = None
         self._multi_tier: dict[UUID, MultiTierController] = {}
         self._webrtc: dict[UUID, WebRTCController] = {}
+        # Set by a BufferController built on this camera.
+        self._buffer: BufferController | None = None
         self._stream_status_scheduled = False
         if options.get("multi_tier") is not None or options.get("webrtc") is not None:
-            self._setup_stream_controllers(options)
+            self._setup_stream_controllers(options, uploads=clip_upload is not None)
         if options.get("video"):
             self._setup_stream_management(options)
         # Classic HomeKit Secure Video recording (HDS + fragmented MP4).
@@ -796,19 +838,86 @@ class Camera(Accessory):
             if transport is not None:
                 for controller in self._stream_controllers():
                     controller.service.add_linked_service(transport)
-            if self._multi_tier and self._records_over_hds():
-                logger.warning(
-                    "%s: hubs with iOS or tvOS 27 do not upload HDS recordings of "
-                    "a camera with multi-tier streams, they will not appear in "
-                    "the Home app",
-                    self.display_name,
-                )
         if self._sensors:
             self._setup_camera_capabilities()
         # Last, so the instance IDs of the other services stay the same.
         if options.get("global_operating_mode") is not None:
             self._setup_global_operating_mode(options["global_operating_mode"])
+        # After every other service, for the same reason.
+        if clip_upload is not None:
+            self._setup_clip_upload(clip_upload)
         self._restore_hksv3_state()
+
+    def _check_clip_upload(self, recording: Any, options: dict[str, Any]) -> None:
+        """Refuse an upload of the ``recording`` option that cannot work.
+
+        :raises TypeError: It is not a
+            :class:`~pyhap.media.clip_recording.ClipRecordingMediaDelegate`.
+        :raises ValueError: The camera cannot upload what it records.
+        :raises ImportError: The ``Recording`` extra is not installed.
+        """
+        # The media package is optional, the option brings it in.
+        from pyhap.media import ingest  # noqa: PLC0415
+        from pyhap.media.clip_recording import (  # noqa: PLC0415
+            ClipRecordingMediaDelegate,
+        )
+
+        if not isinstance(recording, ClipRecordingMediaDelegate):
+            raise TypeError(
+                "The upload of the recording option takes a ClipRecordingMediaDelegate"
+            )
+        if len(options.get("sensors") or ()) > 1:
+            # A clip names its sensor, and the delegate records one channel.
+            raise ValueError(
+                "The upload of the recording option takes a camera with one sensor"
+            )
+        ingest.require_http2()
+
+    def _setup_clip_upload(self, recording: Any) -> None:
+        """Add the clip upload services and wire the upload of the clips.
+
+        ``recording`` is the upload of the ``recording`` option. A
+        :class:`~pyhap.camera_buffer.BufferController` takes what the hub
+        provisions, a
+        :class:`~pyhap.media.clip_recording.ClipBufferDelegate` cuts the
+        clips the hub commands out of the recordings and a
+        :class:`~pyhap.media.clip_upload.ClipUploader` sends them.
+        """
+        from pyhap.camera_buffer import BufferController  # noqa: PLC0415
+        from pyhap.media.clip_recording import ClipBufferDelegate  # noqa: PLC0415
+        from pyhap.media.clip_upload import ClipUploader  # noqa: PLC0415
+
+        controller = BufferController(self)
+        uploader = ClipUploader(
+            controller,
+            user_agent=self._clip_upload_user_agent,
+            sensor_id=self._sensors[0].sensor_uuid if self._sensors else None,
+        )
+        delegate = ClipBufferDelegate(recording.clips, uploader.upload)
+        controller.delegate = delegate
+        self._clip_uploader = uploader
+        self._clip_delegate = delegate
+
+    def _clip_upload_user_agent(self) -> str:
+        """The ``User-Agent`` of the camera's clip uploads."""
+        from pyhap.media import ingest  # noqa: PLC0415
+
+        info = self.get_service("AccessoryInformation")
+
+        def value(name: str) -> str:
+            if info is None:
+                return ""
+            try:
+                return str(info.get_characteristic(name).value or "")
+            except ValueError:
+                return ""
+
+        return ingest.user_agent(
+            f"HAP-python/{__version__}",
+            value("Manufacturer"),
+            value("Model"),
+            value("FirmwareRevision"),
+        )
 
     def _records_over_hds(self) -> bool:
         """Whether the camera makes HDS recordings, by delegate or override."""
@@ -872,23 +981,29 @@ class Camera(Accessory):
         setup_endpoints.read_back_response = True
         return management
 
-    def _setup_stream_controllers(self, options: dict[str, Any]) -> None:
-        """Add the multi-tier and WebRTC controllers of each sensor (17.99)."""
+    def _setup_stream_controllers(
+        self, options: dict[str, Any], *, uploads: bool = False
+    ) -> None:
+        """Add the multi-tier and WebRTC controllers of each sensor (17.99).
+
+        :param uploads: Whether the camera uploads its clips, and so has
+            the Camera Buffer Management service.
+        """
         if options.get("multi_tier") is None or options.get("webrtc") is None:
             raise ValueError(
                 "multi_tier and webrtc need each other, without WebRTC "
                 "controllers cannot view remotely"
             )
-        if (
-            not options.get("video")
-            or not options.get("audio")
-            or options.get("stream_count", 1) < 1
+        video, audio = options.get("video"), options.get("audio")
+        if not uploads and (
+            not video or not audio or options.get("stream_count", 1) < 1
         ):
             raise ValueError(
-                "multi_tier and webrtc need the video and audio options, iOS 27 "
-                "shows a camera without the classic RTP stream management "
-                "service as not responding"
+                "multi_tier and webrtc need the video and audio options or the "
+                "upload of the recording option"
             )
+        if video and not audio:
+            raise ValueError("The video option needs the audio option")
         if (
             not self._sensors
             or options.get("global_operating_mode") is None
@@ -933,6 +1048,16 @@ class Camera(Accessory):
     def webrtc_controllers(self) -> "Mapping[UUID, WebRTCController]":
         """The WebRTC controller of each sensor (17.99), by sensor UUID."""
         return MappingProxyType(self._webrtc)
+
+    @property
+    def buffer_controller(self) -> "BufferController | None":
+        """The controller of the camera buffer services (17.99), if any."""
+        return self._buffer
+
+    @property
+    def clip_uploader(self) -> "ClipUploader | None":
+        """The uploader of a camera that uploads its clips, else ``None``."""
+        return self._clip_uploader
 
     def _handle_stream_enabled(self, value: Any) -> None:
         self._schedule_stream_status()
@@ -1254,7 +1379,26 @@ class Camera(Accessory):
         self._hds_connections.add(connection)
         connection.add_close_callback(self._hds_connections.discard)
         hds_recording.RecordingStreamManager(
-            connection, self._recording_delegate, open_gate=self._recording_open_gate
+            connection,
+            self._recording_delegate,
+            open_gate=self._recording_open_gate,
+            snapshot_delegate=self._hds_snapshot,
+        )
+
+    async def _hds_snapshot(self, width: int, height: int) -> bytes:
+        # The same request the /resource handler passes on.
+        image_size = {
+            "aid": self.aid,
+            "resource-type": "image",
+            "image-width": width,
+            "image-height": height,
+        }
+        async_get_snapshot = getattr(self, "async_get_snapshot", None)
+        if async_get_snapshot is not None:
+            image: bytes = await async_get_snapshot(image_size)
+            return image
+        return await asyncio.get_running_loop().run_in_executor(
+            None, self.get_snapshot, image_size
         )
 
     def set_data_stream_transport(self, value: str, context: CharWriteContext) -> str:
@@ -1306,8 +1450,10 @@ class Camera(Accessory):
 
         Override to yield :class:`pyhap.hds_recording.RecordingPacket` objects,
         the first being the MP4 initialization segment. The default records
-        with the ``delegate`` of the ``recording`` option, without one it
-        yields nothing (no recording).
+        with the ``delegate`` or the ``upload`` of the ``recording`` option,
+        without one it yields nothing (no recording). A camera with
+        ``upload`` cuts its clips from what the default records: an override
+        has to yield the default's packets, or the clips stay empty.
         """
         delegate = self._recording_media
         selected = self._selected_recording_config
@@ -1620,6 +1766,8 @@ class Camera(Accessory):
         """Restore the stored recording and HKSV 17.99 state."""
         self._restore_recording_state()
         self._restore_hksv3_state()
+        if self._buffer is not None:
+            self._buffer.restore()
 
     def _restore_recording_state(self) -> None:
         # Private so construction does not run a subclass override early.
@@ -1697,6 +1845,13 @@ class Camera(Accessory):
             if self.aid is not None:
                 self.driver.accessory_state(self.aid).pop("recording", None)
             self._schedule_recording_save()
+        if self._clip_uploader is not None:
+            # The credentials are void, drop the clips on their way.
+            self._clip_uploader.abort()
+        if self._clip_delegate is not None:
+            self._clip_delegate.close()
+        if self._buffer is not None:
+            self._buffer.reset()
         for handler, value in handlers:
             handler(value)
         self._update_stream_status()
@@ -1733,6 +1888,8 @@ class Camera(Accessory):
             )
         if self._motion_detected_char is not None:
             self._motion_detected_char.set_value(detected)
+        if self._buffer is not None:
+            self._buffer.motion_changed(detected)
 
     def _recording_open_gate(
         self, manager: hds_recording.RecordingStreamManager
@@ -2250,6 +2407,19 @@ class Camera(Accessory):
     async def run(self) -> None:
         """Start the HDS listener when recording transport is available."""
         await super().run()
+        # Not before: a BufferController may be built on the camera after it.
+        if (
+            self._recording_service is not None
+            and self._multi_tier
+            and self._records_over_hds()
+            and self._buffer is None
+        ):
+            logger.warning(
+                "%s: hubs with iOS or tvOS 27 do not upload HDS recordings of "
+                "a camera with multi-tier streams, they will not appear in "
+                "the Home app",
+                self.display_name,
+            )
         await self.start_recording_transport()
 
     def _recording_media_wanted(self) -> bool:
@@ -2350,17 +2520,28 @@ class Camera(Accessory):
     async def stop(self) -> None:
         """Stop all streaming sessions and the HDS listener.
 
-        The HKSV 17.99 stream services stay closed. Create a new accessory to
-        stream on them again.
+        The HKSV 17.99 stream services and the clip upload stay closed.
+        Create a new accessory to stream on them and to upload clips again.
         """
-        await asyncio.gather(
-            *(
-                self.stop_stream(session_info)
-                for session_info in self.sessions.values()
-            ),
-            *(controller.close() for controller in self._stream_controllers()),
-        )
-        await self.stop_recording_transport()
+        try:
+            await asyncio.gather(
+                *(
+                    self.stop_stream(session_info)
+                    for session_info in self.sessions.values()
+                ),
+                *(controller.close() for controller in self._stream_controllers()),
+            )
+        finally:
+            # A stream that cannot be closed must not keep the uploads open.
+            try:
+                if self._clip_uploader is not None:
+                    await self._clip_uploader.close()
+            finally:
+                if self._clip_delegate is not None:
+                    self._clip_delegate.close()
+                if self._buffer is not None:
+                    self._buffer.close()
+                await self.stop_recording_transport()
 
     # ### For client extensions ###
 
@@ -2544,7 +2725,10 @@ class Camera(Accessory):
     def get_snapshot(self, image_size: dict[str, Any]) -> bytes:
         """Return a jpeg of a snapshot from the camera.
 
-        Overwrite to implement getting snapshots from your camera.
+        Overwrite to implement getting snapshots from your camera. Define
+        ``async_get_snapshot`` with the same signature to serve them from a
+        coroutine instead. A controller asks with the ``/resource`` request or,
+        on a camera with a data stream, over HDS; both end up here.
 
         :param image_size: ``dict`` describing the requested image size. Contains the
             keys "image-width" and "image-height"

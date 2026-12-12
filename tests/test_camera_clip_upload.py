@@ -1,0 +1,566 @@
+"""Tests for the upload of a camera's recording option."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+import dataclasses
+import os
+from typing import Any, cast
+from unittest.mock import AsyncMock
+import uuid
+
+import pytest
+
+from pyhap import camera_buffer as cb, hksv_recording
+from pyhap.accessory_driver import AccessoryDriver
+from pyhap.camera import SETUP_TYPES, Camera
+from pyhap.const import __version__
+from pyhap.media import (
+    ClipBufferDelegate,
+    ClipRecordingMediaDelegate,
+    ClipUploader,
+    clip_upload,
+    cmaf,
+    ingest,
+)
+from pyhap.media.clip_upload import UPLOAD_ERROR
+from pyhap.util import base64_to_bytes
+
+from .clip_media import INIT, T0, seconds
+from .conftest import STREAM_SENSOR
+from .media_hap import bridged
+from .media_peer import wait_until
+from .test_camera_buffer import (
+    TOKEN,
+    Hub,
+    _clip_id,
+    _stop_value,
+    _upload_value,
+    _write,
+    driver_fixture,  # noqa: F401 - fixture
+    hub_fixture,  # noqa: F401 - fixture
+)
+from .test_camera_multi_tier import (
+    _setup as setup_multi_tier,
+    _streaming_control as multi_tier_control,
+)
+from .test_media_clip_upload import Sink, payload
+from .test_media_recording_delegate import MEDIUM
+
+# The upload needs the Recording extra.
+pytest.importorskip("httpx")
+pytest.importorskip("h2")
+
+pytestmark = pytest.mark.timeout(30)
+
+SERVICES = (
+    "CameraBufferManagement",
+    "CameraKeyManagement",
+    "CameraClientCertificateManagement",
+)
+EVENT = cb.BufferEventType
+
+
+def recording_delegate() -> ClipRecordingMediaDelegate:
+    """A recording delegate that is never armed."""
+    provider = type("NoProvider", (), {"ffmpeg": "ffmpeg"})()
+    return ClipRecordingMediaDelegate(cast(Any, provider), MEDIUM)
+
+
+def options_of(recording: Any) -> dict[str, Any]:
+    return {
+        "video": {
+            "codec": {"profiles": [], "levels": []},
+            "resolutions": [[1920, 1080, 30]],
+        },
+        "audio": {"codecs": [{"type": "OPUS", "samplerate": 24}]},
+        "address": "127.0.0.1",
+        "recording": recording,
+    }
+
+
+class Rig:
+    """A camera that uploads its clips to a fake publishing point."""
+
+    def __init__(
+        self, driver: AccessoryDriver, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self.log: list[tuple[Any, ...]] = []
+        self.sink = Sink(self.log)
+        monkeypatch.setattr(clip_upload, "_ingest_client", self._connect)
+        self.recording = recording_delegate()
+        self.camera = Camera(options_of({"upload": self.recording}), driver, "Cam")
+        self.camera.set_info_service("1.2.3", "Vendor", "Model", "0001")
+        driver.add_accessory(self.camera)
+        controller = self.camera.buffer_controller
+        assert controller is not None
+        self.controller = controller
+        uploader = self.camera.clip_uploader
+        assert uploader is not None
+        self.uploader = uploader
+        self.clips = self.recording.clips
+
+    def _connect(self, credentials: cb.UploadCredentials, agent: str) -> Sink:
+        self.sink.credentials, self.sink.agent = credentials, agent
+        return self.sink
+
+    def record(self, *indexes: int) -> None:
+        """Add 2 s fragments to the recording."""
+        if self.clips.init is None:
+            self.clips.begin(INIT)
+        for index in indexes:
+            self.clips.add(T0 + seconds(2.0 * index), 2.0, payload(index))
+
+    async def command(self, value: bytes) -> int:
+        status, answer = await _write(
+            self.controller, self.controller._upload_char, value
+        )
+        assert status == 0
+        return _clip_id(answer)
+
+    async def idle(self) -> None:
+        await wait_until(lambda: self.uploader.running == 0)
+
+    def events(self) -> list[tuple[Any, ...]]:
+        return [
+            (event.type, event.session, event.error)
+            for event in self.controller._provisioned.events
+        ]
+
+    def segments(self, session: int, key: cmaf.ContentKey) -> list[bytes]:
+        return [
+            cmaf.unseal(key, body)
+            for path, body, _ in self.sink.objects
+            if path.startswith(f"session_{session}/video/segment_")
+        ]
+
+
+@pytest.fixture(name="rig")
+def rig_fixture(driver: AccessoryDriver, monkeypatch: pytest.MonkeyPatch) -> Rig:
+    return Rig(driver, monkeypatch)
+
+
+# --- The option --------------------------------------------------------------
+
+
+def test_upload_builds_the_controller_and_the_uploader(rig: Rig) -> None:
+    camera, controller = rig.camera, rig.controller
+    assert isinstance(controller, cb.BufferController)
+    assert camera._recording_media is rig.recording
+    delegate = controller.delegate
+    assert isinstance(delegate, ClipBufferDelegate)
+    assert delegate.clips is rig.recording.clips
+    assert isinstance(rig.uploader, ClipUploader)
+    assert delegate.on_clip == rig.uploader.upload
+    assert rig.uploader.controller is controller
+    assert rig.uploader.sensor_id is None
+    # After every other service.
+    assert [service.display_name for service in camera.services[-3:]] == list(SERVICES)
+
+
+async def test_upload_services_move_no_instance_id(
+    stream_camera: Callable[..., Camera],
+) -> None:
+    """Verify the option changes no instance ID of another service."""
+    plain = stream_camera(recording={"delegate": recording_delegate()})
+    recording = recording_delegate()
+    uploading = stream_camera(recording={"upload": recording, "delegate": recording})
+    assert uploading.clip_uploader is not None
+    assert uploading.clip_uploader.sensor_id == STREAM_SENSOR.sensor_uuid
+
+    def instance_ids(camera: Camera) -> list[tuple[str | None, int | None]]:
+        return [
+            (item.display_name, camera.iid_manager.get_iid(item))
+            for service in camera.services
+            for item in (service, *service.characteristics)
+        ]
+
+    before, after = instance_ids(plain), instance_ids(uploading)
+    assert after[: len(before)] == before
+    added = {name for name, _ in after[len(before) :]}
+    assert added.issuperset(SERVICES)
+    assert all(iid is not None for _, iid in after)
+
+
+async def test_camera_without_the_option_has_no_upload(
+    driver: AccessoryDriver,
+) -> None:
+    camera = Camera(options_of({"delegate": recording_delegate()}), driver, "Cam")
+    assert camera.buffer_controller is None
+    assert camera.clip_uploader is None
+    assert all(camera.get_service(name) is None for name in SERVICES)
+
+
+@pytest.mark.parametrize(
+    ("upload", "error", "message"),
+    [
+        (object(), TypeError, "takes a ClipRecordingMediaDelegate"),
+        (True, TypeError, "takes a ClipRecordingMediaDelegate"),
+    ],
+)
+async def test_upload_refuses_another_object(
+    driver: AccessoryDriver, upload: Any, error: type[Exception], message: str
+) -> None:
+    with pytest.raises(error, match=message):
+        Camera(options_of({"upload": upload}), driver, "Cam")
+
+
+async def test_upload_refuses_a_look_alike(driver: AccessoryDriver) -> None:
+    """Verify an object that only looks like the delegate is refused."""
+    real = recording_delegate()
+    look_alike = type("LookAlike", (), {"clips": real.clips, "record": real.record})()
+    with pytest.raises(TypeError, match="takes a ClipRecordingMediaDelegate"):
+        Camera(options_of({"upload": look_alike}), driver, "Cam")
+
+
+async def test_upload_refuses_a_second_sensor(
+    stream_camera: Callable[..., Camera],
+) -> None:
+    second = dataclasses.replace(STREAM_SENSOR, sensor_uuid=uuid.uuid4())
+    with pytest.raises(ValueError, match="a camera with one sensor"):
+        stream_camera(
+            recording={"upload": recording_delegate()},
+            sensors=[STREAM_SENSOR, second],
+        )
+
+
+async def test_upload_refuses_another_delegate(driver: AccessoryDriver) -> None:
+    options = options_of(
+        {"upload": recording_delegate(), "delegate": recording_delegate()}
+    )
+    with pytest.raises(ValueError, match="leave its delegate out"):
+        Camera(options, driver, "Cam")
+
+
+async def test_upload_needs_the_recording_extra(
+    driver: AccessoryDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def missing() -> None:
+        raise ImportError("Uploading clips needs the Recording extra")
+
+    monkeypatch.setattr(ingest, "_httpx", missing)
+    with pytest.raises(ImportError, match="Recording extra"):
+        Camera(options_of({"upload": recording_delegate()}), driver, "Cam")
+
+
+@pytest.mark.parametrize("wiring", ["upload", "by hand", "none"])
+async def test_multi_tier_warning_is_for_cameras_that_do_not_upload(
+    stream_driver: AccessoryDriver,
+    stream_camera: Callable[..., Camera],
+    caplog: pytest.LogCaptureFixture,
+    wiring: str,
+) -> None:
+    """Verify the warning also knows a controller built on the camera by hand."""
+    warning = "do not upload HDS recordings of a camera with multi-tier streams"
+    key = "upload" if wiring == "upload" else "delegate"
+    camera = stream_camera(recording={key: recording_delegate()})
+    if wiring == "by hand":
+        cb.BufferController(camera)
+    bridged(stream_driver, camera)
+    await camera.run()
+    await camera.stop()
+    assert (warning in caplog.text) == (wiring == "none")
+
+
+# --- Without the RTP stream management service -------------------------------
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"video": None, "audio": None}, {"video": None}, {"stream_count": 0}],
+)
+async def test_uploading_camera_needs_no_rtp_service(
+    stream_camera: Callable[..., Camera], options: dict[str, Any]
+) -> None:
+    camera = stream_camera(recording={"upload": recording_delegate()}, **options)
+    assert camera.get_service("CameraRTPStreamManagement") is None
+    assert camera.streaming_status is None
+    assert len(camera._multi_tier) == len(camera._webrtc) == 1
+    names = [service.display_name for service in camera.services]
+    assert names[-3:] == list(SERVICES)
+    assert camera.to_HAP()["services"]
+
+
+async def test_recording_configuration_without_the_rtp_service(
+    stream_camera: Callable[..., Camera],
+) -> None:
+    """Verify the camera still offers the H.264 configuration hubs select."""
+    camera = stream_camera(
+        recording={"upload": recording_delegate()}, video=None, audio=None
+    )
+    service = camera.get_service("CameraRecordingManagement")
+    assert service is not None
+    offered = service.get_characteristic("SupportedVideoRecordingConfiguration")
+    (video,) = hksv_recording.decode_supported_video(base64_to_bytes(offered.value))
+    assert video.codec_type == hksv_recording.VideoCodecType.H264
+    assert video.attributes == [hksv_recording.VideoAttributes(1920, 1080, 30)]
+
+
+async def test_instance_ids_without_the_rtp_service(
+    stream_camera: Callable[..., Camera],
+) -> None:
+    """Verify leaving the service out changes the instance IDs after it."""
+    with_rtp = stream_camera(recording={"upload": recording_delegate()})
+    without = stream_camera(
+        recording={"upload": recording_delegate()}, video=None, audio=None
+    )
+
+    def instance_ids(camera: Camera) -> dict[str | None, int | None]:
+        return {
+            service.display_name: camera.iid_manager.get_iid(service)
+            for service in camera.services
+        }
+
+    before, after = instance_ids(with_rtp), instance_ids(without)
+    before.pop("CameraRTPStreamManagement")
+    assert before.keys() == after.keys()
+    assert before != after
+
+
+@pytest.mark.parametrize("recording", [True, {"delegate": None}])
+async def test_camera_that_does_not_upload_needs_the_rtp_service(
+    stream_camera: Callable[..., Camera], recording: Any
+) -> None:
+    if isinstance(recording, dict):
+        recording = {"delegate": recording_delegate()}
+    with pytest.raises(ValueError, match="or the upload of the recording option"):
+        stream_camera(recording=recording, video=None, audio=None)
+
+
+@pytest.mark.parametrize("audio", [None, {}])
+async def test_video_without_audio_is_refused(
+    stream_camera: Callable[..., Camera], audio: Any
+) -> None:
+    with pytest.raises(ValueError, match="video option needs the audio option"):
+        stream_camera(recording={"upload": recording_delegate()}, audio=audio)
+
+
+async def test_multi_tier_streams_without_the_rtp_service(
+    stream_camera: Callable[..., Camera], multi_tier_delegate: AsyncMock
+) -> None:
+    camera = stream_camera(
+        recording={"upload": recording_delegate()}, video=None, audio=None
+    )
+    answer = await setup_multi_tier(camera)
+    assert answer[SETUP_TYPES["STATUS"]] == b"\x00"
+    assert await multi_tier_control(camera) == 0
+    multi_tier_delegate.handle_start.assert_awaited_once()
+    await camera.stop()
+    multi_tier_delegate.handle_end.assert_awaited_once()
+
+
+# --- Clips -------------------------------------------------------------------
+
+
+async def test_hub_commands_upload_a_clip(rig: Rig, hub: Hub) -> None:
+    """Verify a Start and a Stop of a hub put a sealed clip at its address."""
+    await hub.provision(rig.controller)
+    key = cmaf.content_key(hub.camera_key, hub.key_number)
+    session = os.urandom(8)
+    rig.record(0, 1, 2)
+    assert await rig.command(_upload_value(session, 1, T0 + seconds(2.0))) == 1
+    await wait_until(lambda: len(rig.sink.objects) == 4)
+    assert rig.events() == [(EVENT.SESSION_START, 1, None)]
+    rig.record(3)
+    assert await rig.command(_stop_value(session, T0 + seconds(8.0))) == 1
+    await rig.idle()
+    assert rig.events() == [
+        (EVENT.SESSION_START, 1, None),
+        (EVENT.SESSION_STOP, 1, None),
+    ]
+    assert rig.sink.paths() == [
+        "session_1/index.m3u8",
+        "session_1/video/index.m3u8",
+        "session_1/video/video.init",
+        "session_1/video/segment_1001.m4s",
+        "session_1/video/segment_1002.m4s",
+        "session_1/video/segment_1003.m4s",
+        "session_1/video/index.m3u8",
+    ]
+    assert rig.segments(1, key) == [payload(1), payload(2), payload(3)]
+    assert rig.sink.agent == f"HKSV/3.0 HAP-python/{__version__} (Vendor; Model; 1.2.3)"
+    credentials = rig.sink.credentials
+    assert credentials is not None
+    assert credentials == rig.controller.credentials
+    assert TOKEN in credentials.publishing_point
+
+
+async def test_camera_cuts_at_five_minutes(rig: Rig) -> None:
+    """Verify the camera's uploader is built with the documented clip length."""
+    assert rig.uploader.max_clip_seconds == clip_upload.MAX_CLIP_SECONDS == 300.0
+
+
+async def test_camera_cut_is_joined_by_the_hubs_cut(rig: Rig, hub: Hub) -> None:
+    """Verify a long clip is cut once, by the camera, and the hub's cut joins it."""
+    rig.uploader.max_clip_seconds = 6.0
+    await hub.provision(rig.controller)
+    key = cmaf.content_key(hub.camera_key, hub.key_number)
+    old, new = os.urandom(8), os.urandom(8)
+    rig.record(0, 1, 2, 3, 4)
+    assert await rig.command(_upload_value(old, 1, T0)) == 1
+    # Fragment 3 would end 8 s after the clip's start.
+    await wait_until(lambda: len(rig.events()) == 3)
+    assert rig.events() == [
+        (EVENT.SESSION_START, 1, None),
+        (EVENT.SESSION_STOP, 1, None),
+        (EVENT.SESSION_START, 2, None),
+    ]
+    cut = T0 + seconds(6.0)
+    assert await rig.command(_stop_value(old, cut)) == 1
+    assert await rig.command(_upload_value(new, 1, cut)) == 2
+    delegate = cast(ClipBufferDelegate, rig.controller.delegate)
+    assert len(delegate.running) == 1
+    rig.record(5)
+    assert await rig.command(_stop_value(new, T0 + seconds(12.0))) == 2
+    await rig.idle()
+    assert rig.events()[3:] == [(EVENT.SESSION_STOP, 2, None)]
+    assert rig.segments(1, key) == [payload(0), payload(1), payload(2)]
+    assert rig.segments(2, key) == [payload(3), payload(4), payload(5)]
+    assert rig.controller._provisioned.next_session == 3
+    assert delegate.running == ()
+
+
+async def test_hub_cut_before_the_camera_notices(rig: Rig, hub: Hub) -> None:
+    """Verify a hub's Stop and Start at the bound make two plain clips."""
+    rig.uploader.max_clip_seconds = 6.0
+    await hub.provision(rig.controller)
+    key = cmaf.content_key(hub.camera_key, hub.key_number)
+    old, new = os.urandom(8), os.urandom(8)
+    rig.record(0, 1, 2)
+    assert await rig.command(_upload_value(old, 1, T0)) == 1
+    cut = T0 + seconds(6.0)
+    assert await rig.command(_stop_value(old, cut)) == 1
+    assert await rig.command(_upload_value(new, 1, cut)) == 2
+    rig.record(3, 4)
+    assert await rig.command(_stop_value(new, T0 + seconds(10.0))) == 2
+    await rig.idle()
+    assert rig.segments(1, key) == [payload(0), payload(1), payload(2)]
+    assert rig.segments(2, key) == [payload(3), payload(4)]
+    assert rig.controller._provisioned.next_session == 3
+
+
+async def test_late_stop_past_the_bound(rig: Rig, hub: Hub) -> None:
+    """Verify a Stop past the bound ends the clip the camera carries on in."""
+    rig.uploader.max_clip_seconds = 6.0
+    await hub.provision(rig.controller)
+    key = cmaf.content_key(hub.camera_key, hub.key_number)
+    old = os.urandom(8)
+    rig.sink.gates["session_1/video/segment_1001"] = gate = asyncio.Event()
+    rig.record(0, 1, 2, 3)
+    assert await rig.command(_upload_value(old, 1, T0)) == 1
+    # The Stop comes while the camera has not read up to the bound.
+    assert await rig.command(_stop_value(old, T0 + seconds(8.0))) == 1
+    gate.set()
+    await rig.idle()
+    assert rig.events() == [
+        (EVENT.SESSION_START, 1, None),
+        (EVENT.SESSION_STOP, 1, None),
+        (EVENT.SESSION_START, 2, None),
+        (EVENT.SESSION_STOP, 2, None),
+    ]
+    assert rig.segments(1, key) == [payload(0), payload(1), payload(2)]
+    assert rig.segments(2, key) == [payload(3)]
+    # The Session ID answers for the clip that ended at its Stop.
+    assert await rig.command(_stop_value(old, T0 + seconds(8.0))) == 2
+    assert await rig.command(_upload_value(os.urandom(8), 1, T0 + seconds(8.0))) == 3
+
+
+async def test_refused_object_is_reported_to_the_hub(
+    rig: Rig, hub: Hub, caplog: pytest.LogCaptureFixture
+) -> None:
+    await hub.provision(rig.controller)
+    rig.sink.refused["segment_1002"] = ingest.PutResult(403)
+    rig.record(0, 1, 2)
+    session = os.urandom(8)
+    assert await rig.command(_upload_value(session, 1, T0)) == 1
+    await rig.idle()
+    assert rig.events() == [
+        (EVENT.SESSION_START, 1, None),
+        (EVENT.SESSION_ERROR, 1, UPLOAD_ERROR),
+    ]
+    assert "Dropping clip 1" in caplog.text
+    assert TOKEN not in caplog.text
+    assert hub.camera_key.hex() not in caplog.text
+    # The hub's Stop finds nothing left to stop.
+    assert await rig.command(_stop_value(session, T0 + seconds(6.0))) == 1
+    assert rig.uploader.running == 0
+
+
+# --- Shutdown and unpairing --------------------------------------------------
+
+
+async def test_stop_ends_the_uploads(rig: Rig, hub: Hub) -> None:
+    await hub.provision(rig.controller)
+    rig.sink.gates["segment_1002"] = asyncio.Event()
+    rig.record(0, 1, 2)
+    assert await rig.command(_upload_value(os.urandom(8), 1, T0)) == 1
+    await wait_until(lambda: len(rig.sink.objects) == 4)
+    delegate = cast(ClipBufferDelegate, rig.controller.delegate)
+    (clip,) = delegate.running
+    await rig.camera.stop()
+    assert rig.uploader.running == 0
+    assert clip.ended
+    assert rig.sink.closed == 1
+    # The clip ends with the fragment the publishing point holds.
+    assert rig.events() == [
+        (EVENT.SESSION_START, 1, None),
+        (EVENT.SESSION_STOP, 1, None),
+    ]
+    key = cmaf.content_key(hub.camera_key, hub.key_number)
+    assert rig.segments(1, key) == [payload(0)]
+    assert rig.sink.body("session_1/video/index.m3u8") == (
+        cmaf.media_playlist("video", key, 6, [2.0]).encode()
+    )
+    assert rig.clips.init is None
+
+
+async def test_stop_ends_the_uploads_after_a_failure(
+    rig: Rig, hub: Hub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify a stream that cannot be closed keeps no upload open."""
+    await hub.provision(rig.controller)
+    rig.sink.gates["segment_1002"] = asyncio.Event()
+    rig.record(0, 1, 2)
+    assert await rig.command(_upload_value(os.urandom(8), 1, T0)) == 1
+    await wait_until(lambda: len(rig.sink.objects) == 4)
+    delegate = cast(ClipBufferDelegate, rig.controller.delegate)
+    (clip,) = delegate.running
+
+    async def fail(session_info: dict[str, Any]) -> None:
+        raise OSError("close")
+
+    monkeypatch.setattr(rig.camera, "stop_stream", fail)
+    rig.camera.sessions["stream"] = {"id": "stream"}
+    with pytest.raises(OSError, match="close"):
+        await rig.camera.stop()
+    assert rig.uploader.running == 0
+    assert clip.ended
+    assert rig.sink.closed == 1
+    assert rig.camera.recording_transport_port is None
+
+
+async def test_unpairing_drops_the_uploads(rig: Rig, hub: Hub) -> None:
+    """Verify the clips on their way end with the credentials."""
+    await hub.provision(rig.controller)
+    rig.sink.gates["segment_1002"] = asyncio.Event()
+    rig.record(0, 1, 2)
+    assert await rig.command(_upload_value(os.urandom(8), 1, T0)) == 1
+    await wait_until(lambda: len(rig.sink.objects) == 4)
+    delegate = cast(ClipBufferDelegate, rig.controller.delegate)
+    (clip,) = delegate.running
+    # The hub's pairing is the only one: removing it unpairs the camera.
+    (client,) = rig.camera.driver.state.paired_clients
+    rig.camera.driver.unpair(client)
+    assert rig.controller.credentials is None
+    assert clip.ended
+    await rig.idle()
+    await wait_until(lambda: rig.sink.closed == 1)
+    # Nothing was written into the state of the next pairing.
+    assert rig.events() == []
+    assert len(rig.sink.objects) == 4
+    # The camera uploads again once a hub has provisioned it.
+    await hub.provision(rig.controller)
+    assert await rig.command(_upload_value(os.urandom(8), 1, T0)) == 1
+    assert await rig.command(_stop_value(os.urandom(8), T0)) == 0
+    await rig.camera.stop()

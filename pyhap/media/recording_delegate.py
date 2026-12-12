@@ -36,12 +36,13 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, Callable, Sequence
+import contextlib
 from functools import partial
 import logging
 from typing import Protocol
 
 from pyhap import hksv3, hksv_recording
-from pyhap.hds_recording import RecordingPacket, fmp4_recording_packets
+from pyhap.hds_recording import ByteReader, RecordingPacket, fmp4_recording_packets
 
 from .pool import ChannelLease, RecorderLike
 from .recording import recording_ffmpeg_args
@@ -289,6 +290,37 @@ class RecordingMediaDelegate:
         if lease is not None:
             await lease.release()
 
+    def _command(
+        self,
+        selected: hksv_recording.SelectedRecordingConfiguration,
+        audio: bool,
+        source_audio: bool,
+    ) -> list[str]:
+        """The transcoder command of a recording."""
+        return recording_ffmpeg_args(
+            selected,
+            audio=audio,
+            source_audio=source_audio,
+            ffmpeg=self.ffmpeg,
+            video_encoder=self.video_encoder,
+            encoder_args=self.encoder_args,
+        )
+
+    def _output_limit(self) -> tuple[int, str]:
+        """The unread output a recording may hold, and the error beyond it."""
+        return MAX_PENDING_OUTPUT, "the hub reads the recording too slowly"
+
+    async def _packets(
+        self, reader: ByteReader, origin: Callable[[], float | None]
+    ) -> AsyncGenerator[RecordingPacket, None]:
+        """The hub's packets from the transcoder's output.
+
+        ``origin`` gives the Unix time the recording's first picture arrived
+        at, ``None`` while that is not known.
+        """
+        async for packet in fmp4_recording_packets(reader):
+            yield packet
+
     async def record(
         self,
         selected: hksv_recording.SelectedRecordingConfiguration,
@@ -307,13 +339,15 @@ class RecordingMediaDelegate:
             if recorder.recording:
                 raise RecordingError("A recording runs already")
             errors: list[str] = []
+            limit, beyond = self._output_limit()
 
             def overflow() -> None:
-                errors.append("the hub reads the recording too slowly")
+                errors.append(beyond)
                 recorder.on_data = None
                 reader.feed_eof()
 
-            reader = _BoundedReader(MAX_PENDING_OUTPUT, overflow)
+            reader = _BoundedReader(limit, overflow)
+            origins: list[float] = []
 
             def ended(error: str | None) -> None:
                 if error is not None:
@@ -321,50 +355,53 @@ class RecordingMediaDelegate:
                 reader.feed_eof()
 
             try:
-                command = recording_ffmpeg_args(
+                command = self._command(
                     selected,
-                    audio=audio,
-                    source_audio=self._lease is not None
-                    and self._lease.source.has_audio,
-                    ffmpeg=self.ffmpeg,
-                    video_encoder=self.video_encoder,
-                    encoder_args=self.encoder_args,
+                    audio,
+                    self._lease is not None and self._lease.source.has_audio,
                 )
                 recorder.on_data = reader.feed_data
                 recorder.on_ended = ended
+                recorder.on_origin = origins.append
                 await recorder.start(
                     command, selected.recording.prebuffer_length_ms / 1000
                 )
             except BaseException:
                 recorder.on_data = None
                 recorder.on_ended = None
+                recorder.on_origin = None
                 if not self.buffering:
                     await self._release()
                 raise
-        packets = fmp4_recording_packets(reader)
+        packets = self._packets(reader, lambda: origins[0] if origins else None)
         received = 0
         try:
-            while True:
-                # The init segment and the first fragment are due by the
-                # deadline. It never spans a yield, and a timeout ends
-                # ``packets`` by cancelling it.
-                try:
-                    async with asyncio.timeout_at(deadline if received < 2 else None):
-                        packet = await anext(packets, None)
-                except TimeoutError:
-                    raise RecordingError(
-                        f"No video to record within {self.first_video_timeout:g} s:"
-                        " the camera sent no H.265 IRAP picture or stopped after one"
-                    ) from None
-                if packet is None or (packet.is_last and errors):
-                    break
-                received += 1
-                yield packet
+            async with contextlib.aclosing(packets):
+                while True:
+                    # The init segment and the first fragment are due by the
+                    # deadline. It never spans a yield, and a timeout ends
+                    # ``packets`` by cancelling it.
+                    try:
+                        async with asyncio.timeout_at(
+                            deadline if received < 2 else None
+                        ):
+                            packet = await anext(packets, None)
+                    except TimeoutError:
+                        timeout = self.first_video_timeout
+                        raise RecordingError(
+                            f"No video to record within {timeout:g} s: the camera"
+                            " sent no H.265 IRAP picture or stopped after one"
+                        ) from None
+                    if packet is None or (packet.is_last and errors):
+                        break
+                    received += 1
+                    yield packet
             if errors:
                 raise RecordingError(errors[0])
         finally:
             recorder.on_data = None
             recorder.on_ended = None
+            recorder.on_origin = None
             await recorder.stop()
             if not self.buffering:
                 async with self._lock:
