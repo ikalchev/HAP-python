@@ -43,7 +43,7 @@ def test_srp_basic() -> None:
         == 8891118944006259431156568541843809053371474718154946070525699599564743247786811275097952247025117806925219847643897478119979876683245412022290811230509536  # noqa: E501  # SRP test vector
     )
     assert (
-        verifier.get_session_key()
+        verifier.K
         == 7776966363435436003301596680621751479448170893927097125414524508260409807602643597201957531811064094375727460485526402929080964822225092649470633176208468  # noqa: E501  # SRP test vector
     )
     assert (
@@ -148,7 +148,7 @@ def test_srp_matches_adk(case: str, send_A: Callable[[bytes], bytes]) -> None:
     server.set_A(send_A(int_bytes(pow(CTX["g"], a, CTX["N"]))))
     K, M, HAMK = (bytes.fromhex(value) for value in ADK_VECTORS[case])
     assert (server.Kb, server.M, server.HAMK) == (K, M, HAMK)
-    assert server.get_session_key() == int.from_bytes(K, "big")
+    assert server.K == int.from_bytes(K, "big")
     assert server.verify(M) == HAMK
 
 
@@ -174,7 +174,7 @@ def test_srp_accepts_controller_encoding(name: str, case: str) -> None:
     server, proof = _server_and_proof(name, case)
     assert server.verify(proof.M) == proof.HAMK
     assert (server.M, server.Kb, server.HAMK) == (proof.M, proof.K, proof.HAMK)
-    assert server.get_session_key() == int.from_bytes(proof.K, "big")
+    assert server.K == int.from_bytes(proof.K, "big")
 
 
 @pytest.mark.parametrize(("name", "case"), PAIRING_CASES)

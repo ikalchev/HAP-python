@@ -41,8 +41,7 @@ class Server:
     ``verify()``). After ``verify()`` returns HAMK, ``Kb`` holds the session
     key bytes of the matched transcript; for the ADK transcript, the full
     64-byte digest, which can start with a zero byte. Callers derive the
-    pair-setup keys from ``Kb``; ``get_session_key()`` returns the same key as
-    an integer, which loses leading zero bytes.
+    pair-setup keys from ``Kb``.
     """
 
     def __init__(
@@ -189,6 +188,3 @@ class Server:
             return None
         self._use(match)
         return self.HAMK
-
-    def get_session_key(self) -> Any | None:
-        return self.K
