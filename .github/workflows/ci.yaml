@@ -23,7 +23,7 @@ jobs:
         python -m pip install --upgrade pip
         pip install tox tox-gh
     - name: Test with tox
-      run: tox -- -n 8
+      run: tox -- -n logical
     - name: Lint with tox
       run: TOXENV=lint tox
     - name: Type check with tox
@@ -45,7 +45,7 @@ jobs:
         python -m pip install --upgrade pip
         pip install tox tox-gh
     - name: Test with tox
-      run: TOXENV=codecov tox -- -n 8
+      run: TOXENV=codecov tox -- -n logical
     - name: Upload coverage to Codecov
       uses: codecov/codecov-action@v7
       with:
