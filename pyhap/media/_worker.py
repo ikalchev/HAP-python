@@ -249,6 +249,9 @@ class _Server:
         recorder.on_ended = lambda error: self.send(
             {"event": "rec_ended", "session": session_id, "error": error}
         )
+        recorder.on_origin = lambda origin: self.send(
+            {"event": "rec_origin", "session": session_id, "origin": origin}
+        )
 
         def closed(reason: str) -> None:
             self._sessions.pop(session_id, None)

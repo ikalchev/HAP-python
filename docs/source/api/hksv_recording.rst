@@ -31,6 +31,10 @@ Packets
 .. autoclass:: pyhap.hds_recording.RecordingReason
    :members:
 
+.. autofunction:: pyhap.hds_recording.fmp4_recording_packets
+
+.. autofunction:: pyhap.hds_recording.fmp4_recording_segments
+
 Recording producer
 ==================
 

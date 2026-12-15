@@ -111,6 +111,7 @@ class RecorderLike(Protocol):
     on_data: Callable[[bytes], None] | None
     on_ended: Callable[[str | None], None] | None
     on_closed: Callable[[str], None] | None
+    on_origin: Callable[[float], None] | None
 
     @property
     def closed(self) -> bool:

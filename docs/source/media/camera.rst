@@ -35,10 +35,14 @@ the full list):
      - What it adds
    * - ``video``, ``audio``
      - The classic ``CameraRTPStreamManagement`` service: live view over
-       RTP/SRTP, negotiated per session.
+       RTP/SRTP, negotiated per session. Optional for a camera with
+       ``multi_tier`` that uploads its clips, see
+       :ref:`media-clip-recording`.
    * - ``recording``
      - HomeKit Secure Video recording: the controller configures what to
-       record, and the camera uploads fragments over the HomeKit Data Stream.
+       record, and the camera sends fragments over the HomeKit Data Stream.
+       With ``upload``, the camera also uploads the clips a hub picks
+       itself, in H.265.
    * - ``sensors``
      - The 17.99 camera capabilities and motion zones: the image sensors of
        the camera (e.g. one motion sensor, or one per zone), each with its
@@ -76,7 +80,10 @@ your methods:
   — switch parameters of a running stream.
 * :meth:`Camera.stop_stream <pyhap.camera.Camera.stop_stream>` — end it.
 * :meth:`Camera.get_snapshot <pyhap.camera.Camera.get_snapshot>` — serve a
-  still image in the requested size.
+  still image in the requested size. A controller asks for it with the
+  ``/resource`` request or, on a camera with ``recording``, over the HomeKit
+  Data Stream. Observed with iOS 27: a camera with the Camera Buffer
+  Management service is only asked the latter way.
 
 All of the media hooks may be coroutines; a controller's request waits for
 them, so they must answer quickly (see :doc:`/advanced/async`).
@@ -131,7 +138,123 @@ short: an input resolver and the media worker's own request timeout decide how
 long it takes. A camera whose keyframe interval is longer than the bound needs
 a prebuffer. Observed with iOS and tvOS 27: hubs
 do not upload the HDS recordings of a camera that also has ``multi_tier``,
-so they never appear in the Home app. Use recording on cameras without it.
+so they never appear in the Home app. Use recording on cameras without it,
+or let the camera upload its clips itself, see below.
+
+.. _media-clip-recording:
+
+Recordings of a camera that uploads its clips
+---------------------------------------------
+
+.. note::
+   HomeKit Secure Video 17.99 is a Developer Preview: this API is
+   experimental and may change.
+
+A camera with the Camera Buffer Management service (see
+:doc:`/api/camera_buffer`) uploads its clips itself, in H.265. It still
+sends each recording to a home hub over the data stream: the hub analyses
+the fragments and answers with the clips to upload, named by the times of
+their fragments.
+:class:`~pyhap.media.clip_recording.ClipRecordingMediaDelegate` makes these
+recordings from one channel:
+
+.. code-block:: python
+
+    from pyhap.media.clip_recording import ClipRecordingMediaDelegate
+
+    recording = ClipRecordingMediaDelegate(provider, tier, prebuffer_ms=4000)
+    camera = Camera({..., "recording": {"upload": recording}}, driver, "Camera")
+
+``upload`` takes the place of ``delegate`` in the ``recording`` option. The
+camera records with the delegate, adds the Camera Buffer Management, Camera
+Key Management and Camera Client Certificate Management services after its
+other services, and uploads each clip a hub commands with a
+:class:`~pyhap.media.clip_upload.ClipUploader`: sealed under the Camera Key,
+to the publishing point the hub provisioned, while the hub still pulls the
+recording. This needs the ``Recording`` extra, without it the camera raises
+``ImportError`` when it is built. The camera has one sensor, and an
+override of ``handle_recording_stream`` has to yield the packets of the
+default: the clips are cut from what the default records. Only cameras with
+``multi_tier`` were tried with home hubs.
+
+* A clip whose upload fails is dropped and reported to the hub as a failed
+  session, with a warning in the log. Nothing is kept or sent again later.
+* A clip holds at most five minutes. The camera ends a longer one itself
+  and carries on at once in a new clip. Hubs on tvOS 27 were seen to cut a
+  recording at the same length; such a Start joins the clip the camera has
+  begun.
+* Stopping the camera ends the clips on their way with the fragments
+  already sent: each gets its closing playlist. Observed with tvOS 27: such
+  a clip stays in the Home app at that length. Removing the last pairing
+  drops the uploads and what the hub provisioned.
+
+A camera with ``multi_tier`` that uploads its clips needs no ``video`` and
+``audio`` options. Without them it has no ``CameraRTPStreamManagement``
+service and produces no H.264 at all: live view runs over the multi-tier and
+WebRTC services, recordings are uploaded in H.265.
+
+* Controllers that do not know the 17.99 services cannot view such a
+  camera.
+* Without ``upload`` the options stay required. Observed with iOS 27: a
+  camera with neither the RTP stream management service nor the Camera
+  Buffer Management service is shown as not responding.
+* Observed with home hubs on tvOS 27: they record a camera without the
+  service like one with it.
+* Choose before the camera is paired. Leaving the service out changes the
+  instance IDs of the services after it, and when it was taken from a
+  paired camera, the hubs stopped recording that camera and did not start
+  again when the service came back (observed once).
+
+It differs from the H.264 recording above:
+
+* The channel's H.265 is recorded as it is; ffmpeg only repackages it and
+  encodes the sound to AAC. A recording costs no video transcode. Size,
+  frame rate and bit rate are the channel's, not what the hub selected, and
+  a fragment is as long as the channel's IRAP interval: give the channel an
+  IRAP picture every few seconds. The sample entry is ``hvc1``; with
+  ``hev1`` a hub ends the recording (observed with tvOS 27).
+* The Camera Recording Management service offers the H.264 recording
+  configurations all the same, and a hub selects one of them. Observed with
+  tvOS 27: hubs take the H.265 recordings of such a camera, and a camera
+  that named H.265 in the offered configuration was not recorded (observed
+  once).
+* Each fragment starts with a ``prft`` box, written by HAP-python, that
+  states when the fragment begins: the wall clock time the recording's first
+  picture arrived, plus the media time since. With a prebuffer that is in
+  the past. A hub counts the same way, from the time of the first fragment
+  (observed with tvOS 27), so its commands name the fragments exactly.
+* The fragments also go into a :class:`~pyhap.media.clip_buffer.ClipBuffer`,
+  :attr:`~pyhap.media.clip_recording.ClipRecordingMediaDelegate.clips`, and
+  stay there for a minute after the recording ended.
+
+:class:`~pyhap.media.clip_recording.ClipBufferDelegate` takes the hub's
+commands from the :class:`~pyhap.camera_buffer.BufferController`. For each
+clip the hub starts it calls ``on_clip`` with the command and a
+:class:`~pyhap.media.clip_buffer.Clip`: the initialization segment and an
+asynchronous iterator over the clip's whole fragments, from the one that
+holds the start time to the one that ends at the stop time. The hub's stop
+can come after the recording has ended, so a clip holds its newest fragment
+back until the next one arrives or the stop is known. The hub's verdicts
+are noted on the fragments and change no clip.
+
+To do something else with the clips, give the recording as ``delegate``
+and build the controller yourself:
+
+.. code-block:: python
+
+    from pyhap.camera_buffer import BufferController
+    from pyhap.media.clip_recording import ClipBufferDelegate
+
+    camera = Camera({..., "recording": {"delegate": recording}}, driver, "Camera")
+
+    def on_clip(upload, clip):
+        # start a task: clip.init, then "async for fragment in clip"
+        ...
+
+    buffer = BufferController(camera, ClipBufferDelegate(recording.clips, on_clip))
+
+Such a camera keeps its ``video`` and ``audio`` options: only the ``upload``
+option lets a camera leave them out.
 
 :attr:`~pyhap.camera.Camera.recording_active` and
 :attr:`~pyhap.camera.Camera.recording_audio_active` tell whether the hub turned
@@ -321,6 +444,57 @@ the ``hook_timeout`` the answer has: with a short one, an answer that takes
 more than a second is missed. Without an instance, and for a name that does
 not resolve, the controller is only reached when its own connectivity checks
 get to the camera.
+
+.. _media-camera-without-h264:
+
+A camera without H.264
+----------------------
+
+.. note::
+   HomeKit Secure Video 17.99 is a Developer Preview: this API is
+   experimental and may change.
+
+With the three delegates of the media core a camera needs no H.264 at all:
+live view runs over the multi-tier and WebRTC services, and the camera
+uploads its recordings itself (see :ref:`media-clip-recording`). Leave the
+``video`` and ``audio`` options out and give the recording as ``upload``:
+
+.. code-block:: python
+
+    from pyhap import hksv3
+    from pyhap.camera import Camera
+    from pyhap.media.clip_recording import ClipRecordingMediaDelegate
+    from pyhap.media.ffmpeg import FFmpegSourceProvider
+    from pyhap.media.multi_tier_delegate import MultiTierMediaDelegate
+    from pyhap.media.webrtc_delegate import WebRTCMediaDelegate
+    from pyhap.media.worker import MediaWorker
+
+    # sensor: the pyhap.hksv3.SensorConfiguration of the camera
+    worker = MediaWorker()
+    provider = FFmpegSourceProvider(
+        {"high": [...], "medium": [...], "low": [...]}, worker=worker
+    )
+    # Records the sensor's first video encoding.
+    recording = ClipRecordingMediaDelegate(
+        provider, hksv3.tiers_from_sensor(sensor)[0], prebuffer_ms=4000
+    )
+    camera = Camera(
+        {
+            "address": "192.168.1.226",
+            "sensors": [sensor],
+            "global_operating_mode": [],
+            "multi_tier": {"delegate": MultiTierMediaDelegate(provider)},
+            "webrtc": {"delegate": WebRTCMediaDelegate(provider)},
+            "recording": {"upload": recording},
+        },
+        driver,
+        "Camera",
+    )
+
+This needs the ``WebRTC`` and ``Recording`` extras. The camera has no
+``CameraRTPStreamManagement`` service: controllers that do not know the
+17.99 services cannot view it, and whether it has the service is to be
+chosen before it is paired.
 
 Talkback
 ========

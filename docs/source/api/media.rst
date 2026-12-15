@@ -58,8 +58,182 @@ HKSV recording
 .. autoclass:: pyhap.media.recording.PrebufferRing
    :members:
 
+.. autofunction:: pyhap.media.recording.recording_ffmpeg_args
+
+.. autofunction:: pyhap.media.recording.passthrough_ffmpeg_args
+
 .. autoclass:: pyhap.media.mpegts.MpegTsMuxer
    :members:
+
+Clip packaging
+==============
+
+.. automodule:: pyhap.media.cmaf
+   :no-members:
+
+.. autofunction:: pyhap.media.cmaf.content_key
+
+.. autoclass:: pyhap.media.cmaf.ContentKey
+   :members:
+
+.. autofunction:: pyhap.media.cmaf.seal
+
+.. autofunction:: pyhap.media.cmaf.unseal
+
+.. autofunction:: pyhap.media.cmaf.seal_text
+
+.. autofunction:: pyhap.media.cmaf.unseal_text
+
+.. autofunction:: pyhap.media.cmaf.start_time_text
+
+.. autoclass:: pyhap.media.cmaf.Rendition
+   :members:
+
+.. autofunction:: pyhap.media.cmaf.multivariant_playlist
+
+.. autofunction:: pyhap.media.cmaf.media_playlist
+
+.. autofunction:: pyhap.media.cmaf.segment_seconds
+
+.. autofunction:: pyhap.media.cmaf.segment_name
+
+.. autofunction:: pyhap.media.cmaf.init_name
+
+.. autofunction:: pyhap.media.cmaf.parse_init
+
+.. autoclass:: pyhap.media.cmaf.InitInfo
+   :members:
+
+.. autoclass:: pyhap.media.cmaf.TrackInfo
+   :members:
+
+.. autofunction:: pyhap.media.cmaf.cmaf_header
+
+.. autofunction:: pyhap.media.cmaf.parse_fragment
+
+.. autoclass:: pyhap.media.cmaf.FragmentInfo
+   :members:
+
+.. autofunction:: pyhap.media.cmaf.prft_box
+
+.. autofunction:: pyhap.media.cmaf.ntp_time
+
+.. autofunction:: pyhap.media.cmaf.unix_time
+
+Clip recording
+==============
+
+.. automodule:: pyhap.media.clip_recording
+   :no-members:
+
+.. autoclass:: pyhap.media.clip_recording.ClipRecordingMediaDelegate
+   :members:
+   :special-members: __init__
+
+.. autoclass:: pyhap.media.clip_recording.ClipBufferDelegate
+   :members:
+
+.. autoclass:: pyhap.media.clip_recording.FragmentDater
+   :members:
+
+.. autoclass:: pyhap.media.clip_recording.DatedFragment
+   :members:
+
+.. autodata:: pyhap.media.clip_recording.CLIP_RETENTION
+
+Clip buffer
+===========
+
+.. automodule:: pyhap.media.clip_buffer
+   :no-members:
+
+.. autoclass:: pyhap.media.clip_buffer.ClipBuffer
+   :members:
+
+.. autoclass:: pyhap.media.clip_buffer.Clip
+   :members:
+
+.. autoclass:: pyhap.media.clip_buffer.ClipFragment
+   :members:
+
+.. autodata:: pyhap.media.clip_buffer.DEFAULT_MAX_SECONDS
+
+.. autodata:: pyhap.media.clip_buffer.DEFAULT_MAX_BYTES
+
+.. autodata:: pyhap.media.clip_buffer.FRAGMENT_TIMEOUT
+
+.. autodata:: pyhap.media.clip_buffer.STOP_GRACE
+
+.. autodata:: pyhap.media.clip_buffer.TOLERANCE
+
+The values of :attr:`Clip.reason <pyhap.media.clip_buffer.Clip.reason>`:
+
+.. autodata:: pyhap.media.clip_buffer.ENDED_STOPPED
+
+.. autodata:: pyhap.media.clip_buffer.ENDED_RECORDING
+
+.. autodata:: pyhap.media.clip_buffer.ENDED_NEW_RECORDING
+
+.. autodata:: pyhap.media.clip_buffer.ENDED_NO_RECORDING
+
+.. autodata:: pyhap.media.clip_buffer.ENDED_OTHER_RECORDING
+
+.. autodata:: pyhap.media.clip_buffer.ENDED_TIMEOUT
+
+.. autodata:: pyhap.media.clip_buffer.ENDED_BEHIND
+
+.. autodata:: pyhap.media.clip_buffer.ENDED_CLOSED
+
+Clip uploader
+=============
+
+.. automodule:: pyhap.media.clip_upload
+   :no-members:
+
+.. autoclass:: pyhap.media.clip_upload.ClipUploader
+   :members:
+
+.. autoclass:: pyhap.media.clip_upload.ClipSink
+   :members:
+
+.. autodata:: pyhap.media.clip_upload.MAX_CLIP_SECONDS
+
+.. autodata:: pyhap.media.clip_upload.MAX_UPLOADS
+
+.. autodata:: pyhap.media.clip_upload.CLOSE_TIMEOUT
+
+.. autodata:: pyhap.media.clip_upload.MIN_TARGET_DURATION
+
+.. autodata:: pyhap.media.clip_upload.PEAK_HEADROOM
+
+.. autodata:: pyhap.media.clip_upload.RENDITION
+
+.. autodata:: pyhap.media.clip_upload.UPLOAD_ERROR
+
+Publishing point client
+=======================
+
+.. automodule:: pyhap.media.ingest
+   :no-members:
+
+.. autoclass:: pyhap.media.ingest.IngestClient
+   :members:
+   :special-members: __init__
+
+.. autoclass:: pyhap.media.ingest.PutResult
+   :members:
+
+.. autofunction:: pyhap.media.ingest.user_agent
+
+.. autofunction:: pyhap.media.ingest.require_http2
+
+.. autodata:: pyhap.media.ingest.MAX_RETRIES
+
+.. autodata:: pyhap.media.ingest.DEFAULT_TIMEOUT
+
+.. autodata:: pyhap.media.ingest.SLOW_UPLINK
+
+.. autodata:: pyhap.media.ingest.KEEPALIVE
 
 WebRTC
 ======
@@ -138,8 +312,14 @@ Errors
 .. autoclass:: pyhap.media.transport.TransportError
    :members:
 
+.. autoclass:: pyhap.media.ingest.IngestError
+   :members:
+
 .. autoclass:: pyhap.media.sdp.SdpError
    :members:
 
 .. autoclass:: pyhap.media.sframe.SFrameError
+   :members:
+
+.. autoclass:: pyhap.media.cmaf.CmafError
    :members:
