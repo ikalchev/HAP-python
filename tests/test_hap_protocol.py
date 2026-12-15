@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import errno
+import socket
 import time
 from typing import Any, NoReturn, cast
 from unittest.mock import MagicMock, Mock, patch
@@ -1471,3 +1472,32 @@ async def test_explicit_close(driver: AccessoryDriver) -> None:
     transport_ = hap_proto.transport
     assert transport_ is not None
     assert transport_.is_closing() is True
+
+
+def test_connection_made_enables_keepalive(driver: AccessoryDriver) -> None:
+    """Accepted sockets have TCP keepalive enabled."""
+    driver.add_accessory(Accessory(driver, "TestAcc"))
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        info = {"peername": ("1.2.3.4", 5), "socket": sock}
+        transport = MagicMock(get_extra_info=Mock(side_effect=info.get))
+        hap_proto = hap_protocol.HAPServerProtocol(MagicMock(), {}, driver)
+        hap_proto.connection_made(transport)
+
+        assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            assert (
+                sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE)
+                == hap_protocol.KEEPALIVE_IDLE_SECONDS
+            )
+
+
+def test_connection_made_survives_keepalive_failure(driver: AccessoryDriver) -> None:
+    """A socket that refuses keepalive options still gets a working connection."""
+    driver.add_accessory(Accessory(driver, "TestAcc"))
+    sock = Mock(setsockopt=Mock(side_effect=OSError))
+    info = {"peername": ("1.2.3.4", 5), "socket": sock}
+    transport = MagicMock(get_extra_info=Mock(side_effect=info.get))
+    hap_proto = hap_protocol.HAPServerProtocol(MagicMock(), {}, driver)
+    hap_proto.connection_made(transport)
+
+    assert hap_proto.transport is transport

@@ -16,6 +16,13 @@ Sections
 ### Developers
 -->
 
+## [Unreleased]
+
+### Fixed
+- Enable TCP keepalive on controller connections, so that connections whose
+  close never reached the accessory are dropped after about 20 minutes instead
+  of accumulating until the 90 hour idle timeout.
+
 ## [6.0.1] - 2026-12-14
 
 ### Fixed
