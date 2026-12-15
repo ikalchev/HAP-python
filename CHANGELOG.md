@@ -102,6 +102,20 @@ Sections
   its recordings when it starts (`Camera.run()`), no longer when it is
   built: a `BufferController` may be built on the camera after it.
 
+## [6.0.1] - 2026-12-14
+
+### Fixed
+- Match SRP pair-setup proofs to Apple's HomeKit ADK encoding, while still
+  accepting the proof encodings of other controllers.
+  [#609](https://github.com/ikalchev/HAP-python/pull/609)
+- Decrypt a frame of exactly `MIN_BLOCK_LENGTH` bytes immediately instead of
+  buffering it until more data arrives.
+  [#608](https://github.com/ikalchev/HAP-python/pull/608)
+
+### Developers
+- CI: let xdist pick the worker count instead of a fixed `-n 8`.
+  [#607](https://github.com/ikalchev/HAP-python/pull/607)
+
 ## [6.0.0] - 2026-12-11
 
 ### Added

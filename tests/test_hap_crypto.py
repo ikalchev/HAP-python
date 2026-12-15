@@ -109,3 +109,33 @@ def test_decrypt_interleaved_chunks() -> None:
     assert b"".join(parts) == plaintext
     # Everything was drained; only a partial frame would remain buffered.
     assert accessory.decrypt() == b""
+
+
+def test_decrypt_minimal_block_boundary() -> None:
+    """Test a frame of exactly MIN_BLOCK_LENGTH is decrypted immediately.
+
+    The smallest legal block (2-byte length + 1-byte payload + 16-byte tag)
+    is exactly MIN_BLOCK_LENGTH bytes. It must not be left buffered waiting
+    for more data, or the peer goes "no answer" until another frame arrives.
+    """
+    key = b"mykeydsfdsfdsfsdfdsfsdf"
+
+    client = hap_crypto.HAPCrypto(key, client_side=True)
+    accessory = hap_crypto.HAPCrypto(key)
+
+    encrypted = bytes(b"".join(client.encrypt(b"x")))
+    assert len(encrypted) == accessory.MIN_BLOCK_LENGTH
+
+    # The whole minimal frame arrives at once and must be decrypted now.
+    accessory.receive_data(encrypted)
+    assert accessory.decrypt() == b"x"
+    assert accessory.decrypt() == b""
+
+    # One byte short of a minimal frame must stay buffered, not decrypt.
+    client2 = hap_crypto.HAPCrypto(key, client_side=True)
+    accessory2 = hap_crypto.HAPCrypto(key)
+    encrypted2 = bytes(b"".join(client2.encrypt(b"y")))
+    accessory2.receive_data(encrypted2[:-1])
+    assert accessory2.decrypt() == b""
+    accessory2.receive_data(encrypted2[-1:])
+    assert accessory2.decrypt() == b"y"

@@ -95,7 +95,7 @@ class HAPCrypto:
         # result with ``+=`` is quadratic in the number of blocks for large bodies.
         result = []
 
-        while len(crypt_in_buffer) > self.MIN_BLOCK_LENGTH:
+        while len(crypt_in_buffer) >= self.MIN_BLOCK_LENGTH:
             block_length_bytes = crypt_in_buffer[:length_length]
             block_size = UNPACK_LENGTH(block_length_bytes)[0]
             data_size = block_size + tag_length
