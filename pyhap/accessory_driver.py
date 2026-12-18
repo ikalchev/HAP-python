@@ -1944,6 +1944,8 @@ class AccessoryDriver:
         status = self._write_permission_status(
             char, value, request.is_admin, timed_write, client_addr
         )
+        if status is None and not acc.available:
+            status = HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE
         if status is not None:
             results[aid][iid] = {HAP_REPR_STATUS: status}
             return
