@@ -102,6 +102,11 @@ Sections
   its recordings when it starts (`Camera.run()`), no longer when it is
   built: a `BufferController` may be built on the camera after it.
 
+### Fixed
+- Enable TCP keepalive on controller connections, so that connections whose
+  close never reached the accessory are dropped after about 20 minutes instead
+  of accumulating until the 90 hour idle timeout.
+
 ## [6.0.1] - 2026-12-14
 
 ### Fixed
