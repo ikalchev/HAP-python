@@ -285,14 +285,20 @@ class RecordingStreamManager:
         if len(self._snapshots) >= MAX_SNAPSHOT_STREAMS:
             return self._reject(RecordingReason.BUSY)
         width, height = cast(tuple[int, int], size)
-        self._snapshots[stream_id] = asyncio.get_running_loop().create_task(
+        task = asyncio.get_running_loop().create_task(
             self._send_snapshot(stream_id, width, height)
         )
+        self._snapshots[stream_id] = task
+        # Not in the task: one that is cancelled right away never runs.
+        task.add_done_callback(lambda _: self._snapshots.pop(stream_id, None))
         return HDSStatus.SUCCESS, {"status": HDSStatus.SUCCESS}
 
     async def _send_snapshot(self, stream_id: int, width: int, height: int) -> None:
-        self._connection.track_task(asyncio.current_task())
+        task = asyncio.current_task()
+        assert task is not None  # noqa: S101
+        self._connection.track_task(task)
         assert self._snapshot_delegate is not None  # noqa: S101
+        image = b""
         try:
             async with asyncio.timeout(SNAPSHOT_TIMEOUT):
                 image = await self._snapshot_delegate(width, height)
@@ -305,10 +311,15 @@ class RecordingStreamManager:
             ):
                 await self._connection.drain()
                 self._connection.send_event(_DATA_SEND, "data", event)
-        except ConnectionError:
-            # The connection is gone, there is nobody to tell.
-            logger.debug("Snapshot stream %s lost its connection", stream_id)
-        except Exception as err:
+        except (Exception, asyncio.CancelledError) as err:
+            if task.cancelling():
+                raise
+            # Not cancelled itself, it is something the delegate waited for.
+            if image and isinstance(err, ConnectionError):
+                # The controller is gone, there is nobody to tell. Without an
+                # image it is the delegate's connection to the camera.
+                logger.debug("Snapshot stream %s lost its connection", stream_id)
+                return
             timed_out = isinstance(err, TimeoutError)
             logger.warning(
                 "Snapshot stream %s failed", stream_id, exc_info=not timed_out
@@ -325,8 +336,6 @@ class RecordingStreamManager:
             except (ConnectionError, RuntimeError):
                 # The connection is gone as well, there is nobody to tell.
                 logger.debug("Snapshot stream %s lost its connection", stream_id)
-        finally:
-            self._snapshots.pop(stream_id, None)
 
     def _stop_snapshots(self) -> None:
         for task in self._snapshots.values():

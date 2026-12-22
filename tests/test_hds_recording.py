@@ -882,16 +882,22 @@ async def test_snapshot_stream_ids_and_limit() -> None:
     await asyncio.sleep(0.01)
 
 
+@pytest.mark.parametrize(
+    "error_type", [OSError, ConnectionRefusedError, asyncio.CancelledError]
+)
 @pytest.mark.asyncio
 async def test_snapshot_failure_closes_the_stream(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    error_type: type[BaseException],
 ) -> None:
     """A delegate that raises or hangs ends its stream with the reason."""
     monkeypatch.setattr(hds_recording, "SNAPSHOT_TIMEOUT", 0.02)
+    error = error_type("camera unreachable")
 
     async def snapshot(width: int, _height: int) -> bytes:
         if width == 640:
-            raise OSError("camera unreachable")
+            raise error
         await asyncio.Event().wait()
         return b""
 
@@ -911,6 +917,31 @@ async def test_snapshot_failure_closes_the_stream(
     assert not manager._snapshots
     assert caplog.text.count("Snapshot stream") == 2
     assert "camera unreachable" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_snapshot_closed_at_once_frees_its_slot() -> None:
+    """A close that comes before the snapshot has begun does not use up a slot."""
+
+    async def snapshot(_width: int, _height: int) -> bytes:
+        return b"jpeg"
+
+    connection, controller, transport, manager = _snapshot_connection(snapshot)
+    for stream_id in range(hds_recording.MAX_SNAPSHOT_STREAMS):
+        # Both messages arrive in one piece.
+        _open_snapshot(connection, controller, stream_id, 2 + stream_id)
+        connection.data_received(
+            controller.encrypt_frame(
+                Message("dataSend", EVENT, "close", {"streamId": stream_id}).encode()
+            )
+        )
+    await _snapshots_done(manager)
+    _drain_events(controller, transport)
+    _open_snapshot(connection, controller, 9, 20)
+    await _snapshots_done(manager)
+    response, data = _drain_events(controller, transport)
+    assert response.status == HDSStatus.SUCCESS
+    assert (data.topic, data.message["streamId"]) == ("data", 9)
 
 
 @pytest.mark.parametrize("image", [b"", bytearray()])
@@ -934,6 +965,29 @@ async def test_empty_snapshot_is_a_failed_one(
     )
     assert "Snapshot stream 5 failed" in caplog.text
     assert "returned no image" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_snapshot_that_cannot_be_sent_closes_the_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An error with the image at hand is told to the controller too."""
+
+    async def snapshot(_width: int, _height: int) -> bytes:
+        return b"jpeg"
+
+    def broken(*_args: Any, **_kwargs: Any) -> None:
+        raise ValueError
+
+    connection, controller, transport, manager = _snapshot_connection(snapshot)
+    monkeypatch.setattr(hds_recording, "_data_events", broken)
+    _open_snapshot(connection, controller, 5, 2)
+    await _snapshots_done(manager)
+    _response, event = _drain_events(controller, transport)
+    assert (event.topic, event.message) == (
+        "close",
+        {"streamId": 5, "reason": hds_recording.RecordingReason.UNEXPECTED_FAILURE},
+    )
 
 
 @pytest.mark.asyncio
