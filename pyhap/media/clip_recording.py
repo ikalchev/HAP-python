@@ -327,7 +327,7 @@ class ClipBufferDelegate:
         """Cut the clip and hand it to ``on_clip``."""
         self._prune()
         clip = self.clips.clip(upload.start)
-        if upload.stop is not None or upload.stop_action is not None:
+        if upload.stopped:
             # Started and stopped in one command.
             clip.stop(upload.stop)
         try:

@@ -9,13 +9,14 @@ import logging
 import os
 import pathlib
 import threading
+import time
 from typing import Any
 from unittest.mock import AsyncMock, patch
 import uuid
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 from cryptography.x509.oid import NameOID
 import pytest
@@ -56,6 +57,17 @@ def _options() -> dict[str, Any]:
         "address": "127.0.0.1",
         "recording": True,
     }
+
+
+NOT_EC_KEY = (
+    ed25519.Ed25519PrivateKey.generate()
+    .private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    .decode()
+)
 
 
 def _driver(tmp_path: pathlib.Path) -> AccessoryDriver:
@@ -962,7 +974,13 @@ async def test_camera_key(controller: cb.BufferController, hub: Hub) -> None:
     assert base64_to_bytes(await _read(controller, controller._key_id_char)) == (
         b"\x01\x08\x05" + bytes(7)
     )
-    for bad in (item(1, hub.camera_key), item(1, b"short") + item(2, b"\x07"), "%%%"):
+    for bad in (
+        item(1, hub.camera_key),
+        item(1, b"short") + item(2, b"\x07"),
+        # One more than the clips can name.
+        item(1, hub.camera_key) + item(2, (1 << 48).to_bytes(8, "little")),
+        "%%%",
+    ):
         assert (await _write(controller, char, bad))[0] == INVALID
         assert char.value == ""
         assert controller.key_number == 5
@@ -991,6 +1009,42 @@ async def test_publishing_point(controller: cb.BufferController, hub: Hub) -> No
     assert controller._provisioned.publishing_point is None
     assert await _read(controller, char) == ""
     assert controller.next_session_number() == 6
+
+
+async def test_publishing_point_is_for_admins_only(
+    tmp_path: pathlib.Path,
+    controller: cb.BufferController,
+    hub: Hub,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify only an admin's read finds the address, nothing else shows it."""
+    caplog.set_level(logging.DEBUG)
+    await hub.provision(controller)
+    secret = to_base64_str(hub.publishing_point_value())
+
+    async def check(controller: cb.BufferController) -> None:
+        char = controller._publishing_point_char
+        driver = controller.camera.driver
+        # The first read must not leave its answer behind for the others.
+        assert await _read(controller, char) == secret
+        assert await _read(controller, char) == secret
+        assert char.value == ""
+        assert secret not in json.dumps(controller.camera.to_HAP())
+        assert secret not in json.dumps(driver.get_accessories())
+        assert secret not in json.dumps(await driver.async_get_accessories())
+        await _drain()
+        assert char.value == ""
+
+    await check(controller)
+    # A hub repeats its write.
+    value = hub.publishing_point_value()
+    assert (await _write(controller, controller._publishing_point_char, value))[0] == 0
+    await check(controller)
+    restored = _restart(tmp_path, controller.camera.driver)
+    await check(restored)
+    restored.close()
+    assert "Get accessories response" in caplog.text
+    assert secret not in caplog.text
 
 
 async def test_refused_publishing_points(
@@ -1786,6 +1840,22 @@ async def test_motion_from_another_thread_is_queued_in_the_loop(
     assert controller._sequence_char.value == 2
 
 
+async def test_motion_after_the_loop_closed_is_dropped(
+    controller: cb.BufferController, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify a sensor's thread that outlives the loop does not fail."""
+    caplog.set_level(logging.DEBUG)
+    closed = asyncio.new_event_loop()
+    closed.close()
+    with (
+        patch.object(controller.camera.driver, "loop", closed),
+        patch.object(closed, "is_running", return_value=True),
+    ):
+        await asyncio.to_thread(controller.motion_changed, True)
+    assert "the loop is closed" in caplog.text
+    assert not controller._provisioned.events
+
+
 async def test_motion_alone_writes_no_state_file(
     controller: cb.BufferController, hub: Hub
 ) -> None:
@@ -1976,6 +2046,7 @@ async def test_stored_state_is_json(controller: cb.BufferController, hub: Hub) -
     [
         ({"client_key": "no key"}, {"camera_key", "publishing_point"}),
         ({"client_key": 7}, {"camera_key", "publishing_point"}),
+        ({"client_key": NOT_EC_KEY}, {"camera_key", "publishing_point"}),
         ({"certificate": "AQFj"}, {"client_key", "camera_key", "publishing_point"}),
         ({"certificate": 7}, {"client_key", "camera_key", "publishing_point"}),
         ({"camera_key": "AQFj"}, {"client_key", "certificate", "publishing_point"}),
@@ -1983,6 +2054,10 @@ async def test_stored_state_is_json(controller: cb.BufferController, hub: Hub) -
         ({"publishing_point": 7}, {"client_key", "certificate", "camera_key"}),
         (
             {"events": [[1]], "next_session": "x"},
+            {"client_key", "certificate", "camera_key", "publishing_point"},
+        ),
+        (
+            {"next_session": 1 << 70},
             {"client_key", "certificate", "camera_key", "publishing_point"},
         ),
     ],
@@ -1997,6 +2072,7 @@ async def test_damaged_state_is_asked_for_again(
 ) -> None:
     await hub.provision(controller)
     controller.motion_changed(True)
+    before = int(time.time())
     driver = controller.camera.driver
     driver.accessory_state(1)[cb.STATE_KEY].update(damage)
     restored = _restart(tmp_path, driver)
@@ -2017,10 +2093,65 @@ async def test_damaged_state_is_asked_for_again(
     assert (restored.credentials is not None) is complete
     assert restored._status_char.value == (UP_TO_DATE if complete else NEEDS_UPDATE)
     if "next_session" in damage:
-        # The numbers used are lost with it, the camera counts from 1 again.
+        # The numbers used are lost with it, the time is ahead of them.
         assert "Ignoring the stored session number of aid 1" in caplog.text
-        assert restored.next_session_number() == 1
+        assert before <= restored.next_session_number() <= time.time()
     restored.close()
+
+
+async def test_restored_backup_skips_the_numbers_used_since(
+    tmp_path: pathlib.Path, controller: cb.BufferController, hub: Hub
+) -> None:
+    """Verify an old state file does not lead to numbers in use."""
+    clock = 1_800_000_000
+    await hub.provision(controller)
+    driver = controller.camera.driver
+    driver.persist()
+    backup = pathlib.Path(driver.persist_file).read_bytes()
+    with patch("pyhap.camera_buffer.time.time", return_value=clock):
+        first = _restart(tmp_path, driver)
+        used = [first.next_session_number() for _ in range(100)]
+        first.close()
+    assert used[0] == clock
+    pathlib.Path(driver.persist_file).write_bytes(backup)
+    # A clip takes longer than a second.
+    with patch("pyhap.camera_buffer.time.time", return_value=clock + 200):
+        restored = _build(_driver(tmp_path))[1]
+        assert restored.next_session_number() > used[-1]
+    restored.close()
+
+
+@pytest.mark.parametrize("clock", [0, 5])
+async def test_wrong_clock_keeps_the_stored_number(
+    tmp_path: pathlib.Path, controller: cb.BufferController, hub: Hub, clock: int
+) -> None:
+    """Verify a clock that is not set yet does not lead back."""
+    await hub.provision(controller)
+    used = [controller.next_session_number() for _ in range(40)]
+    with patch("pyhap.camera_buffer.time.time", return_value=clock):
+        restored = _restart(tmp_path, controller.camera.driver)
+    assert restored.next_session_number() > used[-1]
+    restored.close()
+
+
+async def test_start_after_a_failed_clip_begins_another(
+    controller: cb.BufferController, delegate: AsyncMock, hub: Hub
+) -> None:
+    """Verify a failed clip does not answer the Start of its session again."""
+    await hub.provision(controller)
+    char = controller._upload_char
+    value = _upload_value(b"session1", 1)
+    first = _clip_id((await _write(controller, char, value))[1])
+    controller.session_started(first)
+    assert _clip_id((await _write(controller, char, value))[1]) == first
+    controller.session_failed(first, 1)
+    # A late Stop is still answered with the clip it was for.
+    stop = _upload_value(b"session1", 3, None)
+    assert _clip_id((await _write(controller, char, stop))[1]) == first
+    second = _clip_id((await _write(controller, char, value))[1])
+    assert second == first + 1
+    assert delegate.handle_upload_start.await_count == 2
+    assert _clip_id((await _write(controller, char, value))[1]) == second
 
 
 async def test_damaged_stored_events_are_dropped(
@@ -2091,7 +2222,16 @@ async def test_unusable_stored_state(
     driver.accessory_state(1)[cb.STATE_KEY] = stored
     controller = _restart(tmp_path, driver)
     assert controller.needs_update
-    assert controller.next_session_number() == 1
+    assert controller.next_session_number() >= 1
+
+
+async def test_nothing_is_stored_without_a_pairing(tmp_path: pathlib.Path) -> None:
+    """Verify a camera nobody paired puts nothing into the state file."""
+    controller = _build(_driver(tmp_path))[1]
+    assert [controller.next_session_number() for _ in range(40)][-1] == 40
+    controller.session_started(1)
+    assert cb.STATE_KEY not in controller.camera.driver.accessory_state(1)
+    assert not controller._provisioned.events
 
 
 async def test_last_unpair_forgets_everything(
@@ -2223,7 +2363,7 @@ async def test_camera_before_its_driver_loaded_the_state(
     driver.add_accessory(camera)
     assert not restored.needs_update
     assert restored.credentials is not None
-    assert restored.next_session_number() == stored > 2
+    assert restored.next_session_number() >= stored > 2
     restored.close()
 
 
@@ -2357,11 +2497,12 @@ async def test_late_bridged_camera_loads_before_anything_else(
     elif first == "write":
         value = _upload_value(b"session", 1)
         status, answer = await _write(restored, restored._upload_char, value)
-        assert (status, _clip_id(answer)) == (0, stored["next_session"])
+        assert status == 0
+        assert _clip_id(answer) >= stored["next_session"]
     elif first == "event":
         restored.session_started(1)
     else:
-        assert restored.next_session_number() == stored["next_session"]
+        assert restored.next_session_number() >= stored["next_session"]
     assert restored.credentials is not None
     kept = driver.accessory_state(2)[cb.STATE_KEY]
     assert kept["client_key"] == stored["client_key"]

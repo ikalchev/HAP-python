@@ -703,14 +703,15 @@ async def test_start_and_stop_in_one_command() -> None:
     command = upload()
     command.stop = T0 + seconds(4.0)
     command.stop_action = BufferStopAction.FINALIZE
+    command._stopped = True
     await delegate.handle_upload_start(command)
     clip = handed[0][1]
     assert clip.stop_time == T0 + seconds(4.0)
     assert await fragments_of(clip) == [b"\x00", b"\x01"]
-    # A stop action alone stops the clip as well.
-    paused = upload(b"\x02" * 8)
-    paused.stop_action = BufferStopAction.PAUSE
-    await delegate.handle_upload_start(paused)
+    # A stop without a time and an action stops the clip as well.
+    bare = upload(b"\x02" * 8)
+    bare._stopped = True
+    await delegate.handle_upload_start(bare)
     assert handed[1][1].stopped
     assert await fragments_of(handed[1][1]) == [b"\x00", b"\x01", b"\x02"]
 

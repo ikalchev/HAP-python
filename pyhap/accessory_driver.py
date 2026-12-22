@@ -2218,6 +2218,8 @@ class AccessoryDriver:
         The store only happens while the characteristic still holds the
         value the read started from: a newer value that landed meanwhile
         (a write, a direct ``set_value``) is not reverted by a stale read.
+        A delegate can keep its answers out of the characteristic, see
+        :attr:`~pyhap.delegates.CharacteristicDelegate.store_reads`.
         An answer that does not fit the characteristic's format fails with
         ``-70402``, like a getter's would.
         """
@@ -2227,7 +2229,10 @@ class AccessoryDriver:
                     value = None
                 else:
                     value = read.char.to_valid_value(value)
-                if read.char.value == read.previous_value:
+                if (
+                    read.char.delegate.store_reads
+                    and read.char.value == read.previous_value
+                ):
                     # Nothing newer landed while the read ran. A read is not
                     # a change, so storing its answer does not notify.
                     read.char.value = value

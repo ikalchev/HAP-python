@@ -36,7 +36,7 @@ Sections
   media playlist and sealed initialization segment at the clip's first
   fragment, each sealed fragment as it arrives, the closing playlist at the
   hub's Stop. A clip whose upload fails is dropped and reported as a failed
-  session, and so is one whose upload falls behind its recording by more
+  session, closed with what was sent if possible, and so is one whose upload falls behind its recording by more
   than the clip buffer holds. A clip on its way when the camera is stopped
   ends with the fragments already sent, one that had not started is reported
   as failed. At most eight clips are uploaded at once. A clip holds at most
@@ -68,9 +68,10 @@ Sections
   verdicts and upload commands to a `BufferDelegate`. An upload command is
   refused without a delegate or a complete set of credentials. Only a
   pairing with admin rights may provision the camera, write its commands
-  and read the publishing point. The stored clip session number runs ahead
-  of the numbers in use, so a camera that restarts skips some and uses none
-  twice. A motion event alone does not write the state file.
+  and read the publishing point, which no other representation of the camera
+  shows. The stored clip session number runs ahead of the numbers in use and
+  a restart skips to the current time, so a camera uses none twice, also
+  after its state file was put back from a backup. A motion event alone does not write the state file.
   `Camera.buffer_controller` is the camera's controller.
 - `pyhap.media.clip_recording` and `pyhap.media.clip_buffer`: the recordings
   of a camera that uploads its clips itself. `ClipRecordingMediaDelegate`
@@ -88,11 +89,14 @@ Sections
   (playlists, initialization and media segments) to a publishing point, one
   HTTP/2 `PUT` each with mutual TLS. It sends to the publishing point's host
   only, follows no redirect and repeats an object on a new connection after
-  a `5xx` answer or a failed connection, at most twice. The publishing point
-  address, a credential, stays out of the module's logs, results and
-  exceptions.
+  a `5xx` answer or a failed connection, for about half a minute. The
+  publishing point address, a credential, stays out of the module's logs,
+  results and exceptions.
   `pyhap.media.ingest.user_agent` builds the `User-Agent` a publishing point
   expects. Needs the new `Recording` extra (`httpx` with HTTP/2).
+- `CharacteristicDelegate.store_reads`: turned off, the driver does not store
+  what `on_get` answers on the characteristic. For values not everybody may
+  see: the stored value is part of `AccessoryDriver.get_accessories`.
 
 ### Changed
 - A camera with `recording` now answers snapshot requests over the HomeKit

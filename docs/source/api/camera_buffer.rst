@@ -40,7 +40,9 @@ requests shows every written value as it arrived, these included.
 Only a pairing with admin rights may provision the camera, write its
 commands and read the publishing point. The write of any other pairing is refused
 with status -70401 before it reaches the controller, its read of the
-publishing point with -70411.
+publishing point with -70411. The publishing point is in no other
+representation of the camera: the characteristic itself reads empty, e.g. in
+:meth:`~pyhap.accessory_driver.AccessoryDriver.get_accessories`.
 
 The controller loads what is stored for the camera once the camera has its
 aid and its driver has loaded the state file, also when the camera is added
@@ -50,8 +52,11 @@ and it never saves, which would replace the state file by one that was not
 loaded.
 
 The session number in the state file runs ahead of the numbers in use. A
-camera that restarts carries on from the stored number, so it skips numbers
-and never uses one again. A motion event is kept in the stored state but
+camera that restarts carries on from the stored number, or from the current
+Unix time if that is higher, so it skips numbers and uses none again, also
+if the state file was put back from an older backup or its number is
+damaged. That relies on the clock: one that is wrong at the start of such a
+camera leaves it with the stored number. A motion event is kept in the stored state but
 does not write the state file by itself, and no event is queued while the
 camera has no pairing.
 

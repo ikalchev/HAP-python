@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 import datetime as dt
 from enum import IntEnum
 import logging
+import time
 from typing import TYPE_CHECKING, Any, Protocol
 import urllib.parse
 
@@ -84,6 +85,7 @@ logger = logging.getLogger(__name__)
 STATE_KEY = "buffer"
 # Bytes of a Camera Key.
 _CAMERA_KEY_SIZE = 32
+_MAX_KEY_NUMBER = (1 << 48) - 1
 # Needs Update is raised this long before the client certificate runs out,
 # like HAP-NodeJS does. A hub's certificate is valid for about 60 days.
 _RENEWAL_WINDOW = dt.timedelta(days=7)
@@ -99,6 +101,8 @@ _CUT_TOLERANCE = 1 << 30
 # handed out, and saved again when half of them are used: what is on disk is
 # above every number in use, and a restart carries on from there.
 _SESSION_RESERVE = 16
+# Anything above is damage: the time in seconds stays far below it.
+_MAX_SESSION_NUMBER = (1 << 48) - 1
 # Characters a common name may have (X.520).
 _MAX_COMMON_NAME = 64
 # Bytes of the nonce of a certificate request write, as hubs send it. The
@@ -257,7 +261,11 @@ class CameraKey:
         key = _required(fields, 1)
         if len(key) != _CAMERA_KEY_SIZE:
             raise ValueError("Invalid Camera Key size")
-        return cls(key, _to_int(_required(fields, 2)))
+        number = _to_int(_required(fields, 2))
+        if number > _MAX_KEY_NUMBER:
+            # The clips name their key in 48 bits.
+            raise ValueError("Invalid Camera Key number")
+        return cls(key, number)
 
 
 def _encode_key_id(number: int) -> bytes:
@@ -550,6 +558,13 @@ class BufferUpload:
     continues: BufferUpload | None = None
     # A Stop can come without a time and without an action.
     _stopped: bool = field(default=False, init=False, repr=False)
+    # Its upload failed: a Start for its session begins another clip.
+    _failed: bool = field(default=False, init=False, repr=False)
+
+    @property
+    def stopped(self) -> bool:
+        """Whether the hub stopped the clip."""
+        return self._stopped
 
 
 class BufferDelegate(Protocol):
@@ -565,7 +580,6 @@ class BufferDelegate(Protocol):
 
         A failure is logged and does not fail the hub's write.
         """
-        ...
 
     async def handle_upload_start(self, upload: BufferUpload) -> None:
         """Start uploading a clip.
@@ -574,7 +588,6 @@ class BufferDelegate(Protocol):
         clip in one command. A failure refuses the hub's command, its
         session number is not used again.
         """
-        ...
 
     async def handle_upload_stop(self, upload: BufferUpload) -> None:
         """The hub stopped the clip: ``upload.stop`` says where it ends.
@@ -582,7 +595,6 @@ class BufferDelegate(Protocol):
         A command can arrive after the recording it is about has ended.
         A failure is logged, the hub is answered the Clip ID regardless.
         """
-        ...
 
 
 class _CharDelegate(CharacteristicDelegate):
@@ -602,10 +614,24 @@ class _CharDelegate(CharacteristicDelegate):
             # The address is a credential. The driver has no admin only
             # reads, and its status for them is not a callback's to answer.
             raise HapStatusError(HAP_SERVER_STATUS.INSUFFICIENT_AUTHORIZATION)
+        return self._value(char)
+
+    def _value(self, char: Characteristic) -> Any:
         return char.value
 
     async def on_set(self, value: Any, context: CharWriteContext) -> Any:
         return await self._controller._write(context.characteristic, value)
+
+
+class _PublishingPointDelegate(_CharDelegate):
+    """Answers admins with the publishing point, which nobody else may see."""
+
+    # Stored on the characteristic it would be in every representation of the
+    # accessory, e.g. in ``AccessoryDriver.get_accessories`` and its log.
+    store_reads = False
+
+    def _value(self, char: Characteristic) -> Any:
+        return self._controller._provisioned.publishing_point_value
 
 
 @dataclass
@@ -762,6 +788,7 @@ class BufferController:
             self._status_char,
         ):
             char.delegate = char_delegate
+        self._publishing_point_char.delegate = _PublishingPointDelegate(self)
         # Whoever provisions the camera gets its clips, so only an admin may.
         # The driver refuses the write of anybody else before it is stored.
         for char in (
@@ -909,7 +936,9 @@ class BufferController:
 
         The stored number is kept ahead of the numbers handed out and a
         restart carries on from it, so a camera that stops without saving
-        skips numbers instead of using one again.
+        skips numbers instead of using one again. A restart also skips to
+        the current Unix time: a state file put back from a backup does not
+        know the numbers used since.
 
         :raises RuntimeError: Before the camera is on a driver that has
             loaded its state file: the numbers used are not known yet.
@@ -1046,10 +1075,16 @@ class BufferController:
         except Exception:  # noqa: BLE001
             logger.warning("Ignoring the stored publishing point of aid %s", aid)
         try:
-            held.next_session = max(1, int(stored.get("next_session", 1)))
-            held.reserved = held.next_session
+            number = int(stored.get("next_session", 1))
+            if not 0 < number <= _MAX_SESSION_NUMBER:
+                raise ValueError("Not a session number")  # noqa: TRY301
         except Exception:  # noqa: BLE001
+            number = 1
             logger.warning("Ignoring the stored session number of aid %s", aid)
+        # A number of a damaged state file or of one put back from a backup
+        # may lie behind the ones in use. No camera uploads a clip a second,
+        # so the time is ahead of them.
+        held.next_session = held.reserved = max(number, int(time.time()))
         try:
             held.event_sequence = max(0, int(stored.get("event_sequence", 0)))
             entries = list(stored.get("events", ()))[-_MAX_EVENTS:]
@@ -1120,10 +1155,8 @@ class BufferController:
         Needs Update makes it provision the camera again.
         """
         held = self._provisioned
-        # Nobody subscribes to these two. Set directly, set_value logs the
-        # value and the publishing point's path is a secret.
+        # Nobody subscribes to it.
         self._certificate_char.value = held.certificate_value
-        self._publishing_point_char.value = held.publishing_point_value
         for char, value in (
             (self._sequence_char, held.event_sequence & 0xFFFFFFFF),
             (
@@ -1234,6 +1267,8 @@ class BufferController:
 
     async def _set_publishing_point(self, value: Any) -> None:
         """Keep the publishing point. An empty value clears it."""
+        # Read back through the delegate only.
+        self._publishing_point_char.value = ""
         data = _decode_value(value)
         held = self._provisioned
         if not data:
@@ -1289,7 +1324,8 @@ class BufferController:
         ):
             logger.warning("Ignoring an unknown Buffer Upload Command")
             raise _invalid()
-        if (known := self._uploads.get(command.session_id)) is not None:
+        known = self._uploads.get(command.session_id)
+        if known is not None and not known._failed:
             # A repeated Start is the clip that runs already. One that comes
             # while the first is being started is answered like the first.
             if (starting := self._starting.get(command.session_id)) is not None:
@@ -1445,6 +1481,9 @@ class BufferController:
         if not 0 <= error <= 255:
             raise ValueError("The error code must fit one byte")
         self._ended(number)
+        for upload in self._uploads.values():
+            if upload.number == number:
+                upload._failed = True
         self._push_event(BufferEventType.SESSION_ERROR, session=number, error=error)
 
     def _push_event(
