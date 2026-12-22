@@ -243,15 +243,6 @@ class _Server:
             prebuffer=float(message["prebuffer"]),
             audio=bool(message["audio"]),
         )
-        recorder.on_data = lambda chunk: self.send(
-            {"event": "rec_data", "session": session_id}, chunk
-        )
-        recorder.on_ended = lambda error: self.send(
-            {"event": "rec_ended", "session": session_id, "error": error}
-        )
-        recorder.on_origin = lambda origin: self.send(
-            {"event": "rec_origin", "session": session_id, "origin": origin}
-        )
 
         def closed(reason: str) -> None:
             self._sessions.pop(session_id, None)
@@ -267,7 +258,20 @@ class _Server:
         return recorder
 
     async def _op_rec_start(self, message: dict[str, Any]) -> None:
-        await self._recorder(message).start(
+        recorder = self._recorder(message)
+        # The number of the recording: the parent can have stopped it and
+        # started another one before it reads the event.
+        about = {"session": message["session"], "recording": message["recording"]}
+        recorder.on_data = lambda chunk: self.send(
+            {"event": "rec_data", **about}, chunk
+        )
+        recorder.on_ended = lambda error: self.send(
+            {"event": "rec_ended", **about, "error": error}
+        )
+        recorder.on_origin = lambda origin: self.send(
+            {"event": "rec_origin", **about, "origin": origin}
+        )
+        await recorder.start(
             [str(arg) for arg in message["command"]], float(message["prebuffer"])
         )
 

@@ -54,7 +54,8 @@ AUDIO_CLOCK_RATE = 48000
 TS_CLOCK_RATE = 90000
 # The ring drops its oldest media beyond this many bytes, whatever the time.
 MAX_BUFFER_BYTES = 64 * 1024 * 1024
-# A recording ends when ffmpeg falls this far behind its input.
+# A recording ends when ffmpeg falls this far behind its live input. The
+# buffered media it starts with does not count.
 MAX_PENDING_BYTES = 32 * 1024 * 1024
 # A timestamp this far from what the arrival times say starts a new anchor,
 # e.g. after the pull restarted with a new SSRC.
@@ -408,8 +409,9 @@ class Recorder:
         # Stops started from callbacks, kept so they are not collected.
         self._stops: set[asyncio.Task[None]] = set()
         self._truncated = False
-        self._queue: asyncio.Queue[bytes | None] | None = None
-        self._pending = 0
+        # The input of the running recording, and of the newest one.
+        self._queue: _Input | None = None
+        self._newest: _Input | None = None
         self._closed = False
         source.attach(self.ring)
 
@@ -434,12 +436,11 @@ class Recorder:
         video = _Timestamps(VIDEO_CLOCK_RATE, origin)
         audio = _Timestamps(AUDIO_CLOCK_RATE, origin)
         muxer = MpegTsMuxer(audio=self.audio)
-        queue: asyncio.Queue[bytes | None] = asyncio.Queue()
-        self._queue = queue
-        self._pending = 0
+        queue = self._queue = self._newest = _Input()
         self._truncated = False
         started = bool(items)
         dated = False
+        live = False
 
         def mux(item: BufferedMedia) -> None:
             nonlocal started, dated
@@ -462,13 +463,14 @@ class Recorder:
                 )
             else:
                 return
-            self._pending += len(data)
-            if self._pending > MAX_PENDING_BYTES:
-                self.ring.listener = None
-                self._truncated = True
-                logger.warning("Recording transcoder fell behind, ending it")
-                queue.put_nowait(None)
-                return
+            if live:
+                queue.live += len(data)
+                if queue.live > MAX_PENDING_BYTES:
+                    self.ring.listener = None
+                    self._truncated = True
+                    logger.warning("Recording transcoder fell behind, ending it")
+                    queue.put_nowait(None)
+                    return
             queue.put_nowait(data)
 
         logger.debug(
@@ -477,6 +479,8 @@ class Recorder:
         )
         for item in items:
             mux(item)
+        queue.buffered = queue.qsize()
+        live = True
         self.ring.listener = mux
         try:
             process = await asyncio.create_subprocess_exec(
@@ -503,7 +507,7 @@ class Recorder:
         self._stderr_done = loop.create_task(_log_stderr(process, self._stderr_tail))
         self._tasks = [
             loop.create_task(self._write(process, queue)),
-            loop.create_task(self._read(process)),
+            loop.create_task(self._read(process, queue)),
             self._stderr_done,
         ]
 
@@ -518,14 +522,15 @@ class Recorder:
         except Exception:
             logger.exception("Error handling the recording origin")
 
-    async def _write(
-        self, process: asyncio.subprocess.Process, queue: asyncio.Queue[bytes | None]
-    ) -> None:
+    async def _write(self, process: asyncio.subprocess.Process, queue: _Input) -> None:
         stdin = process.stdin
         assert stdin is not None  # noqa: S101
         try:
             while (data := await queue.get()) is not None:
-                self._pending -= len(data)
+                if queue.buffered:
+                    queue.buffered -= 1
+                else:
+                    queue.live -= len(data)
                 stdin.write(data)
                 await stdin.drain()
         except (BrokenPipeError, ConnectionResetError):
@@ -534,11 +539,13 @@ class Recorder:
             with contextlib.suppress(Exception):
                 stdin.close()
 
-    async def _read(self, process: asyncio.subprocess.Process) -> None:
+    async def _read(self, process: asyncio.subprocess.Process, queue: _Input) -> None:
         stdout = process.stdout
         assert stdout is not None  # noqa: S101
         while chunk := await stdout.read(OUTPUT_CHUNK):
-            if self.on_data is not None:
+            # What a stopped transcoder still writes is its recording's last
+            # fragment. It must not land in the recording after it.
+            if self.on_data is not None and self._newest is queue:
                 try:
                     self.on_data(chunk)
                 except Exception as err:
@@ -571,7 +578,11 @@ class Recorder:
             self.on_ended(error)
 
     async def stop(self) -> None:
-        """End the running recording; ``on_ended`` is not called."""
+        """End the running recording; ``on_ended`` is not called.
+
+        ``on_data`` still gets what the transcoder writes as it ends, unless
+        another recording starts meanwhile.
+        """
         process, self._process = self._process, None
         self.ring.listener = None
         if self._queue is not None:
@@ -611,6 +622,17 @@ class Recorder:
                 self.on_ended(f"media source ended: {reason}")
         if self.on_closed is not None:
             self.on_closed(reason)
+
+
+class _Input(asyncio.Queue[bytes | None]):
+    """What a transcoder has not read yet, up to a None."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        # The chunks of buffered media in it, ahead of the live media.
+        self.buffered = 0
+        # The bytes of live media in it.
+        self.live = 0
 
 
 async def _log_stderr(process: asyncio.subprocess.Process, tail: deque[str]) -> None:

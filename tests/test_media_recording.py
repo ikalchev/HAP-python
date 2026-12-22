@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
+import contextlib
 import os
 import shutil
 import sys
@@ -24,6 +25,7 @@ from pyhap.media.recording import (
     recording_ffmpeg_args,
 )
 from pyhap.media.source import MediaSource
+from pyhap.media.worker import MediaWorker, RemoteRecorder
 
 from .media_peer import KEYFRAME, TRAIL, Source, wait_until
 
@@ -583,6 +585,168 @@ async def test_recorder_reports_a_cut_recording(
         await recorder.close()
         sender.close()
         source.close()
+
+
+async def test_prebuffer_does_not_count_as_falling_behind(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify a recording may start with more than the transcoder may lag."""
+    source = MediaSource()
+    ports = await source.start()
+    sender = Source(ports)
+    recorder = Recorder(source, prebuffer=4.0)
+    chunks: list[bytes] = []
+    ended: list[str | None] = []
+    recorder.on_data = chunks.append
+    recorder.on_ended = ended.append
+    try:
+        sender.send_video(KEYFRAME)
+        await wait_until(lambda: bool(recorder.ring.snapshot(4.0)))
+        # Less than one buffered picture.
+        monkeypatch.setattr(recording_module, "MAX_PENDING_BYTES", 1)
+        await recorder.start(CAT, 4.0)
+        await wait_until(lambda: bool(chunks))
+        assert not ended
+        assert "fell behind" not in caplog.text
+        # The live media still counts, and the end is told once.
+        for _ in range(3):
+            sender.send_video([*KEYFRAME[:-1], KEYFRAME[-1] + bytes(2000)])
+        await wait_until(lambda: bool(ended))
+        assert ended == ["the transcoder fell behind, the recording was cut short"]
+        assert caplog.text.count("fell behind, ending it") == 1
+    finally:
+        await recorder.close()
+        sender.close()
+        source.close()
+
+
+@pytest.mark.parametrize("reads", [0, 10])
+async def test_only_live_media_counts_as_falling_behind(
+    monkeypatch: pytest.MonkeyPatch, reads: int
+) -> None:
+    """Verify what the transcoder may lag, with and without the buffer read."""
+    size = 1 << 20
+    monkeypatch.setattr(recording_module, "MAX_PENDING_BYTES", 3 * size)
+    source = MediaSource()
+    await source.start()
+    recorder = Recorder(source, prebuffer=60.0)
+    chunks: list[bytes] = []
+    recorder.on_data = chunks.append
+
+    def picture(index: int) -> AccessUnit:
+        return AccessUnit(index * 3000, [*KEYFRAME[:-1], KEYFRAME[-1] + bytes(size)])
+
+    # Reads the buffered pictures or none, then hangs.
+    script = (
+        "import os, sys, time\n"
+        "left = int(sys.argv[1])\n"
+        "while left > 0:\n"
+        "    left -= len(os.read(0, 1 << 20))\n"
+        "os.write(1, b'x')\n"
+        "time.sleep(60)\n"
+    )
+    try:
+        for index in range(10):
+            recorder.ring.on_source_video(picture(index), 1)
+        command = [sys.executable, "-c", script, str(reads * size)]
+        await recorder.start(command, 60.0)
+        await wait_until(lambda: bool(chunks))
+        live = 0
+        while not recorder._truncated:
+            recorder.ring.on_source_video(picture(10 + live), 1)
+            live += 1
+            await asyncio.sleep(0.01)
+        # One more can be in the pipe.
+        assert live in ((3, 4) if reads else (3,))
+    finally:
+        await recorder.close()
+        source.close()
+
+
+# Writes on SIGTERM, as ffmpeg does with its last fragment.
+WRITES_LATE = [
+    sys.executable,
+    "-c",
+    "import signal, sys, time\n"
+    "def end(*_):\n"
+    "    sys.stdout.write('late'); sys.stdout.flush(); sys.exit(0)\n"
+    "signal.signal(signal.SIGTERM, end)\n"
+    "sys.stdout.write('ready'); sys.stdout.flush()\n"
+    "time.sleep(20)\n",
+]
+
+
+@contextlib.asynccontextmanager
+async def open_recorder(where: str) -> AsyncGenerator[Recorder | RemoteRecorder]:
+    """A recorder without media, here or in a media worker."""
+    if where == "here":
+        source = MediaSource()
+        await source.start()
+        recorder = Recorder(source, prebuffer=4.0)
+        try:
+            yield recorder
+        finally:
+            await recorder.close()
+            source.close()
+        return
+    worker = MediaWorker(separate_process=where == "process")
+    try:
+        yield await worker.open_recorder(await worker.open_source(), prebuffer=4.0)
+    finally:
+        await worker.close()
+
+
+@pytest.mark.parametrize("where", ["here", "thread", "process"])
+async def test_output_after_the_stop_is_kept(where: str) -> None:
+    """Verify a recording has what its transcoder writes when it is stopped."""
+    async with open_recorder(where) as recorder:
+        chunks: list[bytes] = []
+        recorder.on_data = chunks.append
+        await recorder.start(WRITES_LATE, 4.0)
+        await wait_until(lambda: b"".join(chunks) == b"ready")
+        await recorder.stop()
+        assert b"".join(chunks) == b"readylate"
+
+
+@pytest.mark.parametrize("where", ["here", "thread", "process"])
+async def test_recording_gets_nothing_of_the_one_before(where: str) -> None:
+    """Verify one that starts while another is stopped has its own output only."""
+    async with open_recorder(where) as recorder:
+        first: list[bytes] = []
+        second: list[bytes] = []
+        ended: list[str | None] = []
+        recorder.on_data = first.append
+        # So much that some of it is on its way at any time.
+        flood = "import os\nwhile True:\n    os.write(1, bytes(4096))"
+        await recorder.start([sys.executable, "-c", flood], 4.0)
+        await wait_until(lambda: len(first) > 50)
+        stopping = asyncio.ensure_future(recorder.stop())
+        await asyncio.sleep(0)
+        assert not recorder.recording
+        recorder.on_data = second.append
+        recorder.on_ended = ended.append
+        await recorder.start([sys.executable, "-c", "print('own', end='')"], 4.0)
+        await stopping
+        await wait_until(lambda: bool(ended))
+        assert ended == [None]
+        assert b"".join(second) == b"own"
+
+
+async def test_end_of_a_stopped_recording_does_not_end_the_next() -> None:
+    """Verify an end on its way from the worker is for its own recording."""
+    async with open_recorder("thread") as recorder:
+        assert isinstance(recorder, RemoteRecorder)
+        ended: list[str | None] = []
+        recorder.on_ended = ended.append
+        await recorder.start(WRITES_LATE, 4.0)
+        await recorder.stop()
+        await recorder.start(WRITES_LATE, 4.0)
+        recorder._event("rec_ended", {"recording": 1, "error": "exited"}, b"")
+        assert recorder.recording
+        assert not ended
+        recorder._event("rec_ended", {"recording": 2, "error": "exited"}, b"")
+        assert not recorder.recording
+        assert ended == ["exited"]
 
 
 async def test_recorder_ends_with_its_source() -> None:
