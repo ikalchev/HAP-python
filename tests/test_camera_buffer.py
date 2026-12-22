@@ -1132,6 +1132,59 @@ async def test_renewal_check_is_soon_when_due(
     assert timer.when() - asyncio.get_running_loop().time() < 120
 
 
+@pytest.mark.parametrize("renewed", ["certificate", "publishing point"])
+async def test_refused_credentials_raise_needs_update(
+    controller: cb.BufferController, hub: Hub, renewed: str
+) -> None:
+    """Verify a hub is asked for new credentials once, until it writes them."""
+    await hub.provision(controller)
+    refused = controller.credentials
+    assert refused is not None
+    with patch.object(Characteristic, "notify", autospec=True) as notify:
+        controller.credentials_refused(refused)
+        controller.credentials_refused(refused)
+        assert _told(controller, notify) == [controller._status_char]
+    assert controller.needs_update
+    assert await _read(controller, controller._status_char) == NEEDS_UPDATE
+    assert controller._renewal_timer is None
+    # Not certain, so the next clip is tried all the same.
+    assert controller.credentials == refused
+    # What a hub writes again on a new connection is not new.
+    assert refused.publishing_point == URL
+    status, _ = await _write(
+        controller, controller._publishing_point_char, hub.publishing_point_value()
+    )
+    assert status == 0
+    assert controller.needs_update
+    if renewed == "certificate":
+        public_key = await hub.request(controller)
+        value = hub.certificate_value(public_key)
+        await _write(controller, controller._certificate_char, value)
+    else:
+        value = hub.publishing_point_value(URL + "new/")
+        await _write(controller, controller._publishing_point_char, value)
+    assert not controller.needs_update
+    assert controller._renewal_timer is not None
+    # The answer to a clip that began before does not count anymore.
+    controller.credentials_refused(refused)
+    assert not controller.needs_update
+
+
+async def test_new_camera_key_leaves_credentials_refused(
+    controller: cb.BufferController, hub: Hub
+) -> None:
+    """Verify a 401 counts if only the Camera Key changed during the clip."""
+    await hub.provision(controller)
+    refused = controller.credentials
+    assert refused is not None
+    hub.camera_key, hub.key_number = os.urandom(32), hub.key_number + 1
+    status, _ = await _write(controller, controller._key_char, hub.key_value())
+    assert status == 0
+    assert controller.credentials != refused
+    controller.credentials_refused(refused)
+    assert controller.needs_update
+
+
 async def test_stop_ends_the_renewal_check(
     controller: cb.BufferController, hub: Hub
 ) -> None:

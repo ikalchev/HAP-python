@@ -27,7 +27,8 @@ media playlist once the hub stopped the clip. Nothing is sent unsealed, and
 nothing is kept: a clip whose upload fails is dropped and reported to the
 controller as a failed session. An object the publishing point cannot be
 reached for is sent again for a while first, see
-:class:`~pyhap.media.ingest.IngestClient`.
+:class:`~pyhap.media.ingest.IngestClient`. A publishing point that refuses
+the credentials (``401``) also makes the controller ask the hub for new ones.
 
 A clip that is on its way when the uploader closes, e.g. as the camera is
 stopped, ends there: its closing playlist names the fragments the
@@ -85,8 +86,8 @@ __all__ = [
     "MAX_UPLOADS",
     "PEAK_HEADROOM",
     "RENDITION",
-    "UPLOAD_ERROR",
     "TARGET_DURATION",
+    "UPLOAD_ERROR",
     "ClipSink",
     "ClipUploader",
 ]
@@ -122,6 +123,8 @@ _WHOLE = (ENDED_STOPPED, ENDED_RECORDING, ENDED_NEW_RECORDING)
 # ends with what was sent, or the credentials are void and nothing is said.
 _CLOSING = "closing"
 _DROPPED = "dropped"
+# The status a publishing point refuses the credentials with.
+_UNAUTHORIZED = 401
 
 
 class ClipSink(Protocol):
@@ -136,6 +139,11 @@ class ClipSink(Protocol):
 
 class _UploadFailed(Exception):
     """An object was not taken. The message has no secret."""
+
+    def __init__(self, message: str, status: int = 0) -> None:
+        super().__init__(message)
+        # The HTTP status it was refused with, 0 without one.
+        self.status = status
 
 
 @dataclass
@@ -351,9 +359,13 @@ class ClipUploader:
             raise
         except Exception as err:  # noqa: BLE001
             self._log_failure(run, err)
-            if sink is not None:
+            refused = isinstance(err, _UploadFailed) and err.status == _UNAUTHORIZED
+            # A closing playlist under refused credentials is refused as well.
+            if sink is not None and not refused:
                 await self._close_failed(sink, run)
             self._failed(run)
+            if refused:
+                self.controller.credentials_refused(credentials)
         finally:
             clip.close()
             if sink is not None:
@@ -529,7 +541,8 @@ class ClipUploader:
         if not result.ok:
             raise _UploadFailed(
                 f"{path} ({len(body)} bytes) was answered "
-                f"{result.status or result.error}"
+                f"{result.status or result.error}",
+                result.status,
             )
 
     def _log_failure(self, run: _Run, err: Exception) -> None:

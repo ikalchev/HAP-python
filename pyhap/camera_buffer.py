@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import datetime as dt
 from enum import IntEnum
 import logging
@@ -655,6 +655,8 @@ class _Provisioned:
     reserved: int = 1
     event_sequence: int = 0
     events: list[BufferEvent] = field(default_factory=list)
+    # The publishing point refused the certificate.
+    refused: bool = False
 
 
 def _invalid() -> HapStatusError:
@@ -680,9 +682,9 @@ class BufferController:
     the next session number and the event queue live in the accessory's
     stored state under ``STATE_KEY`` and are gone when the last pairing is
     removed. Camera Client Certificate Status reads Needs Update while any
-    of certificate, Camera Key and publishing point is missing and from
-    seven days before the certificate runs out, which makes a hub provision
-    the camera again.
+    of certificate, Camera Key and publishing point is missing, from seven
+    days before the certificate runs out and once the publishing point
+    refused the credentials, which makes a hub provision the camera again.
 
     The stored state is loaded once the camera has its aid and its driver
     has loaded the state file, also for a camera that joins a bridge later.
@@ -816,6 +818,7 @@ class BufferController:
             or held.camera_key is None
             or held.publishing_point is None
             or held.not_valid_after is None
+            or held.refused
         ):
             return True
         now = dt.datetime.now(dt.UTC)
@@ -924,6 +927,32 @@ class BufferController:
         self._sync()
         self._show()
         self._arm_renewal_check()
+
+    def credentials_refused(self, credentials: UploadCredentials) -> None:
+        """Raise Needs Update: the publishing point refused ``credentials``.
+
+        It stays raised until a hub writes another certificate or publishing
+        point, or until the camera restarts. Until then clips are still tried
+        under the credentials held. Does nothing once the hub has replaced
+        ``credentials``. A new Camera Key alone does not replace them.
+
+        :param credentials: The credentials of the clip that was refused.
+        """
+        current = self.credentials
+        if current is None or credentials != replace(
+            current,
+            camera_key=credentials.camera_key,
+            key_number=credentials.key_number,
+        ):
+            return
+        held = self._provisioned
+        if not held.refused:
+            held.refused = True
+            logger.warning(
+                "The publishing point refused the camera's credentials, "
+                "asking the hub for new ones"
+            )
+            self.check_certificate()
 
     def next_session_number(self) -> int:
         """Take the next session number.
@@ -1239,6 +1268,7 @@ class BufferController:
         held.certificate = certificate
         held.certificate_value = value
         held.not_valid_after = not_valid_after
+        held.refused = False
         self._save()
         self.check_certificate()
 
@@ -1290,6 +1320,7 @@ class BufferController:
         # Clips that run keep the credentials they started with.
         held.publishing_point = publishing_point
         held.publishing_point_value = value
+        held.refused = False
         self._save()
         self.check_certificate()
 

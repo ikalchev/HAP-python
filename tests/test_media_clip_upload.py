@@ -79,6 +79,9 @@ class Controller:
     def session_failed(self, number: int, error: int) -> None:
         self.log.append(("failed", number, error))
 
+    def credentials_refused(self, credentials: UploadCredentials) -> None:
+        self.log.append(("unauthorized", credentials))
+
     def continue_upload(self, upload: BufferUpload, start: int) -> BufferUpload:
         self.number += 1
         self.log.append(("continued", upload.number, self.number, start))
@@ -662,6 +665,20 @@ async def test_clip_dropped_while_its_connection_closes(bench: Bench) -> None:
     await ending
     assert closed == [True]
     assert bench.uploader.running == 0
+
+
+@pytest.mark.parametrize("path", ["session_7/index.m3u8", "segment_1002"])
+async def test_refused_credentials_are_reported(bench: Bench, path: str) -> None:
+    """Verify the controller hears of a 401, so it can ask for new credentials."""
+    bench.sink.refused[path] = PutResult(401)
+    bench.uploader.upload(upload_of(), stopped_clip(recording_of(3), 3))
+    await bench.idle()
+    # Without a closing playlist, which would be refused as well.
+    assert path in bench.log[-3][1]
+    assert bench.log[-2:] == [
+        ("failed", 7, UPLOAD_ERROR),
+        ("unauthorized", CREDENTIALS),
+    ]
 
 
 async def test_unanswered_object_drops_the_clip(
