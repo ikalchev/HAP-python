@@ -52,6 +52,7 @@ import secrets
 import ssl
 import tempfile
 import time
+import traceback
 from typing import TYPE_CHECKING, Any
 import urllib.parse
 
@@ -492,6 +493,9 @@ class IngestClient:
             return 0, "Closed", True
         httpx = _httpx()
         status, error, final = 0, None, False
+        # Whether the exchange came to its end: only then is the connection
+        # good for the next object.
+        complete = False
         connection.active += 1
         try:
             request = httpx.Request(
@@ -523,15 +527,27 @@ class IngestClient:
                             break
                 finally:
                     await response.aclose()
+            complete = True
         except httpx.InvalidURL:
             # A publishing point whose path or query no request can carry.
             status, error, final = 0, "InvalidURL", True
-        except (httpx.HTTPError, httpx.StreamError, TimeoutError, OSError) as err:
-            status, error = 0, str(type(err).__name__)
-            final = _certificate_refused(err)
+        except Exception as err:  # noqa: BLE001
+            # Any: httpx does not wrap all that a connection that broke off
+            # raises. Errors of anyio, h2 and httpcore come as they are.
+            if not status:
+                error = str(type(err).__name__)
+                final = _certificate_refused(err)
+                # Where it came from, in case it is a bug and no connection
+                # that broke off. Not its message, which may have the address.
+                logger.debug(
+                    "%s while sending an object, from\n%s",
+                    error,
+                    "".join(traceback.format_tb(err.__traceback__)),
+                )
+            # Else the answer is there, only its body broke off.
         finally:
             connection.active -= 1
-            if not 0 < status < _SERVER_ERROR:
+            if not complete or not 0 < status < _SERVER_ERROR:
                 # Also after a cancellation: it leaves the stream open and
                 # may have cut off a write, the connection cannot be trusted.
                 self._retire(connection)

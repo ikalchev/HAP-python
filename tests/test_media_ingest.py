@@ -39,10 +39,12 @@ from pyhap.media.ingest import (
 
 from .media_peer import wait_until
 
+anyio = pytest.importorskip("anyio")
 httpx = pytest.importorskip("httpx")
 h2_config = pytest.importorskip("h2.config")
 h2_connection = pytest.importorskip("h2.connection")
 h2_events = pytest.importorskip("h2.events")
+h2_exceptions = pytest.importorskip("h2.exceptions")
 h2_settings = pytest.importorskip("h2.settings")
 
 pytestmark = pytest.mark.timeout(30)
@@ -531,6 +533,68 @@ async def test_dropped_connection_is_retried(
     result = await client.put("s/segment_1001.m4s", b"data", "video/mp4")
     assert (result.status, result.attempts) == (201, 2)
     assert server.connections == 2
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        anyio.EndOfStream(),
+        h2_exceptions.ProtocolError("a stream that is gone"),
+        ValueError("semaphore released too many times"),
+    ],
+    ids=lambda error: type(error).__name__,
+)
+async def test_error_httpx_does_not_wrap_is_retried(
+    server: IngestServer,
+    client: IngestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    error: Exception,
+) -> None:
+    """Test an error of the layers below costs a retry, not the object."""
+    caplog.set_level(logging.DEBUG, logger="pyhap.media.ingest")
+    handle = httpx.AsyncHTTPTransport.handle_async_request
+    errors = [error]
+
+    async def broken(transport: Any, request: Any) -> Any:
+        response = await handle(transport, request)
+        if errors:
+            await response.aclose()
+            raise errors.pop()
+        return response
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", broken)
+    result = await client.put("s/segment_1001.m4s", b"data", "video/mp4")
+    assert (result.status, result.attempts, result.error) == (201, 2, None)
+    assert server.connections == 2
+    # The log says where it came from, for one that is a bug.
+    assert f"{type(error).__name__} while sending an object" in caplog.text
+    assert "in broken" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("status", "attempts"), [(201, 1), (400, 1), (503, MIN_RETRIES + 1)]
+)
+async def test_answer_counts_without_its_body(
+    server: IngestServer,
+    client: IngestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+    attempts: int,
+) -> None:
+    """Test an answer whose body breaks off counts, its connection does not."""
+    server.statuses["segment"] = [status]
+
+    async def broken(response: Any) -> AsyncIterator[bytes]:
+        yield b"<"
+        raise anyio.EndOfStream
+
+    with monkeypatch.context() as patch:
+        patch.setattr(httpx.Response, "aiter_raw", broken)
+        result = await client.put("s/segment_1001.m4s", b"data", "video/mp4")
+    assert (result.status, result.attempts, result.error) == (status, attempts, None)
+    assert (await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)).ok
+    assert server.connections == attempts + 1
 
 
 async def test_dropped_connection_gives_up(
