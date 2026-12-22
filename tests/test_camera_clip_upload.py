@@ -564,3 +564,19 @@ async def test_unpairing_drops_the_uploads(rig: Rig, hub: Hub) -> None:
     assert await rig.command(_upload_value(os.urandom(8), 1, T0)) == 1
     assert await rig.command(_stop_value(os.urandom(8), T0)) == 0
     await rig.camera.stop()
+
+
+async def test_user_agent_without_an_information_service(
+    driver: AccessoryDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify a camera that does not say what it is still has a User-Agent."""
+    rig = Rig(driver, monkeypatch)
+    info = rig.camera.get_service("AccessoryInformation")
+    assert info is not None
+    model = info.get_characteristic("Model")
+    info.characteristics.remove(model)
+    unknown = rig.camera._clip_upload_user_agent()
+    assert unknown == f"HKSV/3.0 HAP-python/{__version__} (Vendor; unknown; 1.2.3)"
+    monkeypatch.setattr(rig.camera, "get_service", lambda _: None)
+    unknown = rig.camera._clip_upload_user_agent()
+    assert unknown == (f"HKSV/3.0 HAP-python/{__version__} (unknown; unknown; unknown)")

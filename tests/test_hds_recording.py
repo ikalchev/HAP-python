@@ -188,23 +188,25 @@ async def test_recording_open_rejects_wrong_type() -> None:
     )
     _drain_events(controller, transport)
 
-    connection.data_received(
-        controller.encrypt_frame(
-            Message(
-                "dataSend",
-                REQUEST,
-                "open",
-                {"streamId": 1, "type": "wrong", "target": "controller"},
-                id=2,
-            ).encode()
+    for number, body in enumerate(
+        (
+            {"streamId": 1, "type": "wrong", "target": "controller"},
+            {"streamId": 1, "type": "ipcamera.recording", "target": "accessory"},
+        ),
+        2,
+    ):
+        connection.data_received(
+            controller.encrypt_frame(
+                Message("dataSend", REQUEST, "open", body, id=number).encode()
+            )
         )
-    )
-    await asyncio.sleep(0.02)
-    response = _drain_events(controller, transport)[0]
-    assert response.status == HDSStatus.PROTOCOL_SPECIFIC_ERROR
-    assert (
-        response.message["status"] == hds_recording.RecordingReason.UNEXPECTED_FAILURE
-    )
+        await asyncio.sleep(0.02)
+        response = _drain_events(controller, transport)[0]
+        assert response.status == HDSStatus.PROTOCOL_SPECIFIC_ERROR
+        assert (
+            response.message["status"]
+            == hds_recording.RecordingReason.UNEXPECTED_FAILURE
+        )
 
 
 @pytest.mark.parametrize(

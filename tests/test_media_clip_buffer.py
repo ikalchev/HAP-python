@@ -589,6 +589,15 @@ async def test_no_fragment_in_time() -> None:
     assert buffer.clips == ()
 
 
+def test_recording_that_ends_outside_a_loop() -> None:
+    """Verify a clip nobody can read yet waits for no reader."""
+    buffer = filled(2)
+    clip = buffer.clip(at(0.0))
+    buffer.end()
+    assert clip._unread is None
+    assert not clip.ended
+
+
 async def test_clip_nobody_reads_is_bounded() -> None:
     """Verify an unread clip stops taking fragments at the byte limit."""
     buffer = filled(0, max_bytes=35)

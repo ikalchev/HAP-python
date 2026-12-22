@@ -609,6 +609,15 @@ def test_cmaf_header_without_ftyp() -> None:
     assert header == box(b"ftyp", b"iso6", bytes(4), b"iso6", b"cmfc") + moov
 
 
+@pytest.mark.parametrize("ftyp", [b"", b"iso6", b"iso6" + bytes(3)])
+def test_cmaf_header_with_a_truncated_ftyp(ftyp: bytes) -> None:
+    """Test an ftyp box without its brand and version raises CmafError."""
+    init, _ = media("hevc_aac")
+    moov = init[cmaf._boxes(init)[0].end :]
+    with pytest.raises(CmafError, match="ftyp"):
+        cmaf.cmaf_header(box(b"ftyp", ftyp) + moov)
+
+
 def test_names() -> None:
     """Test the object names of a rendition."""
     assert cmaf.segment_name(0) == "segment_1001.m4s"
