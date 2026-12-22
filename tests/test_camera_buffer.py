@@ -1088,6 +1088,24 @@ async def test_refused_publishing_points(
 # --- Renewal -----------------------------------------------------------------
 
 
+@pytest.mark.parametrize("value", [0, False, None, [], {}])
+async def test_value_that_is_no_text_clears_nothing(
+    controller: cb.BufferController, hub: Hub, value: Any
+) -> None:
+    """Verify only the empty value clears what the hub provisioned."""
+    await hub.provision(controller)
+    held = controller.credentials
+    for char in (
+        controller._certificate_char,
+        controller._key_char,
+        controller._publishing_point_char,
+    ):
+        with pytest.raises(HapStatusError) as refused:
+            await controller._write(char, value)
+        assert refused.value.status == HAP_SERVER_STATUS.INVALID_VALUE_IN_REQUEST
+    assert controller.credentials == held is not None
+
+
 async def test_certificate_in_its_last_week(
     controller: cb.BufferController, hub: Hub
 ) -> None:
@@ -2260,6 +2278,10 @@ async def test_stored_state_is_json(controller: cb.BufferController, hub: Hub) -
             {"next_session": 1 << 70},
             {"client_key", "certificate", "camera_key", "publishing_point"},
         ),
+        (
+            {"event_sequence": 1 << 64},
+            {"client_key", "certificate", "camera_key", "publishing_point"},
+        ),
     ],
 )
 async def test_damaged_state_is_asked_for_again(
@@ -2331,6 +2353,19 @@ async def test_wrong_clock_keeps_the_stored_number(
     with patch("pyhap.camera_buffer.time.time", return_value=clock):
         restored = _restart(tmp_path, controller.camera.driver)
     assert restored.next_session_number() > used[-1]
+    restored.close()
+
+
+async def test_events_after_a_damaged_sequence_number(
+    tmp_path: pathlib.Path, controller: cb.BufferController, hub: Hub
+) -> None:
+    """Verify a sequence number no event can carry does not fail the queries."""
+    await hub.provision(controller)
+    driver = controller.camera.driver
+    driver.accessory_state(1)[cb.STATE_KEY]["event_sequence"] = 1 << 64
+    restored = _restart(tmp_path, driver)
+    restored.motion_changed(True)
+    assert len(await _events(restored, _event_command(1))) == 1
     restored.close()
 
 

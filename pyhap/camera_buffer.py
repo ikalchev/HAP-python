@@ -106,6 +106,8 @@ _JOIN_TIMEOUT = 5.0
 _SESSION_RESERVE = 16
 # Anything above is damage: the time in seconds stays far below it.
 _MAX_SESSION_NUMBER = (1 << 48) - 1
+# Likewise: an event's number has 64 bits, and the count goes on from here.
+_MAX_EVENT_SEQUENCE = (1 << 63) - 1
 # Characters a common name may have (X.520).
 _MAX_COMMON_NAME = 64
 # Bytes of the nonce of a certificate request write, as hubs send it. The
@@ -671,7 +673,7 @@ def _invalid() -> HapStatusError:
 def _decode_value(value: Any) -> bytes:
     """The bytes of a written tlv8 value."""
     try:
-        return base64.b64decode(value, validate=True) if value else b""
+        return base64.b64decode(value, validate=True)
     except (TypeError, ValueError):
         raise _invalid() from None
 
@@ -1137,7 +1139,10 @@ class BufferController:
         # so the time is ahead of them.
         held.next_session = held.reserved = max(number, int(time.time()))
         try:
-            held.event_sequence = max(0, int(stored.get("event_sequence", 0)))
+            sequence = int(stored.get("event_sequence", 0))
+            if not 0 <= sequence <= _MAX_EVENT_SEQUENCE:
+                raise ValueError("Not a sequence number")  # noqa: TRY301
+            held.event_sequence = sequence
             entries = list(stored.get("events", ()))[-_MAX_EVENTS:]
         except Exception:  # noqa: BLE001
             entries = []
