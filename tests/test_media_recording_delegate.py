@@ -364,6 +364,35 @@ async def test_camera_retries_a_failed_arm(
     assert fake.closed
 
 
+async def test_stop_waits_for_the_delegate_that_arms(
+    stream_driver: AccessoryDriver, stream_camera: Callable[..., Camera]
+) -> None:
+    """Verify a delegate is closed once it is armed, not while it arms."""
+    fake = FakeDelegate()
+    release = asyncio.Event()
+    original = fake.set_armed
+
+    async def slow(armed: bool) -> None:
+        await release.wait()
+        assert not fake.closed
+        await original(armed)
+
+    fake.set_armed = slow  # type: ignore[method-assign]
+    camera = bridged(stream_driver, stream_camera(recording={"delegate": fake}))
+    service = camera.get_service("CameraRecordingManagement")
+    assert service is not None
+    await camera.start_recording_transport()
+    service.get_characteristic("Active").client_update_value(1)
+    await wait_until(lambda: camera._recording_media_task is not None)
+    stopping = asyncio.ensure_future(camera.stop_recording_transport())
+    await wait_until(lambda: camera.recording_transport_port is None)
+    assert not fake.closed
+    release.set()
+    await stopping
+    assert fake.closed
+    assert not fake.armed
+
+
 async def test_camera_without_delegate_records_nothing(
     stream_driver: AccessoryDriver, stream_camera: Callable[..., Camera]
 ) -> None:

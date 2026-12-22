@@ -527,6 +527,14 @@ async def test_last_unpair_saves_when_reset_fails(
     assert "boom" in caplog.text
 
 
+async def test_last_unpair_before_the_driver_has_an_accessory(driver: Any) -> None:
+    client = uuid.uuid4()
+    driver.state.add_paired_client(str(client).encode(), b"\x00" * 32, b"\x01")
+    driver.unpair(client)
+    assert not driver.state.paired
+    assert driver.async_persist.call_count == 1
+
+
 async def test_camera_without_aid_stores_nothing(driver: Any) -> None:
     camera = Camera(_options(), driver, "Cam")
     await _write_recording_state(camera)

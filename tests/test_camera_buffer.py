@@ -1230,6 +1230,25 @@ async def test_stop_ends_the_renewal_check(
     assert controller._renewal_timer is None
 
 
+async def test_restart_checks_the_certificate_again(
+    driver: AccessoryDriver, hub: Hub
+) -> None:
+    """Verify it also does for a camera that does not record over HDS."""
+    options = _options()
+    del options["recording"]
+    camera = Camera(options, driver, "Cam")
+    controller = cb.BufferController(camera)
+    driver.add_accessory(camera)
+    await hub.provision(controller)
+    await camera.stop_recording_transport()
+    assert controller.closed
+    assert controller._renewal_timer is None
+    await camera.start_recording_transport()
+    assert not controller.closed
+    assert controller._renewal_timer is not None
+    await camera.stop()
+
+
 # --- Verdicts and upload commands --------------------------------------------
 
 
