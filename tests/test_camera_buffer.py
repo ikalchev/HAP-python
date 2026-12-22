@@ -70,6 +70,21 @@ NOT_EC_KEY = (
 )
 
 
+_time_number = cb._time_number
+
+
+@pytest.fixture(name="short_numbers", autouse=True)
+def short_numbers_fixture(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Session numbers from 1 on, not from the current time on."""
+    monkeypatch.setattr(cb, "_time_number", lambda: 1)
+
+
+@pytest.fixture(name="time_numbers")
+def time_numbers_fixture(short_numbers: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Session numbers from the current time on, as a camera has them."""
+    monkeypatch.setattr(cb, "_time_number", _time_number)
+
+
 def _driver(tmp_path: pathlib.Path) -> AccessoryDriver:
     return AccessoryDriver(
         loop=asyncio.get_running_loop(),
@@ -1615,7 +1630,7 @@ async def test_ended_clip_is_not_joined(
         controller.reset()
         await hub.provision(controller)
     number = await _command(controller, _upload_value(os.urandom(8), 1, CUT))
-    assert number == (1 if end == "reset" else 3)
+    assert number == 3
     assert delegate.handle_upload_start.await_count == 2
 
 
@@ -2120,7 +2135,7 @@ async def test_no_event_without_a_pairing(
             call.args[0] for call in notify.call_args_list
         ]
     await _drain()
-    assert controller._provisioned == cb._Provisioned()
+    assert controller._provisioned == cb._Provisioned(next_session=2)
     assert controller.event_sequence_number == 0
     assert controller._sequence_char.value == 0
     assert not any(driver.state.accessory_states.values())
@@ -2284,6 +2299,7 @@ async def test_stored_state_is_json(controller: cb.BufferController, hub: Hub) -
         ),
     ],
 )
+@pytest.mark.usefixtures("time_numbers")
 async def test_damaged_state_is_asked_for_again(
     tmp_path: pathlib.Path,
     controller: cb.BufferController,
@@ -2321,6 +2337,7 @@ async def test_damaged_state_is_asked_for_again(
     restored.close()
 
 
+@pytest.mark.usefixtures("time_numbers")
 async def test_restored_backup_skips_the_numbers_used_since(
     tmp_path: pathlib.Path, controller: cb.BufferController, hub: Hub
 ) -> None:
@@ -2344,6 +2361,7 @@ async def test_restored_backup_skips_the_numbers_used_since(
 
 
 @pytest.mark.parametrize("clock", [0, 5])
+@pytest.mark.usefixtures("time_numbers")
 async def test_wrong_clock_keeps_the_stored_number(
     tmp_path: pathlib.Path, controller: cb.BufferController, hub: Hub, clock: int
 ) -> None:
@@ -2501,7 +2519,8 @@ async def test_last_unpair_forgets_everything(
             call.args[0] for call in notify.call_args_list
         ]
     assert controller.credentials is None
-    assert controller._provisioned == cb._Provisioned()
+    # The numbers count on: the ones used are the camera's, not the home's.
+    assert controller._provisioned == cb._Provisioned(next_session=2)
     assert not controller._uploads
     assert controller.needs_update
     assert controller._status_char.value == NEEDS_UPDATE
@@ -2521,7 +2540,51 @@ async def test_last_unpair_forgets_everything(
     credentials = controller.credentials
     assert credentials is not None
     assert credentials.camera_key != former
-    assert controller.next_session_number() == 1
+    assert controller.next_session_number() == 2
+
+
+async def test_pairings_removed_from_the_state_forget_everything(
+    controller: cb.BufferController, hub: Hub
+) -> None:
+    """Verify an application may remove the pairings itself, like Home Assistant."""
+    await hub.provision(controller)
+    driver = controller.camera.driver
+    assert await _command(controller, _upload_value(b"session", 1)) == 1
+    driver.state.remove_paired_client(ADMIN)
+    assert controller.credentials is None
+    assert controller.needs_update
+    assert not controller._uploads
+    # The next home provisions the camera, nothing of the old one comes back.
+    client = uuid.uuid4()
+    _pair(driver, client)
+    controller.session_started(1)
+    await _drain()
+    stored = driver.accessory_state(1)[cb.STATE_KEY]
+    assert sorted(stored) == ["event_sequence", "events", "next_session"]
+    status, _ = await _write(
+        controller, controller._upload_char, _upload_value(b"session2", 1)
+    )
+    assert status == HAP_SERVER_STATUS.RESOURCE_DOES_NOT_EXIST
+
+
+@pytest.mark.usefixtures("time_numbers")
+async def test_session_numbers_begin_at_the_current_time(
+    tmp_path: pathlib.Path, controller: cb.BufferController, hub: Hub
+) -> None:
+    """Verify a camera that was unpaired or lost its state uses no number again."""
+    clock = 1_800_000_000
+    with patch("pyhap.camera_buffer.time.time", return_value=clock):
+        controller.reset()
+        await hub.provision(controller)
+        used = [controller.next_session_number() for _ in range(3)]
+        assert used == [clock, clock + 1, clock + 2]
+        controller.camera.driver.unpair(ADMIN)
+        # Within the same second.
+        assert controller.next_session_number() == clock + 3
+    with patch("pyhap.camera_buffer.time.time", return_value=clock + 60):
+        lost = _build(_driver(tmp_path))[1]
+        assert lost.next_session_number() == clock + 60
+    lost.close()
 
 
 # --- Secrets -----------------------------------------------------------------

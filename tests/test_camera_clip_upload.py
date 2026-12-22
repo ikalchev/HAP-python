@@ -40,6 +40,7 @@ from .test_camera_buffer import (
     _write,
     driver_fixture,  # noqa: F401 - fixture
     hub_fixture,  # noqa: F401 - fixture
+    short_numbers_fixture,  # noqa: F401 - fixture
 )
 from .test_camera_multi_tier import (
     _setup as setup_multi_tier,
@@ -575,7 +576,8 @@ async def test_stop_ends_the_uploads_after_a_failure(
     assert rig.camera.recording_transport_port is None
 
 
-async def test_unpairing_drops_the_uploads(rig: Rig, hub: Hub) -> None:
+@pytest.mark.parametrize("by", ["driver", "application"])
+async def test_unpairing_drops_the_uploads(rig: Rig, hub: Hub, by: str) -> None:
     """Verify the clips on their way end with the credentials."""
     await hub.provision(rig.controller)
     rig.sink.gates["segment_1002"] = asyncio.Event()
@@ -586,7 +588,10 @@ async def test_unpairing_drops_the_uploads(rig: Rig, hub: Hub) -> None:
     (clip,) = delegate.running
     # The hub's pairing is the only one: removing it unpairs the camera.
     (client,) = rig.camera.driver.state.paired_clients
-    rig.camera.driver.unpair(client)
+    if by == "driver":
+        rig.camera.driver.unpair(client)
+    else:
+        rig.camera.driver.state.remove_paired_client(client)
     assert rig.controller.credentials is None
     assert clip.ended
     await rig.idle()
@@ -596,7 +601,7 @@ async def test_unpairing_drops_the_uploads(rig: Rig, hub: Hub) -> None:
     assert len(rig.sink.objects) == 4
     # The camera uploads again once a hub has provisioned it.
     await hub.provision(rig.controller)
-    assert await rig.command(_upload_value(os.urandom(8), 1, T0)) == 1
+    assert await rig.command(_upload_value(os.urandom(8), 1, T0)) == 2
     assert await rig.command(_stop_value(os.urandom(8), T0)) == 0
     await rig.camera.stop()
 

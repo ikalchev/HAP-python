@@ -483,6 +483,7 @@ class AccessoryDriver:
         self.state = State(
             address=advertised_address, mac=mac, pincode=pincode, port=port
         )
+        self.state.on_unpaired = self._reset_accessory_state
 
         self._listen_address: str | list[str] = listen_address or address
         network_tuple = (self._listen_address, self.state.port)
@@ -1187,13 +1188,23 @@ class AccessoryDriver:
         logger.info("Unpairing client %s.", client_uuid)
         self.state.remove_paired_client(client_uuid)
         if not self.state.paired and self.accessory is not None:
-            try:
-                self.accessory.reset_accessory_state()
-            except Exception:
-                # The removed pairing must be saved regardless.
-                logger.warning("Failed to reset the accessory state", exc_info=True)
             self.accessory.setup_message()
         self.async_persist()
+
+    @callback
+    def _reset_accessory_state(self) -> None:
+        """Let the accessory forget the home whose last pairing was removed.
+
+        The state calls this, so also for an application that removes the
+        pairings from ``driver.state`` itself.
+        """
+        if self.accessory is None:
+            return
+        try:
+            self.accessory.reset_accessory_state()
+        except Exception:
+            # The removed pairing must be saved regardless.
+            logger.warning("Failed to reset the accessory state", exc_info=True)
 
     def finish_pair(self) -> None:
         """Finishing pairing or unpairing.

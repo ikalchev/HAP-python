@@ -641,6 +641,16 @@ class _PublishingPointDelegate(_CharDelegate):
         return self._controller._provisioned.publishing_point_value
 
 
+def _time_number() -> int:
+    """A session number no camera has used yet.
+
+    None uploads a clip a second, so the current time is ahead of the
+    numbers used. That also holds for a camera that does not know them: its
+    state file is new, damaged or from a backup, or it was unpaired.
+    """
+    return int(time.time())
+
+
 @dataclass
 class _Provisioned:
     """What the hub handed the camera.
@@ -657,13 +667,18 @@ class _Provisioned:
     camera_key: CameraKey | None = None
     publishing_point: PublishingPoint | None = None
     publishing_point_value: str = field(default="", repr=False)
-    next_session: int = 1
+    # The session number of the next clip, from the current time on.
+    next_session: int = 0
     # The stored session number: no number from it on was handed out.
-    reserved: int = 1
+    reserved: int = 0
     event_sequence: int = 0
     events: list[BufferEvent] = field(default_factory=list)
     # The publishing point refused the certificate.
     refused: bool = False
+
+    def __post_init__(self) -> None:
+        self.next_session = max(self.next_session, _time_number())
+        self.reserved = max(self.reserved, self.next_session)
 
 
 def _invalid() -> HapStatusError:
@@ -905,7 +920,8 @@ class BufferController:
 
         The camera calls this when its last pairing is removed.
         """
-        self._provisioned = _Provisioned()
+        # The next home's clips count on: the numbers are the camera's.
+        self._provisioned = _Provisioned(next_session=self._provisioned.next_session)
         self._forget_uploads()
         self._motion = False
         self._loaded_aid = aid = self._stored_aid()
@@ -972,17 +988,17 @@ class BufferController:
     def next_session_number(self) -> int:
         """Take the next session number.
 
-        Each clip is uploaded under a number of its own. The numbers count
-        up for as long as the camera is paired and are never used twice,
-        also not across restarts or for a new publishing point: the service
-        takes numbers with gaps (observed), and a number used again could
-        hit a clip that is there already.
+        Each clip is uploaded under a number of its own. The numbers begin
+        at the current Unix time, count up and are never used twice, also
+        not across restarts, for a new publishing point or after the camera
+        was unpaired: the service takes numbers with gaps (observed), and a
+        number used again could hit a clip that is there already.
 
         The stored number is kept ahead of the numbers handed out and a
         restart carries on from it, so a camera that stops without saving
         skips numbers instead of using one again. A restart also skips to
-        the current Unix time: a state file put back from a backup does not
-        know the numbers used since.
+        the current time: a state file put back from a backup does not know
+        the numbers used since.
 
         :raises RuntimeError: Before the camera is on a driver that has
             loaded its state file: the numbers used are not known yet.
@@ -1131,13 +1147,9 @@ class BufferController:
             number = int(stored.get("next_session", 1))
             if not 0 < number <= _MAX_SESSION_NUMBER:
                 raise ValueError("Not a session number")  # noqa: TRY301
+            held.next_session = held.reserved = max(number, held.next_session)
         except Exception:  # noqa: BLE001
-            number = 1
             logger.warning("Ignoring the stored session number of aid %s", aid)
-        # A number of a damaged state file or of one put back from a backup
-        # may lie behind the ones in use. No camera uploads a clip a second,
-        # so the time is ahead of them.
-        held.next_session = held.reserved = max(number, int(time.time()))
         try:
             sequence = int(stored.get("event_sequence", 0))
             if not 0 <= sequence <= _MAX_EVENT_SEQUENCE:
