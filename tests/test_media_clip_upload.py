@@ -95,7 +95,7 @@ class Controller:
 
 @dataclass
 class Sink:
-    """A publishing point that takes every object."""
+    """A connection to a publishing point that takes every object."""
 
     log: Log
     agent: str = ""
@@ -161,7 +161,19 @@ class Bench:
         return AGENT
 
     def connect(self, credentials: UploadCredentials, agent: str) -> Sink:
-        sink = self.sink if not self.sinks else Sink(self.log)
+        first = self.sink
+        if self.sinks:
+            # Another connection to the same publishing point.
+            sink = Sink(
+                self.log,
+                objects=first.objects,
+                refused=first.refused,
+                errors=first.errors,
+                gates=first.gates,
+                held=first.held,
+            )
+        else:
+            sink = first
         sink.credentials, sink.agent = credentials, agent
         self.sinks.append(sink)
         return sink
@@ -177,27 +189,6 @@ class Bench:
 @pytest.fixture(name="bench")
 def bench_fixture() -> Bench:
     return Bench()
-
-
-class Clock:
-    """Moves the clock of the event loop ahead, so a timer is due at once."""
-
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self._monkeypatch = monkeypatch
-        self._ahead = 0.0
-
-    def advance(self, seconds: float) -> None:
-        """Let ``seconds`` pass. Timers that are due run as the loop goes on."""
-        if not self._ahead:
-            loop = asyncio.get_running_loop()
-            real = loop.time
-            self._monkeypatch.setattr(loop, "time", lambda: real() + self._ahead)
-        self._ahead += seconds
-
-
-@pytest.fixture(name="clock")
-def clock_fixture(monkeypatch: pytest.MonkeyPatch) -> Clock:
-    return Clock(monkeypatch)
 
 
 def recording_of(count: int, length: float = 2.0, **options: Any) -> ClipBuffer:
@@ -629,11 +620,8 @@ async def test_uploader_closes_while_a_failed_clip_is_closed(
     assert bench.sink.closed == 1
 
 
-async def test_cancelled_start_still_closes_the_old_connection(bench: Bench) -> None:
-    """Verify a clip that is dropped as it starts lets a connection close."""
-    first = bench.sink
-    bench.uploader.upload(upload_of(), stopped_clip(recording_of(1), 1))
-    await bench.idle()
+async def test_clip_dropped_while_its_connection_closes(bench: Bench) -> None:
+    """Verify a connection that is being closed is closed to the end."""
     closing, gate = asyncio.Event(), asyncio.Event()
     closed: list[bool] = []
 
@@ -642,15 +630,20 @@ async def test_cancelled_start_still_closes_the_old_connection(bench: Bench) -> 
         await gate.wait()
         closed.append(True)
 
-    first.close = close  # type: ignore[method-assign]
-    other = credentials_of("other")
-    bench.uploader.upload(upload_of(8, other), recording_of(1).clip(T0))
+    bench.sink.close = close  # type: ignore[method-assign]
+    bench.uploader.upload(upload_of(), stopped_clip(recording_of(1), 1))
     await closing.wait()
     bench.uploader.abort()
-    await bench.idle()
+    ending = asyncio.ensure_future(bench.uploader.close())
+    # Room for a close that does not wait to return.
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not ending.done()
+    assert bench.uploader.running == 1
     gate.set()
-    await bench.uploader.close()
+    await ending
     assert closed == [True]
+    assert bench.uploader.running == 0
 
 
 async def test_unanswered_object_drops_the_clip(
@@ -747,11 +740,11 @@ async def test_close_ends_the_uploads(bench: Bench) -> None:
     )
     assert "session_7/video/segment_1002.m4s" not in sink.paths()
     assert started.ended and opening.ended and waiting.ended
-    assert sink.closed == 1
+    assert [connection.closed for connection in bench.sinks] == [1, 1, 1]
     with pytest.raises(RuntimeError, match="closed"):
         bench.uploader.upload(upload_of(10), recording_of(1).clip(T0))
     await bench.uploader.close()
-    assert sink.closed == 1
+    assert [connection.closed for connection in bench.sinks] == [1, 1, 1]
 
 
 async def test_close_right_after_a_clip_was_taken(bench: Bench) -> None:
@@ -991,114 +984,28 @@ async def test_abort_while_the_uploader_closes(bench: Bench) -> None:
     assert sink.closed == 1
 
 
-async def test_abort_closes_an_idle_connection(bench: Bench) -> None:
-    bench.uploader.upload(upload_of(), stopped_clip(recording_of(1), 1))
-    await bench.idle()
-    assert bench.sink.closed == 0
-    bench.uploader.abort()
-    await wait_until(lambda: bench.sink.closed == 1)
-    await bench.uploader.close()
-    assert bench.sink.closed == 1
-
-
-def test_abort_outside_a_loop(bench: Bench) -> None:
-    bench.uploader.abort()
-
-
 # --- Connections -------------------------------------------------------------
 
 
-async def test_clips_share_a_connection(bench: Bench) -> None:
-    """Verify one connection serves every clip under the same credentials."""
+async def test_each_clip_has_its_own_connection(bench: Bench) -> None:
+    """Verify a clip that is held up holds up no other clip."""
     buffer = recording_of(3)
     bench.sink.gates["session_7/video/segment_1003"] = gate = asyncio.Event()
     bench.uploader.upload(upload_of(7), stopped_clip(buffer, 3))
-    bench.uploader.upload(upload_of(8), stopped_clip(buffer, 2))
-    await wait_until(lambda: ("stopped", 8) in bench.log)
-    assert bench.uploader.running == 1
-    gate.set()
-    await bench.idle()
-    bench.uploader.upload(upload_of(9), stopped_clip(buffer, 1))
-    await bench.idle()
-    assert len(bench.sinks) == 1
-    assert bench.agents == 1
-    assert bench.sink.credentials is CREDENTIALS
-    assert bench.sink.closed == 0
-    assert [event for event in bench.events() if event[0] == "stopped"] == [
-        ("stopped", 8),
-        ("stopped", 7),
-        ("stopped", 9),
-    ]
-
-
-async def test_idle_connection_is_closed_after_a_while(
-    bench: Bench, clock: Clock
-) -> None:
-    """Verify a connection no clip uses is not kept with its key for ever."""
-    bench.uploader.upload(upload_of(7), stopped_clip(recording_of(1), 1))
-    await bench.idle()
-    assert bench.sink.closed == 0
-    clock.advance(ingest.KEEPALIVE + 1)
-    await wait_until(lambda: bench.sink.closed == 1)
-    # The next clip connects anew.
-    bench.uploader.upload(upload_of(8), stopped_clip(recording_of(1), 1))
-    await bench.idle()
-    assert len(bench.sinks) == 2
-    assert bench.events()[-1] == ("stopped", 8)
-    await bench.uploader.close()
-    assert [sink.closed for sink in bench.sinks] == [1, 1]
-
-
-async def test_connection_in_use_is_kept(bench: Bench, clock: Clock) -> None:
-    """Verify the time a connection is kept counts from its last clip."""
-    sink = bench.sink
-    bench.uploader.upload(upload_of(7), stopped_clip(recording_of(1), 1))
-    await bench.idle()
-    clock.advance(ingest.KEEPALIVE / 2)
-    sink.gates["session_8/video/segment_1001"] = gate = asyncio.Event()
-    bench.uploader.upload(upload_of(8), stopped_clip(recording_of(1), 1))
-    await wait_until(lambda: len(sink.held) == 1)
-    clock.advance(ingest.KEEPALIVE)
-    gate.set()
-    await bench.idle()
-    assert bench.events()[-1] == ("stopped", 8)
-    clock.advance(ingest.KEEPALIVE / 2)
-    # Room for a timer that still counted from the first clip.
-    for _ in range(3):
-        await asyncio.sleep(0)
-    assert sink.closed == 0
-    assert len(bench.sinks) == 1
-    clock.advance(ingest.KEEPALIVE)
-    await wait_until(lambda: sink.closed == 1)
-
-
-async def test_expired_connection_that_a_clip_took_is_kept(bench: Bench) -> None:
-    """Verify a timer that fires as a clip takes the connection changes nothing."""
-    bench.sink.gates["session_8/index"] = gate = asyncio.Event()
-    bench.uploader.upload(upload_of(), stopped_clip(recording_of(1), 1))
-    await bench.idle()
-    bench.uploader.upload(upload_of(8), stopped_clip(recording_of(1), 1))
     await wait_until(lambda: len(bench.sink.held) == 1)
-    (lease,) = bench.uploader._leases
-    bench.uploader._expire(lease)
-    assert bench.uploader._leases == [lease]
+    renewed = credentials_of("other")
+    bench.uploader.upload(upload_of(8, renewed), stopped_clip(buffer, 2))
+    await wait_until(lambda: ("stopped", 8) in bench.log)
+    await wait_until(lambda: bench.uploader.running == 1)
+    first, second = bench.sinks
+    assert (first.credentials, second.credentials) == (CREDENTIALS, renewed)
+    # Closed with its clip, the other one goes on.
+    assert (first.closed, second.closed) == (0, 1)
     gate.set()
     await bench.idle()
-    assert bench.sink.closed == 0
-    assert ("stopped", 8) in bench.log
-
-
-async def test_close_ends_the_wait_of_an_idle_connection(
-    bench: Bench, clock: Clock
-) -> None:
-    sink = bench.sink
-    bench.uploader.upload(upload_of(7), stopped_clip(recording_of(1), 1))
-    await bench.idle()
-    lease = bench.uploader._leases[0]
-    assert lease.expiry is not None
-    await bench.uploader.close()
-    assert lease.expiry is None
-    assert sink.closed == 1
+    assert ("stopped", 7) in bench.log
+    assert (first.closed, second.closed) == (1, 1)
+    assert bench.agents == 2
 
 
 async def test_clips_at_once_are_bounded(bench: Bench) -> None:
@@ -1122,61 +1029,6 @@ async def test_clips_at_once_are_bounded(bench: Bench) -> None:
     stopped = [event[1] for event in bench.events() if event[0] == "stopped"]
     assert sorted(stopped) == list(range(1, MAX_UPLOADS + 2))
     assert not [event for event in bench.events() if event[0] == "failed"]
-
-
-async def test_new_credentials_get_a_new_connection(bench: Bench) -> None:
-    """Verify the connection of replaced credentials closes with its last clip."""
-    first = bench.sink
-    first.gates["segment_1002"] = gate = asyncio.Event()
-    bench.uploader.upload(upload_of(7), stopped_clip(recording_of(2), 2))
-    await wait_until(lambda: ("put", "session_7/video/segment_1001.m4s") in bench.log)
-    renewed = credentials_of("other")
-    bench.uploader.upload(upload_of(8, renewed), stopped_clip(recording_of(1), 1))
-    await wait_until(lambda: ("stopped", 8) in bench.log)
-    assert len(bench.sinks) == 2
-    second = bench.sinks[1]
-    assert (first.credentials, second.credentials) == (CREDENTIALS, renewed)
-    assert (first.closed, second.closed) == (0, 0)
-    gate.set()
-    await bench.idle()
-    assert ("stopped", 7) in bench.log
-    assert (first.closed, second.closed) == (1, 0)
-    assert bench.agents == 2
-
-
-async def test_close_waits_for_a_connection_that_is_being_closed(
-    bench: Bench, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Verify close returns once every connection is closed, not before."""
-    first = bench.sink
-    release = asyncio.Event()
-    state: list[str] = []
-
-    async def slow_close() -> None:
-        state.append("closing")
-        await release.wait()
-        state.append("closed")
-
-    monkeypatch.setattr(first, "close", slow_close)
-    first.gates["segment_1002"] = gate = asyncio.Event()
-    bench.uploader.upload(upload_of(7), stopped_clip(recording_of(2), 2))
-    await wait_until(lambda: ("put", "session_7/video/segment_1001.m4s") in bench.log)
-    renewed = credentials_of("other")
-    bench.uploader.upload(upload_of(8, renewed), stopped_clip(recording_of(1), 1))
-    await wait_until(lambda: ("stopped", 8) in bench.log)
-    # Clip 7 ends and closes the connection of the replaced credentials.
-    gate.set()
-    await wait_until(lambda: state == ["closing"])
-    closing = asyncio.ensure_future(bench.uploader.close())
-    await bench.idle()
-    # Room for a close that does not wait to return.
-    for _ in range(5):
-        await asyncio.sleep(0)
-    assert not closing.done()
-    release.set()
-    await closing
-    assert state == ["closing", "closed"]
-    assert bench.sinks[1].closed == 1
 
 
 async def test_failing_close_is_not_fatal(

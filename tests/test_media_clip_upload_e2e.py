@@ -55,7 +55,7 @@ def credentials_of(pki: Pki, server: IngestServer) -> UploadCredentials:
 async def test_clips_reach_the_publishing_point(
     pki: Pki, server: IngestServer, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Verify two clips arrive sealed, in order, on one connection."""
+    """Verify two clips arrive sealed, in order, each on one connection."""
     caplog.set_level("DEBUG", logger="pyhap")
     controller = Controller([])
     uploader = ClipUploader(cast(BufferController, controller), user_agent=AGENT)
@@ -72,7 +72,7 @@ async def test_clips_reach_the_publishing_point(
         ("started", 8),
         ("stopped", 8),
     ]
-    assert server.connections == 1
+    assert server.connections == 2
     base = f"/v1/{PATH_SECRET}/"
     assert [request.path for request in server.requests] == [
         f"{base}{name}?auth={QUERY_SECRET}"

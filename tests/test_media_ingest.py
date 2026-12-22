@@ -38,10 +38,6 @@ from pyhap.media.ingest import (
 )
 
 from .media_peer import wait_until
-from .test_media_clip_upload import (
-    Clock,
-    clock_fixture,  # noqa: F401 - fixture
-)
 
 httpx = pytest.importorskip("httpx")
 h2_config = pytest.importorskip("h2.config")
@@ -57,6 +53,27 @@ AGENT = "HKSV/3.0 pyhap-test/1.0 (Vendor; Model; 1.2.3)"
 PLAYLIST = "application/vnd.apple.mpegurl"
 HANG = 0
 DROP = -1
+
+
+class Clock:
+    """Moves the clock of the event loop ahead, so a timer is due at once."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._monkeypatch = monkeypatch
+        self._ahead = 0.0
+
+    def advance(self, seconds: float) -> None:
+        """Let ``seconds`` pass. Timers that are due run as the loop goes on."""
+        if not self._ahead:
+            loop = asyncio.get_running_loop()
+            real = loop.time
+            self._monkeypatch.setattr(loop, "time", lambda: real() + self._ahead)
+        self._ahead += seconds
+
+
+@pytest.fixture(name="clock")
+def clock_fixture(monkeypatch: pytest.MonkeyPatch) -> Clock:
+    return Clock(monkeypatch)
 
 
 def _name(common_name: str) -> x509.Name:

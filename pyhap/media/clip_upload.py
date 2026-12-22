@@ -53,13 +53,13 @@ Needs the ``Recording`` extra (``httpx`` with HTTP/2).
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Callable, Coroutine
+from collections.abc import AsyncGenerator, Callable
 import contextlib
 from dataclasses import dataclass, field
 import functools
 import logging
 import math
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from . import cmaf, ingest
 from .clip_buffer import (
@@ -173,25 +173,6 @@ class _Run:
     cancelled: str | None = None
 
 
-@dataclass(eq=False)
-class _Lease:
-    """The connection of one set of credentials and the clips that use it."""
-
-    credentials: UploadCredentials
-    sink: ClipSink
-    users: int = 0
-    # Set once the credentials are gone: closed when its last clip ends.
-    void: bool = False
-    # Closes the connection once no clip has used it for a while.
-    expiry: asyncio.TimerHandle | None = field(default=None, repr=False)
-
-    def keep(self) -> None:
-        """Stop the timer that closes the connection."""
-        if self.expiry is not None:
-            self.expiry.cancel()
-            self.expiry = None
-
-
 class ClipUploader:
     """Uploads the clips of a camera as the hub commands them.
 
@@ -202,9 +183,9 @@ class ClipUploader:
     or failed, and takes the session number of a clip it had to cut from
     it.
 
-    One connection per set of credentials is kept and used by every clip
-    that runs. It is closed, and the credentials are let go, once no clip
-    has used it for :data:`pyhap.media.ingest.KEEPALIVE` seconds.
+    Each clip has a connection of its own, also where the uploader cuts it:
+    clips that overlap do not wait for each other's fragments. It is closed
+    as the clip ends.
 
     A clip that is recorded faster than it is uploaded keeps the fragments
     that wait, up to the ``max_bytes`` of its
@@ -215,7 +196,7 @@ class ClipUploader:
     :param controller: The camera's buffer controller.
     :param user_agent: The ``User-Agent`` of the uploads, see
         :func:`~pyhap.media.ingest.user_agent`, or a function returning it,
-        asked for each new connection.
+        asked for each clip.
     :param sensor_id: The sensor the clips come from, stated in their
         multivariant playlist. ``None`` leaves it out.
     :param max_clip_seconds: The longest clip.
@@ -223,8 +204,8 @@ class ClipUploader:
         of the time its body takes at 1 Mbit/s, see
         :class:`~pyhap.media.ingest.IngestClient`. ``None`` is the default
         of the client. Not used with a ``sink_factory``.
-    :param sink_factory: Makes the connection for a set of credentials and
-        a ``User-Agent``, by default an
+    :param sink_factory: Makes the connection of a clip from its credentials
+        and a ``User-Agent``, by default an
         :class:`~pyhap.media.ingest.IngestClient`.
     :raises ImportError: With the default connection, if the ``Recording``
         extra is not installed.
@@ -253,8 +234,6 @@ class ClipUploader:
         self._user_agent = user_agent
         self._sink_factory = sink_factory
         self._runs: dict[asyncio.Task[None], _Run] = {}
-        self._leases: list[_Lease] = []
-        self._closing: set[asyncio.Task[None]] = set()
         self._closed = False
         self._shutdown: asyncio.Task[None] | None = None
 
@@ -296,13 +275,6 @@ class ClipUploader:
             # A task that has not run yet never gets to close its clip.
             run.clip.close()
             task.cancel()
-        for lease in self._leases:
-            lease.void = True
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        self._track(loop, self._drop_idle())
 
     async def close(self) -> None:
         """End the uploads and close the connections, e.g. on shutdown.
@@ -334,7 +306,7 @@ class ClipUploader:
         await asyncio.shield(self._shutdown)
 
     async def _shut_down(self, runs: dict[asyncio.Task[None], _Run]) -> None:
-        """Wait for the cancelled uploads and close the connections."""
+        """Wait for the cancelled uploads, which close their connections."""
         if runs:
             await asyncio.gather(*runs, return_exceptions=True)
         for run in runs.values():
@@ -343,107 +315,26 @@ class ClipUploader:
                 # of a clip whose task never ran.
                 run.settled = True
                 self._report_failed(run.upload.number)
-        # The connections the uploads and an abort were closing as they ended.
-        while closing := [task for task in self._closing if not task.done()]:
-            await asyncio.gather(*closing, return_exceptions=True)
-        leases, self._leases = self._leases, []
-        for lease in leases:
-            lease.keep()
-            await _close(lease.sink)
 
     def _done(self, task: asyncio.Task[None]) -> None:
         self._runs.pop(task, None)
         if not task.cancelled() and (error := task.exception()) is not None:
             logger.error("The upload of a clip crashed", exc_info=error)
 
-    # --- Connections -----------------------------------------------------------
-
-    def _acquire(self, credentials: UploadCredentials) -> _Lease:
-        """The connection for a clip under ``credentials``."""
-        lease = next(
-            (
-                held
-                for held in self._leases
-                if held.credentials == credentials and not held.void
-            ),
-            None,
-        )
-        if lease is None:
-            agent = self._user_agent
-            lease = _Lease(
-                credentials,
-                self._sink_factory(
-                    credentials, agent if isinstance(agent, str) else agent()
-                ),
-            )
-        else:
-            self._leases.remove(lease)
-            lease.keep()
-        # The newest credentials last.
-        self._leases.append(lease)
-        lease.users += 1
-        return lease
-
-    def _track(
-        self, loop: asyncio.AbstractEventLoop, closing: Coroutine[Any, Any, None]
-    ) -> asyncio.Task[None]:
-        """Run ``closing`` in a task :meth:`close` waits for."""
-        task = loop.create_task(closing)
-        self._closing.add(task)
-        task.add_done_callback(self._closing.discard)
-        return task
-
-    async def _close_idle(self) -> None:
-        """Run :meth:`_drop_idle` to its end, also if the caller is cancelled."""
-        await asyncio.shield(self._track(asyncio.get_running_loop(), self._drop_idle()))
-
-    async def _drop_idle(self) -> None:
-        """Close the connections of credentials the hub has replaced."""
-        newest = self._leases[-1] if self._leases else None
-        idle = [
-            lease
-            for lease in self._leases
-            if lease.users <= 0 and (lease.void or lease is not newest)
-        ]
-        # All gone from the list before the first wait: this runs for
-        # several clips at once.
-        for lease in idle:
-            self._leases.remove(lease)
-            lease.keep()
-        if (
-            newest is not None
-            and newest.users <= 0
-            and newest.expiry is None
-            and not newest.void
-        ):
-            # Kept for the next clip, but not for ever: with it the client
-            # key stays loaded.
-            newest.expiry = asyncio.get_running_loop().call_later(
-                ingest.KEEPALIVE, self._expire, newest
-            )
-        for lease in idle:
-            await _close(lease.sink)
-
-    def _expire(self, lease: _Lease) -> None:
-        """Close a connection no clip has used for the keepalive time."""
-        lease.expiry = None
-        if lease.users > 0 or lease not in self._leases:
-            return
-        self._leases.remove(lease)
-        self._track(asyncio.get_running_loop(), _close(lease.sink))
-
     # --- One clip ----------------------------------------------------------------
 
     async def _upload(self, run: _Run, clip: Clip) -> None:
         """Send the clip, cut into sessions where it grows too long."""
         credentials = run.upload.credentials
-        lease: _Lease | None = None
+        sink: ClipSink | None = None
         try:
-            lease = self._acquire(credentials)
-            await self._close_idle()
+            agent = self._user_agent
+            sink = self._sink_factory(
+                credentials, agent if isinstance(agent, str) else agent()
+            )
             key = cmaf.content_key(credentials.camera_key, credentials.key_number)
             async with contextlib.aclosing(aiter(clip)) as fragments:
-                await self._sessions(run, clip, fragments, lease.sink, key)
+                await self._sessions(run, clip, fragments, sink, key)
             if not run.settled:
                 # Nothing to send: the hub named fragments that are gone.
                 logger.info(
@@ -452,21 +343,18 @@ class ClipUploader:
                 run.settled = True
                 self._report_failed(run.upload.number)
         except asyncio.CancelledError:
-            if run.cancelled == _CLOSING and lease is not None:
-                await self._end_early(lease.sink, run)
+            if run.cancelled == _CLOSING and sink is not None:
+                await self._end_early(sink, run)
             raise
         except Exception as err:  # noqa: BLE001
             self._log_failure(run, err)
-            if lease is not None:
-                await self._close_failed(lease.sink, run)
+            if sink is not None:
+                await self._close_failed(sink, run)
             self._failed(run)
         finally:
             clip.close()
-            if lease is not None:
-                lease.users -= 1
-                # Cancelled or not, a connection nobody needs is closed.
-                with contextlib.suppress(asyncio.CancelledError):
-                    await self._close_idle()
+            if sink is not None:
+                await _close(sink)
 
     async def _sessions(
         self,
@@ -683,7 +571,13 @@ def _ingest_client(
 
 
 async def _close(sink: ClipSink) -> None:
-    try:
-        await sink.close()
-    except Exception:
-        logger.debug("Closing an upload connection failed", exc_info=True)
+    """Close the connection of a clip, to the end also if cancelled."""
+    closing = asyncio.ensure_future(sink.close())
+    while not closing.done():
+        # The clip is over: there is nothing left to cancel but this.
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait([closing])
+    if not closing.cancelled() and closing.exception() is not None:
+        logger.debug(
+            "Closing an upload connection failed", exc_info=closing.exception()
+        )

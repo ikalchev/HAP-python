@@ -99,8 +99,7 @@ MAX_RETRY_DELAY = 8.0
 #: meanwhile waits in the clip buffer.
 DEFAULT_RETRY_TIME = 30.0
 # The time between two segments of a clip is a few seconds; keep the
-# connection for the next one. A clip uploader closes a connection that no
-# clip has used for this long.
+# connection for the next one.
 KEEPALIVE = 30.0
 # An answer's body is read and dropped up to this size, then cut off.
 MAX_ANSWER = 65536
