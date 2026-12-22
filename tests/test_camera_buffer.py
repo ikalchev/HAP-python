@@ -990,6 +990,19 @@ async def test_camera_key(controller: cb.BufferController, hub: Hub) -> None:
     assert "camera_key" not in controller.camera.driver.accessory_state(1)[cb.STATE_KEY]
 
 
+@pytest.mark.parametrize(
+    "name", ["_certificate_char", "_key_char", "_publishing_point_char"]
+)
+async def test_clear_of_what_is_not_held_saves_nothing(
+    controller: cb.BufferController, name: str
+) -> None:
+    with patch.object(controller, "_save") as save:
+        assert (await _write(controller, getattr(controller, name), b""))[0] == 0
+    save.assert_not_called()
+    assert controller._provisioned == cb._Provisioned()
+    assert controller.needs_update
+
+
 async def test_publishing_point(controller: cb.BufferController, hub: Hub) -> None:
     char = controller._publishing_point_char
     point = hub.publishing_point_value()
@@ -1402,6 +1415,21 @@ async def test_hub_cut_joins_the_clip_the_camera_carried_on(
     assert controller._provisioned.next_session == 3
 
 
+async def test_cut_leaves_the_other_clips_alone(
+    controller: cb.BufferController, delegate: AsyncMock, hub: Hub
+) -> None:
+    await hub.provision(controller)
+    assert await _command(controller, _upload_value(b"session1", 1)) == 1
+    (first,) = delegate.handle_upload_start.await_args.args
+    assert await _command(controller, _upload_value(b"session2", 1)) == 2
+    (second,) = delegate.handle_upload_start.await_args.args
+    follow = controller.continue_upload(first, CUT)
+    stop = CUT + SECOND
+    assert await _command(controller, _stop_value(b"session2", stop)) == 2
+    delegate.handle_upload_stop.assert_awaited_once_with(second)
+    assert (second.stop, follow.stop) == (stop, None)
+
+
 async def test_stop_after_the_cut_ends_the_clip_the_camera_carried_on(
     controller: cb.BufferController, delegate: AsyncMock, hub: Hub
 ) -> None:
@@ -1729,6 +1757,34 @@ async def test_cancelled_start_leaves_no_clip(
     assert session in controller._uploads
 
 
+async def test_start_that_fails_after_a_reset_leaves_the_new_clip(
+    controller: cb.BufferController, delegate: AsyncMock, hub: Hub
+) -> None:
+    """Verify a Start from before the last unpair does not end a later clip."""
+    await hub.provision(controller)
+    old = GatedStart(delegate, OSError("no room"))
+    char = controller._upload_char
+    value = _upload_value(os.urandom(8), 1)
+    late = asyncio.ensure_future(_write(controller, char, value))
+    await old.running.wait()
+    controller.reset()
+    # The next home uses the same Session ID while the old hook still runs.
+    await hub.provision(controller)
+    new = GatedStart(delegate)
+    seen = _seen_commands(controller)
+    first = asyncio.ensure_future(_command(controller, value))
+    await new.running.wait()
+    old.gate.set()
+    assert await late == (HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE, None)
+    # A repeated Start still waits for the new hook and names its clip.
+    again = asyncio.ensure_future(_command(controller, value))
+    await _wait_until(lambda: len(seen) == 2)
+    assert not again.done()
+    new.gate.set()
+    assert await first == await again
+    assert delegate.handle_upload_start.await_count == 2
+
+
 async def test_upload_sessions_are_bounded(
     controller: cb.BufferController, hub: Hub
 ) -> None:
@@ -1793,6 +1849,20 @@ async def test_event_queue(controller: cb.BufferController) -> None:
     for bad in (b"", _event_command(9), "%%%"):
         status, _ = await _write(controller, controller._event_char, bad)
         assert status == INVALID
+
+
+async def test_repeated_acknowledgement_saves_nothing(
+    controller: cb.BufferController,
+) -> None:
+    controller.session_started(4)
+    controller.session_stopped(4)
+    assert await _events(controller, _event_command(2, t2=1)) == []
+    held = list(controller._provisioned.events)
+    with patch.object(controller, "_save") as save:
+        assert await _events(controller, _event_command(2, t2=1)) == []
+    save.assert_not_called()
+    assert [event.sequence_number for event in held] == [2]
+    assert controller._provisioned.events == held
 
 
 async def test_event_queue_is_bounded(controller: cb.BufferController) -> None:
@@ -2152,6 +2222,18 @@ async def test_start_after_a_failed_clip_begins_another(
     assert second == first + 1
     assert delegate.handle_upload_start.await_count == 2
     assert _clip_id((await _write(controller, char, value))[1]) == second
+
+
+async def test_failed_clip_leaves_the_other_clips_alone(
+    controller: cb.BufferController, delegate: AsyncMock, hub: Hub
+) -> None:
+    await hub.provision(controller)
+    one, two = _upload_value(b"session1", 1), _upload_value(b"session2", 1)
+    assert [await _command(controller, value) for value in (one, two)] == [1, 2]
+    controller.session_failed(2, 1)
+    # Only the Start for the failed clip begins another one.
+    assert [await _command(controller, value) for value in (one, two)] == [1, 3]
+    assert delegate.handle_upload_start.await_count == 3
 
 
 async def test_damaged_stored_events_are_dropped(

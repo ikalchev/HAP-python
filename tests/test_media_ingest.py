@@ -768,6 +768,15 @@ async def test_unknown_server_authority(pki: Pki, server: IngestServer) -> None:
     assert not server.requests
 
 
+def test_certificate_check_ends_in_a_loop_of_errors() -> None:
+    """Test errors that name each other as their cause do not hang a retry."""
+    first, second = OSError("first"), OSError("second")
+    first.__context__, second.__context__ = second, first
+    assert not ingest_module._certificate_refused(first)
+    second.__cause__ = ssl.SSLCertVerificationError()
+    assert ingest_module._certificate_refused(first)
+
+
 async def test_client_certificate_is_required(pki: Pki, server: IngestServer) -> None:
     """Test a certificate of another authority is refused by the server."""
     authority = make_authority("Other Hub")

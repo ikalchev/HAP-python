@@ -692,6 +692,20 @@ async def test_failed_closing_playlist_fails_the_clip(bench: Bench) -> None:
     assert clip.ended
 
 
+async def test_failed_cut_does_not_fail_the_part_that_is_complete(
+    bench: Bench, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify an error between two sessions is not reported for the first."""
+    uploader = bench.make(max_clip_seconds=4.0)
+    monkeypatch.setattr(bench.controller, "continue_upload", None)
+    clip = stopped_clip(recording_of(3), 3)
+    uploader.upload(upload_of(), clip)
+    await bench.idle(uploader)
+    assert bench.events() == [("started", 7), ("stopped", 7)]
+    assert "Dropping clip 7, its upload failed" in caplog.text
+    assert clip.ended
+
+
 async def test_failed_report_does_not_crash(
     bench: Bench, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:

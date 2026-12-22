@@ -493,6 +493,22 @@ def test_truncated_media(name: str) -> None:
             cmaf.parse_fragment(fragment[:end], info)
 
 
+def test_audio_configuration_cut_at_the_end_of_the_data() -> None:
+    """Test an object type cut off in its second byte is refused, not guessed."""
+
+    def esds(configuration: bytes) -> bytes:
+        specific = bytes((0x05, len(configuration))) + configuration
+        decoder = b"\x40" + bytes(12) + specific
+        stream = bytes(3) + bytes((0x04, len(decoder))) + decoder
+        return box(b"esds", bytes(4), bytes((0x03, len(stream))), stream)
+
+    whole = esds(b"\xf9\x40")
+    assert cmaf._aac_codecs(whole, cmaf._boxes(whole)[0]) == "mp4a.40.42"
+    cut = esds(b"\xf9")
+    with pytest.raises(CmafError, match="truncated"):
+        cmaf._aac_codecs(cut, cmaf._boxes(cut)[0])
+
+
 def test_parse_init_needs_one_video_track() -> None:
     """Test an initialization segment without or with two video tracks."""
     init, _ = media("hevc_aac")

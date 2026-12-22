@@ -329,6 +329,27 @@ async def test_close_ends_the_clips() -> None:
     assert buffer.fragments == ()
 
 
+async def test_buffer_closed_by_the_application_leaves_the_recording(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify the hub gets the rest of a recording whose buffer was closed."""
+    timers = catch_timers(monkeypatch)
+    delegate = delegate_of()
+    live = asyncio.StreamReader()
+    live.feed_data(INIT + fragment(0))
+    stream = delegate._packets(live, lambda: ORIGIN)
+    await anext(stream)
+    await anext(stream)
+    delegate.clips.close()
+    live.feed_data(fragment(TIMESCALE))
+    live.feed_eof()
+    assert [p.is_last async for p in stream] == [False, True]
+    assert delegate.clips.fragments == ()
+    # Nothing is held, so nothing has to expire.
+    assert timers == []
+    await delegate.close()
+
+
 async def test_recording_that_is_still_read_leaves_the_next_alone() -> None:
     """Verify what an old recording still writes does not reach the next one."""
     delegate = delegate_of()
