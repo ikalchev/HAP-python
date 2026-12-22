@@ -178,19 +178,26 @@ default: the clips are cut from what the default records. Only cameras with
 ``multi_tier`` were tried with home hubs.
 
 * An object that does not arrive is sent again for about half a minute, e.g.
-  while a router restarts. After that, or once the publishing point refuses
-  an object, the clip is dropped and reported to the hub as a failed
-  session, with a warning in the log. If the publishing point still takes
-  it, a closing playlist ends the clip with what was sent. Nothing is kept
-  or sent again later.
+  while a router restarts, and for about a minute and a half if the
+  publishing point takes the connection but does not answer. After that, or
+  once the publishing point refuses an object, the clip is dropped and
+  reported to the hub as a failed session, with a warning in the log. If the
+  publishing point still takes it, a closing playlist ends the clip with
+  what was sent. Nothing is kept or sent again later.
+* A fragment is one object, so its size is limited: the HAP-NodeJS write-up
+  of the protocol saw 9.1 MB taken and 11.9 MB refused (``413``), which
+  drops the clip. A fragment is as long as the channel's IRAP interval. At
+  4 s that is about 18 Mbit/s, at 10 s about 7 Mbit/s.
+* If the publishing point refuses the credentials (``401``), the camera asks
+  the hub for new ones.
 * A clip holds at most five minutes. The camera ends a longer one itself
   and carries on at once in a new clip. Hubs on tvOS 27 were seen to cut a
   recording at the same length; such a Start joins the clip the camera has
   begun.
-* Stopping the camera ends the clips on their way with the fragments
-  already sent: each gets its closing playlist. Observed with tvOS 27: such
-  a clip stays in the Home app at that length. Removing the last pairing
-  drops the uploads and what the hub provisioned.
+* Stopping the camera, or its recording transport alone, ends the clips on
+  their way with the fragments already sent: each gets its closing playlist.
+  Observed with tvOS 27: such a clip stays in the Home app at that length.
+  Removing the last pairing drops the uploads and what the hub provisioned.
 
 A camera with ``multi_tier`` that uploads its clips needs no ``video`` and
 ``audio`` options. Without them it has no ``CameraRTPStreamManagement``

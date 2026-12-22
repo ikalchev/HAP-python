@@ -703,8 +703,11 @@ class BufferController:
     The client key, the certificate, the Camera Key, the publishing point,
     the next session number and the event queue live in the accessory's
     stored state under ``STATE_KEY`` and are gone when the last pairing is
-    removed. Camera Client Certificate Status reads Needs Update while any
-    of certificate, Camera Key and publishing point is missing, from seven
+    removed. The session numbers still count on, see
+    :meth:`next_session_number`.
+
+    Camera Client Certificate Status reads Needs Update while any of
+    certificate, Camera Key and publishing point is missing, from seven
     days before the certificate runs out and once the publishing point
     refused the credentials, which makes a hub provision the camera again.
 

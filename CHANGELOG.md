@@ -43,12 +43,17 @@ Sections
   five minutes: the camera ends a longer one and carries on in a new clip
   under a new session number
   (`BufferController.continue_upload`, `BufferUpload.continues`), and a
-  hub's own cut joins that clip instead of starting another. Needs the
+  hub's own cut joins that clip instead of starting another. Credentials
+  the publishing point refuses are reported to the controller
+  (`BufferController.credentials_refused`), which asks the hub for new ones.
+  Needs the
   `Recording` extra, without it the camera raises `ImportError` when it is
   built (`pyhap.media.ingest.require_http2`). With the option the camera
   does not warn that hubs drop the HDS recordings of a multi-tier camera.
   `Camera.stop()` ends the uploads and the recording listener also when a
-  stream cannot be closed. `Camera.clip_uploader` is the camera's uploader.
+  stream cannot be closed, and `Camera.stop_recording_transport()` ends the
+  uploads for an application that overrides `stop()`.
+  `Camera.clip_uploader` is the camera's uploader.
 - Camera snapshots over the HomeKit Data Stream: a camera with `recording`
   answers `dataSend` streams of type `ipcamera.snapshot` from
   `get_snapshot`/`async_get_snapshot`, like the `/resource` request.
@@ -64,14 +69,17 @@ Sections
   17.99 (Developer Preview). A `BufferController` answers a hub's certificate
   request, keeps the client certificate, the Camera Key and the publishing
   point in the accessory's stored state, raises Needs Update when the set is
-  incomplete or the certificate enters its last week, and hands the hub's
+  incomplete, the certificate enters its last week or the publishing point
+  refused it, and hands the hub's
   verdicts and upload commands to a `BufferDelegate`. An upload command is
   refused without a delegate or a complete set of credentials. Only a
   pairing with admin rights may provision the camera, write its commands
   and read the publishing point, which no other representation of the camera
-  shows. The stored clip session number runs ahead of the numbers in use and
-  a restart skips to the current time, so a camera uses none twice, also
-  after its state file was put back from a backup. A motion event alone does not write the state file.
+  shows. The clip session numbers begin at the current time, the stored one
+  runs ahead of the numbers in use and a restart skips to the current time,
+  so a camera uses none twice, also after it was unpaired or its state file
+  was put back from a backup. A motion event alone does not write the state
+  file.
   `Camera.buffer_controller` is the camera's controller.
 - `pyhap.media.clip_recording` and `pyhap.media.clip_buffer`: the recordings
   of a camera that uploads its clips itself. `ClipRecordingMediaDelegate`
@@ -97,6 +105,7 @@ Sections
 - `CharacteristicDelegate.store_reads`: turned off, the driver does not store
   what `on_get` answers on the characteristic. For values not everybody may
   see: the stored value is part of `AccessoryDriver.get_accessories`.
+- `State.on_unpaired`: called once the last pairing is gone.
 
 ### Changed
 - A camera with `recording` now answers snapshot requests over the HomeKit
@@ -107,6 +116,13 @@ Sections
   built: a `BufferController` may be built on the camera after it.
 
 ### Fixed
+- Reset the accessories also when an application removes the last pairing with
+  `State.remove_paired_client`, as Home Assistant does. Only
+  `AccessoryDriver.unpair` did.
+- Do not end an HDS recording whose prebuffer is larger than 32 MiB as one
+  whose transcoder fell behind.
+- Keep what a stopped recording transcoder still writes, and its end, out of
+  the recording after it, also with a media worker.
 - Enable TCP keepalive on controller connections, so that connections whose
   close never reached the accessory are dropped after about 20 minutes instead
   of accumulating until the 90 hour idle timeout.

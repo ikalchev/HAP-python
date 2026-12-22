@@ -128,6 +128,13 @@ and on in the Home app should make it select one. The 17.99 values a
 controller writes, like the global operating mode and the motion zones, are
 kept as well. A new home resets all of it.
 
+A camera with a :class:`~pyhap.camera_buffer.BufferController` also keeps what
+a hub provisioned for its clip uploads: the client key and certificate, the
+Camera Key, the publishing point and the next session number. These are
+secrets, so protect the state file accordingly. They are gone with the last
+pairing, only the session numbers count on. Whatever does not load is asked
+for again.
+
 What an adaptive lighting controller keeps
 ==========================================
 
@@ -149,12 +156,6 @@ runs there — ``loop.call_later`` and ``driver.async_persist`` must not
 be reached from another thread. Once :meth:`~pyhap.adaptive_lighting.AdaptiveLightingController.stop`
 has run at teardown, ``restore()`` stays a no-op.
 
-A camera with a :class:`~pyhap.camera_buffer.BufferController` also keeps what
-a hub provisioned for its clip uploads: the client key and certificate, the
-Camera Key, the publishing point and the next session number. These are
-secrets, so protect the state file accordingly. They are gone with the last
-pairing, and whatever of them does not load is asked for again.
-
 A new home must not inherit the old one
 =======================================
 
@@ -164,6 +165,9 @@ per-accessory state and calls :meth:`Accessory.reset_accessory_state
 <pyhap.accessory.Accessory.reset_accessory_state>` on your accessory, so it
 can forget anything the previous home configured. Anything your accessory
 keeps that a *user* set — schedules, zones, toggles — should be reset there.
+That also happens when your application removes the pairings itself, with
+:meth:`State.remove_paired_client <pyhap.state.State.remove_paired_client>`
+on ``driver.state``.
 
 Configuration changes
 ======================
