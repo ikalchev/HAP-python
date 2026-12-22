@@ -24,7 +24,7 @@ from pyhap.media import (
     cmaf,
     ingest,
 )
-from pyhap.media.clip_upload import UPLOAD_ERROR
+from pyhap.media.clip_upload import TARGET_DURATION, UPLOAD_ERROR
 from pyhap.util import base64_to_bytes
 
 from .clip_media import INIT, T0, seconds
@@ -510,7 +510,7 @@ async def test_stop_ends_the_uploads(rig: Rig, hub: Hub) -> None:
     key = cmaf.content_key(hub.camera_key, hub.key_number)
     assert rig.segments(1, key) == [payload(0)]
     assert rig.sink.body("session_1/video/index.m3u8") == (
-        cmaf.media_playlist("video", key, 6, [2.0]).encode()
+        cmaf.media_playlist("video", key, TARGET_DURATION, [2.0]).encode()
     )
     assert rig.clips.init is None
 

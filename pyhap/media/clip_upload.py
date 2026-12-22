@@ -43,9 +43,9 @@ number it takes from the controller, see
 :meth:`~pyhap.camera_buffer.BufferController.continue_upload`.
 
 Observed with home hubs on tvOS 27: clips sent this way, of fragments about
-5 s long under a target duration of 6, appear in the Home app. The order of
-the objects and the longest clip follow the HAP-NodeJS write-up of the
-protocol (``guides/HKSV3Protocol.md``).
+5 s long, appear in the Home app. The order of the objects, the longest clip
+and a target duration above the length of the fragments follow the
+HAP-NodeJS write-up of the protocol (``guides/HKSV3Protocol.md``).
 
 Needs the ``Recording`` extra (``httpx`` with HTTP/2).
 """
@@ -83,10 +83,10 @@ __all__ = [
     "CLOSE_TIMEOUT",
     "MAX_CLIP_SECONDS",
     "MAX_UPLOADS",
-    "MIN_TARGET_DURATION",
     "PEAK_HEADROOM",
     "RENDITION",
     "UPLOAD_ERROR",
+    "TARGET_DURATION",
     "ClipSink",
     "ClipUploader",
 ]
@@ -97,8 +97,11 @@ MAX_CLIP_SECONDS = 300.0
 # The most clips uploaded at once. Each is an upload of its own, of the same
 # fragments where clips overlap.
 MAX_UPLOADS = 8
-# The smallest target duration a media playlist states, in seconds.
-MIN_TARGET_DURATION = 6
+# The target duration a media playlist states, in seconds. The opening one
+# goes out before the length of the later fragments is known, and the closing
+# one has to state the same, so it is well above a usual fragment. A clip
+# that begins with a longer fragment states that one's length.
+TARGET_DURATION = 15
 # The multivariant playlist goes out before the clip is recorded. It states
 # the bit rate of the clip's first fragment, and this much more as the peak.
 PEAK_HEADROOM = 1.2
@@ -383,7 +386,7 @@ class ClipUploader:
                     run.upload.number,
                     key,
                     fragment.start,
-                    max(MIN_TARGET_DURATION, math.ceil(fragment.duration)),
+                    max(TARGET_DURATION, math.ceil(fragment.duration)),
                 )
                 await self._open(sink, run.session, init, clip.init, fragment)
             session = run.session

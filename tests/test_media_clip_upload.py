@@ -21,7 +21,7 @@ from pyhap.camera_buffer import (
 )
 from pyhap.media import ClipUploader, clip_upload, cmaf, ingest
 from pyhap.media.clip_buffer import Clip, ClipBuffer
-from pyhap.media.clip_upload import MAX_UPLOADS, UPLOAD_ERROR
+from pyhap.media.clip_upload import MAX_UPLOADS, TARGET_DURATION, UPLOAD_ERROR
 from pyhap.media.ingest import IngestError, PutResult
 
 from .clip_media import INIT, T0, seconds
@@ -264,10 +264,10 @@ async def test_clip_is_sent_in_order(bench: Bench) -> None:
     ) in multivariant.decode()
     assert str(SENSOR).upper() in multivariant.decode()
     assert sink.body(f"session_7/{PLAYLIST}", 0) == (
-        cmaf.media_playlist("video", KEY, 6).encode()
+        cmaf.media_playlist("video", KEY, TARGET_DURATION).encode()
     )
     assert sink.body(f"session_7/{PLAYLIST}") == (
-        cmaf.media_playlist("video", KEY, 6, [2.0, 2.0, 2.0]).encode()
+        cmaf.media_playlist("video", KEY, TARGET_DURATION, [2.0, 2.0, 2.0]).encode()
     )
     assert cmaf.unseal(KEY, sink.body(f"session_7/{INIT_NAME}")) == (
         cmaf.cmaf_header(INIT)
@@ -315,11 +315,26 @@ async def test_clip_without_a_sensor(bench: Bench) -> None:
 
 
 async def test_target_duration_covers_the_first_fragment(bench: Bench) -> None:
-    bench.uploader.upload(upload_of(), stopped_clip(recording_of(2, 7.5), 2, 7.5))
+    bench.uploader.upload(upload_of(), stopped_clip(recording_of(2, 17.5), 2, 17.5))
     await bench.idle()
-    assert b"#EXT-X-TARGETDURATION:8\n" in bench.sink.body(f"session_7/{PLAYLIST}", 0)
+    assert b"#EXT-X-TARGETDURATION:18\n" in bench.sink.body(f"session_7/{PLAYLIST}", 0)
     assert bench.sink.body(f"session_7/{PLAYLIST}") == (
-        cmaf.media_playlist("video", KEY, 8, [7.5, 7.5]).encode()
+        cmaf.media_playlist("video", KEY, 18, [17.5, 17.5]).encode()
+    )
+
+
+async def test_fragments_of_different_lengths_are_one_clip(bench: Bench) -> None:
+    """Verify a camera that moves its keyframes apart gets one clip, not many."""
+    buffer = ClipBuffer(stop_grace=0.05)
+    buffer.begin(INIT)
+    lengths = [2.0, 8.0, 2.0, 10.0, 2.0]
+    for index, length in enumerate(lengths):
+        buffer.add(T0 + seconds(sum(lengths[:index])), length, payload(index))
+    bench.uploader.upload(upload_of(), stopped_clip(buffer, 1, sum(lengths)))
+    await bench.idle()
+    assert bench.events() == [("started", 7), ("stopped", 7)]
+    assert bench.sink.body(f"session_7/{PLAYLIST}") == (
+        cmaf.media_playlist("video", KEY, TARGET_DURATION, lengths).encode()
     )
 
 
@@ -346,7 +361,7 @@ async def test_clip_that_ends_early_is_finished(
     await bench.idle()
     assert bench.events() == [("started", 7), ("stopped", 7)]
     assert bench.sink.body(f"session_7/{PLAYLIST}") == (
-        cmaf.media_playlist("video", KEY, 6, [2.0, 2.0]).encode()
+        cmaf.media_playlist("video", KEY, TARGET_DURATION, [2.0, 2.0]).encode()
     )
     assert "Clip 7 ended early: no fragment in time" in caplog.text
 
@@ -370,7 +385,7 @@ async def test_clip_that_fell_behind_is_reported_failed(
     # The closing playlist names what is there, the event says it is not all.
     assert (
         bench.sink.body(f"session_7/{PLAYLIST}")
-        == cmaf.media_playlist("video", KEY, 6, [2.0]).encode()
+        == cmaf.media_playlist("video", KEY, TARGET_DURATION, [2.0]).encode()
     )
     assert "Dropping clip 7, its upload failed: the upload fell behind" in caplog.text
     assert "Traceback" not in caplog.text
@@ -422,7 +437,7 @@ async def test_long_clip_is_cut(bench: Bench) -> None:
     ]
     sink = bench.sink
     assert sink.body(f"session_7/{PLAYLIST}") == (
-        cmaf.media_playlist("video", KEY, 6, [2.0, 2.0, 2.0]).encode()
+        cmaf.media_playlist("video", KEY, TARGET_DURATION, [2.0, 2.0, 2.0]).encode()
     )
     assert start_time(sink.body("session_101/index.m3u8")) == (
         cmaf.start_time_text(cmaf.unix_time(cut))
@@ -440,7 +455,7 @@ async def test_long_clip_is_cut(bench: Bench) -> None:
     assert "session_101/video/segment_1003.m4s" not in sink.paths()
     assert "session_7/video/segment_1004.m4s" not in sink.paths()
     assert sink.body(f"session_101/{PLAYLIST}") == (
-        cmaf.media_playlist("video", KEY, 6, [2.0, 2.0]).encode()
+        cmaf.media_playlist("video", KEY, TARGET_DURATION, [2.0, 2.0]).encode()
     )
     assert bench.events()[-1] == ("stopped", 101)
     assert len(bench.sinks) == 1
@@ -485,7 +500,7 @@ async def test_stop_past_the_bound_goes_to_the_next_clip(bench: Bench) -> None:
         ("stopped", 101),
     ]
     assert bench.sink.body(f"session_101/{PLAYLIST}") == (
-        cmaf.media_playlist("video", KEY, 6, [2.0]).encode()
+        cmaf.media_playlist("video", KEY, TARGET_DURATION, [2.0]).encode()
     )
 
 
@@ -494,8 +509,8 @@ async def test_fragment_longer_than_the_target_starts_a_clip(bench: Bench) -> No
     buffer = ClipBuffer(stop_grace=0.05)
     buffer.begin(INIT)
     buffer.add(T0, 2.0, payload(0))
-    buffer.add(T0 + seconds(2.0), 9.0, payload(1))
-    bench.uploader.upload(upload_of(), stopped_clip(buffer, 1, 11.0))
+    buffer.add(T0 + seconds(2.0), 18.0, payload(1))
+    bench.uploader.upload(upload_of(), stopped_clip(buffer, 1, 20.0))
     await bench.idle()
     assert bench.events() == [
         ("started", 7),
@@ -505,7 +520,7 @@ async def test_fragment_longer_than_the_target_starts_a_clip(bench: Bench) -> No
         ("stopped", 101),
     ]
     assert bench.sink.body(f"session_101/{PLAYLIST}") == (
-        cmaf.media_playlist("video", KEY, 9, [9.0]).encode()
+        cmaf.media_playlist("video", KEY, 18, [18.0]).encode()
     )
 
 
@@ -516,8 +531,9 @@ async def test_fragment_half_a_second_over_the_target_starts_a_clip(
     buffer = ClipBuffer(stop_grace=0.05)
     buffer.begin(INIT)
     buffer.add(T0, 2.0, payload(0))
-    buffer.add(T0 + seconds(2.0), 6.5, payload(1))
-    bench.uploader.upload(upload_of(), stopped_clip(buffer, 1, 8.5))
+    length = TARGET_DURATION + 0.5
+    buffer.add(T0 + seconds(2.0), length, payload(1))
+    bench.uploader.upload(upload_of(), stopped_clip(buffer, 1, 2.0 + length))
     await bench.idle()
     assert bench.events() == [
         ("started", 7),
@@ -527,7 +543,7 @@ async def test_fragment_half_a_second_over_the_target_starts_a_clip(
         ("stopped", 101),
     ]
     assert bench.sink.body(f"session_101/{PLAYLIST}") == (
-        cmaf.media_playlist("video", KEY, 7, [6.5]).encode()
+        cmaf.media_playlist("video", KEY, TARGET_DURATION + 1, [length]).encode()
     )
 
 
@@ -591,7 +607,9 @@ async def test_failed_clip_is_closed_with_what_was_sent(
     playlist = bench.sink.body(f"session_7/{PLAYLIST}")
     assert (
         playlist
-        == cmaf.media_playlist("video", KEY, 6, [2.0, 2.0] if taken else None).encode()
+        == cmaf.media_playlist(
+            "video", KEY, TARGET_DURATION, [2.0, 2.0] if taken else None
+        ).encode()
     )
     assert ("stays without a closing playlist" in caplog.text) is not taken
 
@@ -736,7 +754,7 @@ async def test_close_ends_the_uploads(bench: Bench) -> None:
         ("failed", 9, UPLOAD_ERROR),
     ]
     assert sink.body(f"session_7/{PLAYLIST}") == (
-        cmaf.media_playlist("video", KEY, 6, [2.0]).encode()
+        cmaf.media_playlist("video", KEY, TARGET_DURATION, [2.0]).encode()
     )
     assert "session_7/video/segment_1002.m4s" not in sink.paths()
     assert started.ended and opening.ended and waiting.ended
@@ -799,7 +817,7 @@ async def test_close_while_the_closing_playlist_is_sent(bench: Bench) -> None:
     await closing
     assert bench.events() == [("started", 7), ("stopped", 7)]
     assert sink.body(f"session_7/{PLAYLIST}") == (
-        cmaf.media_playlist("video", KEY, 6, [2.0, 2.0]).encode()
+        cmaf.media_playlist("video", KEY, TARGET_DURATION, [2.0, 2.0]).encode()
     )
 
 

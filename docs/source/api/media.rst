@@ -202,7 +202,7 @@ Clip uploader
 
 .. autodata:: pyhap.media.clip_upload.CLOSE_TIMEOUT
 
-.. autodata:: pyhap.media.clip_upload.MIN_TARGET_DURATION
+.. autodata:: pyhap.media.clip_upload.TARGET_DURATION
 
 .. autodata:: pyhap.media.clip_upload.PEAK_HEADROOM
 
