@@ -1451,21 +1451,76 @@ async def test_hub_cut_joins_the_clip_the_camera_carried_on(
     assert controller._provisioned.next_session == 3
     # The Stop is for the part before the cut, which is complete.
     assert await _command(controller, _stop_value(old, CUT + off)) == 1
+    # The Start is another write, it comes a little later.
+    await asyncio.sleep(0.01)
     delegate.handle_upload_stop.assert_not_awaited()
     assert (first.stop, follow.stop) == (None, None)
     # The Start under a new Session ID joins the camera's clip.
     assert await _command(controller, _upload_value(new, 1, CUT + off)) == 2
     assert await _command(controller, _upload_value(new, 1, CUT + off)) == 2
     assert delegate.handle_upload_start.await_count == 1
-    # Either Session ID stops it from now on.
+    # Only the new Session ID stops it, whatever comes late for the old one.
     stop = CUT + 20 * SECOND
+    for late in (CUT - 10 * SECOND, CUT, stop):
+        assert await _command(controller, _stop_value(old, late)) == 1
+    assert await _command(controller, _upload_value(old, 3, None)) == 1
+    delegate.handle_upload_stop.assert_not_awaited()
     assert await _command(controller, _stop_value(new, stop)) == 2
     delegate.handle_upload_stop.assert_awaited_once_with(follow)
     assert (follow.stop, follow.stop_action) == (stop, cb.BufferStopAction.FINALIZE)
     assert first.stop is None
-    assert await _command(controller, _stop_value(old, stop)) == 2
-    assert delegate.handle_upload_stop.await_count == 1
     assert controller._provisioned.next_session == 3
+
+
+@pytest.mark.parametrize("command", [2, 3])
+async def test_stop_at_the_cut_without_a_start_ends_the_clip(
+    controller: cb.BufferController,
+    delegate: AsyncMock,
+    hub: Hub,
+    monkeypatch: pytest.MonkeyPatch,
+    command: int,
+) -> None:
+    """Verify a clip the hub ended just where the camera cut it does not go on."""
+    monkeypatch.setattr(cb, "_JOIN_TIMEOUT", 0.05)
+    old = os.urandom(8)
+    first, follow = await _cut_clip(controller, delegate, hub, old)
+    value = _upload_value(old, command, None, t4=CUT.to_bytes(8, "little"), t5=b"\x02")
+    assert await _command(controller, value) == 1
+    delegate.handle_upload_stop.assert_not_awaited()
+    await _wait_until(lambda: delegate.handle_upload_stop.await_count == 1)
+    delegate.handle_upload_stop.assert_awaited_once_with(follow)
+    assert (first.stop, follow.stop) == (None, CUT)
+    # A Start at the cut is a clip of its own from now on.
+    assert await _command(controller, _upload_value(os.urandom(8), 1, CUT)) == 3
+
+
+@pytest.mark.parametrize("end", ["joined", "ended", "reset", "closed"])
+async def test_stop_at_the_cut_waits_for_the_start(
+    controller: cb.BufferController,
+    delegate: AsyncMock,
+    hub: Hub,
+    monkeypatch: pytest.MonkeyPatch,
+    end: str,
+) -> None:
+    """Verify the clip is left alone once a Start joined it or it is over."""
+    monkeypatch.setattr(cb, "_JOIN_TIMEOUT", 0.05)
+    old = os.urandom(8)
+    _, follow = await _cut_clip(controller, delegate, hub, old)
+    assert await _command(controller, _stop_value(old, CUT)) == 1
+    (waiting,) = controller._waiting
+    if end == "joined":
+        assert await _command(controller, _upload_value(os.urandom(8), 1, CUT)) == 2
+    elif end == "ended":
+        controller.session_stopped(follow.number)
+    elif end == "reset":
+        controller.reset()
+    else:
+        controller.close()
+    await asyncio.wait([waiting])
+    assert waiting.cancelled() is (end in ("reset", "closed"))
+    await _wait_until(lambda: not controller._waiting)
+    delegate.handle_upload_stop.assert_not_awaited()
+    assert follow.stop is None
 
 
 async def test_cut_leaves_the_other_clips_alone(
@@ -1546,15 +1601,37 @@ async def test_ended_clip_is_not_joined(
     assert delegate.handle_upload_start.await_count == 2
 
 
-async def test_start_and_stop_does_not_join(
+async def test_start_and_stop_joins_and_ends_the_clip(
     controller: cb.BufferController, delegate: AsyncMock, hub: Hub
 ) -> None:
-    await _cut_clip(controller, delegate, hub, os.urandom(8))
-    value = _upload_value(
-        os.urandom(8), 2, CUT, t4=(CUT + SECOND).to_bytes(8, "little"), t5=b"\x02"
-    )
-    assert await _command(controller, value) == 3
-    assert delegate.handle_upload_start.await_count == 2
+    """Verify the clip the camera carried on ends if one command does both."""
+    old, new = os.urandom(8), os.urandom(8)
+    _, follow = await _cut_clip(controller, delegate, hub, old)
+    stop = CUT + SECOND
+    value = _upload_value(new, 2, CUT, t4=stop.to_bytes(8, "little"), t5=b"\x02")
+    assert await _command(controller, _stop_value(old, CUT)) == 1
+    for _ in range(2):
+        assert await _command(controller, value) == 2
+        # The first one does it, the repeated one changes nothing.
+        delegate.handle_upload_stop.assert_awaited_once_with(follow)
+    assert delegate.handle_upload_start.await_count == 1
+    assert (follow.stop, follow.stop_action) == (stop, cb.BufferStopAction.FINALIZE)
+
+
+async def test_start_and_stop_for_a_clip_that_runs_stops_it(
+    controller: cb.BufferController, delegate: AsyncMock, hub: Hub
+) -> None:
+    await hub.provision(controller)
+    session = os.urandom(8)
+    assert await _command(controller, _upload_value(session, 1)) == 1
+    (upload,) = delegate.handle_upload_start.await_args.args
+    stop = NTP + 8 * SECOND
+    value = _upload_value(session, 2, NTP, t4=stop.to_bytes(8, "little"), t5=b"\x02")
+    for _ in range(2):
+        assert await _command(controller, value) == 1
+    assert delegate.handle_upload_start.await_count == 1
+    delegate.handle_upload_stop.assert_awaited_once_with(upload)
+    assert (upload.stop, upload.stop_action) == (stop, cb.BufferStopAction.FINALIZE)
 
 
 async def test_clip_cut_twice(

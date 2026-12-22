@@ -386,6 +386,9 @@ class ClipUploader:
                 fragment, self.max_clip_seconds
             ):
                 await self._finish(sink, run)
+                if not clip._before_stop(fragment, first=False):
+                    # The hub stopped the clip here in the meantime.
+                    return
                 run.upload = self.controller.continue_upload(run.upload, fragment.start)
                 run.settled = False
                 logger.info(

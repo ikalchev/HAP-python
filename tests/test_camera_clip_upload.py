@@ -440,6 +440,41 @@ async def test_hub_cut_before_the_camera_notices(rig: Rig, hub: Hub) -> None:
     assert rig.controller._provisioned.next_session == 3
 
 
+@pytest.mark.parametrize("started", [False, True])
+async def test_hub_cut_while_the_camera_makes_its_own(
+    rig: Rig, hub: Hub, started: bool
+) -> None:
+    """Verify no fragment behind the hub's Stop is sent for its session."""
+    rig.uploader.max_clip_seconds = 6.0
+    await hub.provision(rig.controller)
+    key = cmaf.content_key(hub.camera_key, hub.key_number)
+    old, new = os.urandom(8), os.urandom(8)
+    rig.record(0, 1, 2)
+    assert await rig.command(_upload_value(old, 1, T0)) == 1
+    await wait_until(lambda: len(rig.sink.objects) == 5)
+    rig.sink.gates["session_1/video/index"] = gate = asyncio.Event()
+    rig.record(3, 4)
+    await wait_until(lambda: rig.sink.held != [])
+    # The closing playlist of the camera's cut is on its way.
+    cut = T0 + seconds(6.0)
+    assert await rig.command(_stop_value(old, cut)) == 1
+    if started:
+        assert await rig.command(_upload_value(new, 1, cut)) == 2
+    gate.set()
+    if started:
+        assert await rig.command(_stop_value(new, T0 + seconds(10.0))) == 2
+    await rig.idle()
+    assert rig.segments(1, key) == [payload(0), payload(1), payload(2)]
+    assert rig.segments(2, key) == ([payload(3), payload(4)] if started else [])
+    numbers = [1, 2] if started else [1]
+    assert sorted(rig.events()) == sorted(
+        (event, number, None)
+        for number in numbers
+        for event in (EVENT.SESSION_START, EVENT.SESSION_STOP)
+    )
+    assert rig.controller._provisioned.next_session == len(numbers) + 1
+
+
 async def test_late_stop_past_the_bound(rig: Rig, hub: Hub) -> None:
     """Verify a Stop past the bound ends the clip the camera carries on in."""
     rig.uploader.max_clip_seconds = 6.0

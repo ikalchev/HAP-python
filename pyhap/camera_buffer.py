@@ -97,6 +97,9 @@ _MAX_UPLOAD_SESSIONS = 64
 # a rounding error. A time this close to where the camera cut a clip, in
 # 64-bit NTP time, counts as the cut: a quarter of a second.
 _CUT_TOLERANCE = 1 << 30
+# Seconds the Start of a hub's cut may come after its Stop. The HAP-NodeJS
+# write-up of the protocol saw it 12 milliseconds later.
+_JOIN_TIMEOUT = 5.0
 # The stored session number is kept this many numbers ahead of the next one
 # handed out, and saved again when half of them are used: what is on disk is
 # above every number in use, and a restart carries on from there.
@@ -560,6 +563,8 @@ class BufferUpload:
     _stopped: bool = field(default=False, init=False, repr=False)
     # Its upload failed: a Start for its session begins another clip.
     _failed: bool = field(default=False, init=False, repr=False)
+    # The camera ended it itself and carried on: nothing is left to stop.
+    _cut: bool = field(default=False, init=False, repr=False)
 
     @property
     def stopped(self) -> bool:
@@ -744,6 +749,8 @@ class BufferController:
         self._continued: list[BufferUpload] = []
         # The outcome of each Start whose hook has not returned yet.
         self._starting: dict[bytes, asyncio.Future[None]] = {}
+        # Stops at a cut of the camera that wait for the hub's next Start.
+        self._waiting: set[asyncio.Task[None]] = set()
         self._motion = False
         # The aid whose stored state is held, None while none is.
         self._loaded_aid: int | None = None
@@ -870,10 +877,7 @@ class BufferController:
         """Hold the stored state of ``aid``, nothing without one."""
         self._loaded_aid = aid
         self._provisioned = self._load(aid)
-        self._uploads.clear()
-        self._named.clear()
-        self._continued.clear()
-        self._starting.clear()
+        self._forget_uploads()
         self._show(notify=False)
         self._arm_renewal_check()
         if self.credentials is not None:
@@ -900,10 +904,7 @@ class BufferController:
         The camera calls this when its last pairing is removed.
         """
         self._provisioned = _Provisioned()
-        self._uploads.clear()
-        self._named.clear()
-        self._continued.clear()
-        self._starting.clear()
+        self._forget_uploads()
         self._motion = False
         self._loaded_aid = aid = self._stored_aid()
         if aid is not None:
@@ -912,9 +913,21 @@ class BufferController:
         self._show(notify=False)
         self._arm_renewal_check()
 
+    def _forget_uploads(self) -> None:
+        self._uploads.clear()
+        self._named.clear()
+        self._continued.clear()
+        self._starting.clear()
+        self._stop_waiting()
+
+    def _stop_waiting(self) -> None:
+        for task in self._waiting:
+            task.cancel()
+
     def close(self) -> None:
         """Stop checking the certificate. The camera calls this when it stops."""
         self._closed = True
+        self._stop_waiting()
         if self._renewal_timer is not None:
             self._renewal_timer.cancel()
             self._renewal_timer = None
@@ -999,8 +1012,10 @@ class BufferController:
           changes nothing, the part before is complete. The Start at
           ``start`` then does not begin another clip while the new one has
           no Stop. It joins the new one and is answered its Clip ID, and
-          the Stop for that Session ID ends it. A Start without a time
-          joins as well, one for a later time begins a clip of its own.
+          from then on only the Stop for that Session ID ends it. A Start
+          without a time joins as well, one for a later time begins a clip
+          of its own. If no Start follows within a few seconds, the hub
+          ended the clip there, and the new one is stopped.
         * A Stop whose time lies before ``start`` by more than that says
           the clip ended before the camera cut it. It ends the new clip
           too, which no Start joins then.
@@ -1021,6 +1036,7 @@ class BufferController:
             continues=upload,
         )
         follow._stopped = upload._stopped
+        upload._cut = True
         for session_id, known in self._uploads.items():
             if known is upload:
                 self._uploads[session_id] = follow
@@ -1043,6 +1059,12 @@ class BufferController:
                 or abs(start - follow.start) <= _CUT_TOLERANCE
             ):
                 self._continued.remove(follow)
+                # The session it carried on ends with the part before: a
+                # Stop that comes late for it must not end the hub's new one.
+                assert follow.continues is not None  # noqa: S101
+                for session_id, known in self._uploads.items():
+                    if known is follow:
+                        self._uploads[session_id] = follow.continues
                 return follow
         return None
 
@@ -1361,15 +1383,17 @@ class BufferController:
             # while the first is being started is answered like the first.
             if (starting := self._starting.get(command.session_id)) is not None:
                 await asyncio.shield(starting)
-            return to_base64_str(_encode_clip_id(known.number))
-        if (
-            command.command == BufferUploadCommandType.START
-            and (joined := self._join(command.start)) is not None
-        ):
+            number = known.number
+            if command.command == BufferUploadCommandType.START_AND_STOP:
+                number = await self._stop_upload(command)
+            return to_base64_str(_encode_clip_id(number))
+        if (joined := self._join(command.start)) is not None:
             # The hub's own cut of a clip the camera has cut already.
             self._uploads[command.session_id] = joined
             self._named[command.session_id] = joined
             self._trim_uploads()
+            if command.command == BufferUploadCommandType.START_AND_STOP:
+                await self._stop(joined, command)
             return to_base64_str(_encode_clip_id(joined.number))
         credentials = self.credentials
         if self.delegate is None or credentials is None:
@@ -1445,13 +1469,31 @@ class BufferController:
                     and command.stop < newest.start - _CUT_TOLERANCE
                 ):
                     await self._stop(newest, command)
+                else:
+                    waiting = self.camera.driver.loop.create_task(
+                        self._stop_unless_joined(command)
+                    )
+                    self._waiting.add(waiting)
+                    waiting.add_done_callback(self._waiting.discard)
                 return upload.number
         await self._stop(upload, command)
         return upload.number
 
+    async def _stop_unless_joined(self, command: BufferUploadCommand) -> None:
+        """Stop the clip the camera carried on if the hub has let go of it.
+
+        A Stop at the camera's cut is the hub's own cut if its Start follows.
+        Without one the recording's event ended just there, and nothing else
+        would stop the clip before the recording ends.
+        """
+        await asyncio.sleep(_JOIN_TIMEOUT)
+        upload = self._uploads.get(command.session_id)
+        if upload is not None and upload in self._continued:
+            await self._stop(upload, command)
+
     async def _stop(self, upload: BufferUpload, command: BufferUploadCommand) -> None:
         """Stop ``upload`` as ``command`` says. A repeated Stop changes nothing."""
-        if upload._stopped or self.delegate is None:
+        if upload._stopped or upload._cut or self.delegate is None:
             return
         upload.stop = command.stop
         upload.stop_action = command.stop_action
