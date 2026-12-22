@@ -376,9 +376,11 @@ async def test_clip_that_fell_behind_is_reported_failed(
     gate.set()
     await bench.idle()
     assert bench.events() == [("started", 7), ("failed", 7, UPLOAD_ERROR)]
-    # No closing playlist says the clip is whole.
-    assert bench.sink.paths().count(f"session_7/{PLAYLIST}") == 1
-    assert bench.sink.paths()[-1] == "session_7/video/segment_1001.m4s"
+    # The closing playlist names what is there, the event says it is not all.
+    assert (
+        bench.sink.body(f"session_7/{PLAYLIST}")
+        == cmaf.media_playlist("video", KEY, 6, [2.0]).encode()
+    )
     assert "Dropping clip 7, its upload failed: the upload fell behind" in caplog.text
     assert "Traceback" not in caplog.text
 
@@ -551,7 +553,7 @@ def test_clip_needs_a_length(bench: Bench) -> None:
     [
         ("session_7/index.m3u8", [("failed", 7, UPLOAD_ERROR)]),
         (INIT_NAME, [("failed", 7, UPLOAD_ERROR)]),
-        ("segment_1002", [("started", 7), ("failed", 7, UPLOAD_ERROR)]),
+        ("segment_1001", [("started", 7), ("failed", 7, UPLOAD_ERROR)]),
     ],
 )
 async def test_refused_object_drops_the_clip(
@@ -571,6 +573,84 @@ async def test_refused_object_drops_the_clip(
     assert TOKEN not in caplog.text
     assert CAMERA_KEY.hex() not in caplog.text
     assert "Traceback" not in caplog.text
+
+
+@pytest.mark.parametrize("taken", [True, False])
+async def test_failed_clip_is_closed_with_what_was_sent(
+    bench: Bench, caplog: pytest.LogCaptureFixture, taken: bool
+) -> None:
+    """Verify a clip that fails keeps the length of what the service holds."""
+    caplog.set_level(logging.DEBUG)
+    bench.sink.gates["segment_1003"] = gate = asyncio.Event()
+    clip = recording_of(4).clip(T0)
+    bench.uploader.upload(upload_of(), clip)
+    await wait_until(lambda: len(bench.sink.held) == 1)
+    bench.sink.refused["segment_1003"] = PutResult(0, 6, "ConnectError")
+    if not taken:
+        bench.sink.refused[PLAYLIST] = PutResult(503, 6)
+    gate.set()
+    await bench.idle()
+    # Closed before the hub hears that the clip failed.
+    assert bench.log[-2:] == [
+        ("put", f"session_7/{PLAYLIST}"),
+        ("failed", 7, UPLOAD_ERROR),
+    ]
+    assert bench.events() == [("started", 7), ("failed", 7, UPLOAD_ERROR)]
+    assert clip.reason == "closed"
+    playlist = bench.sink.body(f"session_7/{PLAYLIST}")
+    assert (
+        playlist
+        == cmaf.media_playlist("video", KEY, 6, [2.0, 2.0] if taken else None).encode()
+    )
+    assert ("stays without a closing playlist" in caplog.text) is not taken
+
+
+@pytest.mark.parametrize("abort", [True, False])
+async def test_uploader_closes_while_a_failed_clip_is_closed(
+    bench: Bench, abort: bool
+) -> None:
+    """Verify the failed clip is reported once, and not after an abort."""
+    bench.sink.gates["segment_1002"] = gate = asyncio.Event()
+    clip = recording_of(3).clip(T0)
+    bench.uploader.upload(upload_of(), clip)
+    await wait_until(lambda: len(bench.sink.held) == 1)
+    bench.sink.refused["segment_1002"] = PutResult(403)
+    bench.sink.gates[PLAYLIST] = asyncio.Event()
+    gate.set()
+    await wait_until(lambda: len(bench.sink.held) == 2)
+    # It keeps no fragments while its playlist is on the way.
+    assert clip.ended
+    if abort:
+        bench.uploader.abort()
+    await bench.uploader.close()
+    failed = [] if abort else [("failed", 7, UPLOAD_ERROR)]
+    assert bench.events() == [("started", 7), *failed]
+    assert bench.uploader.running == 0
+    assert bench.sink.closed == 1
+
+
+async def test_cancelled_start_still_closes_the_old_connection(bench: Bench) -> None:
+    """Verify a clip that is dropped as it starts lets a connection close."""
+    first = bench.sink
+    bench.uploader.upload(upload_of(), stopped_clip(recording_of(1), 1))
+    await bench.idle()
+    closing, gate = asyncio.Event(), asyncio.Event()
+    closed: list[bool] = []
+
+    async def close() -> None:
+        closing.set()
+        await gate.wait()
+        closed.append(True)
+
+    first.close = close  # type: ignore[method-assign]
+    other = credentials_of("other")
+    bench.uploader.upload(upload_of(8, other), recording_of(1).clip(T0))
+    await closing.wait()
+    bench.uploader.abort()
+    await bench.idle()
+    gate.set()
+    await bench.uploader.close()
+    assert closed == [True]
 
 
 async def test_unanswered_object_drops_the_clip(
@@ -807,6 +887,51 @@ async def test_abort_drops_the_uploads_silently(bench: Bench) -> None:
     assert [sink.closed for sink in bench.sinks] == [1, 1]
 
 
+async def test_abort_twice_drops_the_uploads_once(bench: Bench) -> None:
+    """Verify an abort leaves the uploads alone that are on their way out."""
+    bench.sink.gates["segment_1001"] = asyncio.Event()
+    bench.uploader.upload(upload_of(), recording_of(2).clip(T0))
+    await wait_until(lambda: len(bench.sink.held) == 1)
+    (task,) = bench.uploader._runs
+    bench.uploader.abort()
+    bench.uploader.abort()
+    assert task.cancelling() == 1
+    await bench.idle()
+    assert bench.events() == [("started", 7)]
+
+
+async def test_crash_of_an_upload_is_logged(
+    bench: Bench, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify an error outside the upload's own handling is not lost."""
+
+    async def crash(*_: Any) -> None:
+        raise ZeroDivisionError
+
+    monkeypatch.setattr(bench.uploader, "_upload", crash)
+    bench.uploader.upload(upload_of(), stopped_clip(recording_of(1), 1))
+    await bench.idle()
+    assert "The upload of a clip crashed" in caplog.text
+    assert "ZeroDivisionError" in caplog.text
+
+
+async def test_connection_that_does_not_come_about_fails_the_clip(
+    bench: Bench, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify credentials no connection can be made with fail the clip."""
+
+    def refuse(*_: Any) -> Sink:
+        raise ValueError("the client certificate is not for the client key")
+
+    monkeypatch.setattr(bench.uploader, "_sink_factory", refuse)
+    clip = stopped_clip(recording_of(1), 1)
+    bench.uploader.upload(upload_of(), clip)
+    await bench.idle()
+    assert bench.events() == [("failed", 7, UPLOAD_ERROR)]
+    assert clip.ended
+    assert "Dropping clip 7" in caplog.text
+
+
 async def test_abort_right_after_a_clip_was_taken(bench: Bench) -> None:
     """Verify a clip whose upload has not run yet is ended without a word."""
     buffer = recording_of(2)
@@ -931,6 +1056,22 @@ async def test_connection_in_use_is_kept(bench: Bench, clock: Clock) -> None:
     assert len(bench.sinks) == 1
     clock.advance(ingest.KEEPALIVE)
     await wait_until(lambda: sink.closed == 1)
+
+
+async def test_expired_connection_that_a_clip_took_is_kept(bench: Bench) -> None:
+    """Verify a timer that fires as a clip takes the connection changes nothing."""
+    bench.sink.gates["session_8/index"] = gate = asyncio.Event()
+    bench.uploader.upload(upload_of(), stopped_clip(recording_of(1), 1))
+    await bench.idle()
+    bench.uploader.upload(upload_of(8), stopped_clip(recording_of(1), 1))
+    await wait_until(lambda: len(bench.sink.held) == 1)
+    (lease,) = bench.uploader._leases
+    bench.uploader._expire(lease)
+    assert bench.uploader._leases == [lease]
+    gate.set()
+    await bench.idle()
+    assert bench.sink.closed == 0
+    assert ("stopped", 8) in bench.log
 
 
 async def test_close_ends_the_wait_of_an_idle_connection(

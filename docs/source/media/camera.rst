@@ -177,8 +177,12 @@ override of ``handle_recording_stream`` has to yield the packets of the
 default: the clips are cut from what the default records. Only cameras with
 ``multi_tier`` were tried with home hubs.
 
-* A clip whose upload fails is dropped and reported to the hub as a failed
-  session, with a warning in the log. Nothing is kept or sent again later.
+* An object that does not arrive is sent again for about half a minute, e.g.
+  while a router restarts. After that, or once the publishing point refuses
+  an object, the clip is dropped and reported to the hub as a failed
+  session, with a warning in the log. If the publishing point still takes
+  it, a closing playlist ends the clip with what was sent. Nothing is kept
+  or sent again later.
 * A clip holds at most five minutes. The camera ends a longer one itself
   and carries on at once in a new clip. Hubs on tvOS 27 were seen to cut a
   recording at the same length; such a Start joins the clip the camera has

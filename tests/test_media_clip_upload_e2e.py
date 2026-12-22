@@ -130,9 +130,13 @@ async def test_refused_segment_fails_the_clip(
     await wait_until(lambda: uploader.running == 0)
     await uploader.close()
     assert controller.log == [("started", 7), ("failed", 7, 1)]
-    assert server.requests[-1].path.startswith(
+    refused, last = server.requests[-2:]
+    assert refused.path.startswith(
         f"/v1/{PATH_SECRET}/session_7/video/segment_1002.m4s"
     )
+    # The clip ends with the segment before it.
+    assert last.path.startswith(f"/v1/{PATH_SECRET}/session_7/video/index.m3u8")
+    assert last.body == cmaf.media_playlist("video", KEY, 6, [2.0]).encode()
     assert clip.ended
     assert "video/segment_1002.m4s (2032 bytes) was answered 403" in caplog.text
     assert PATH_SECRET not in caplog.text

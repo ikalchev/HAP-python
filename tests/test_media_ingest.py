@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+import dataclasses
 from dataclasses import dataclass, field
 import datetime
 import ipaddress
 import logging
+import os
 from pathlib import Path
 import ssl
+import stat
 import sys
 import tempfile
 from typing import Any, cast
@@ -22,8 +25,12 @@ import pytest
 
 from pyhap.media import MediaError, ingest as ingest_module
 from pyhap.media.ingest import (
+    DEFAULT_RETRY_DELAY,
+    DEFAULT_RETRY_TIME,
     DEFAULT_TIMEOUT,
-    MAX_RETRIES,
+    MAX_ANSWER,
+    MAX_RETRY_DELAY,
+    MIN_RETRIES,
     IngestClient,
     IngestError,
     PutResult,
@@ -58,20 +65,24 @@ def _name(common_name: str) -> x509.Name:
 
 def make_authority(
     common_name: str,
+    issuer: tuple[ec.EllipticCurvePrivateKey, x509.Certificate] | None = None,
 ) -> tuple[ec.EllipticCurvePrivateKey, x509.Certificate]:
-    """Return a self-signed certificate authority."""
+    """Return a certificate authority, self-signed without an ``issuer``."""
     key = ec.generate_private_key(ec.SECP256R1())
+    signer, issuer_name = key, _name(common_name)
+    if issuer is not None:
+        signer, issuer_name = issuer[0], issuer[1].subject
     now = datetime.datetime.now(datetime.UTC)
     certificate = (
         x509.CertificateBuilder()
         .subject_name(_name(common_name))
-        .issuer_name(_name(common_name))
+        .issuer_name(issuer_name)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - datetime.timedelta(minutes=5))
         .not_valid_after(now + datetime.timedelta(days=1))
         .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
-        .sign(key, hashes.SHA256())
+        .sign(signer, hashes.SHA256())
     )
     return key, certificate
 
@@ -253,8 +264,9 @@ class Pki:
         return context
 
     def client(self, url: str, **options: Any) -> IngestClient:
-        """Return a client with the test's credentials and no retry delay."""
+        """Return a client with the test's credentials that does not wait."""
         options.setdefault("retry_delay", 0.0)
+        options.setdefault("retry_time", 0.0)
         options.setdefault("server_authorities", [der(self.server_authority[1])])
         options.setdefault("certificate_chain", [der(self.client_authority[1])])
         return IngestClient(
@@ -392,7 +404,63 @@ async def test_gives_up_after_retries(
     server.statuses["segment"] = [500]
     result = await client.put("s/segment_1001.m4s", b"data", "video/mp4")
     assert (result.status, result.ok) == (500, False)
-    assert result.attempts == MAX_RETRIES + 1 == len(server.requests)
+    assert result.attempts == MIN_RETRIES + 1 == len(server.requests)
+
+
+async def test_retries_go_on_for_the_retry_time(pki: Pki, server: IngestServer) -> None:
+    """Test an outage longer than the least number of retries is waited out."""
+    server.statuses["segment"] = [503] * (MIN_RETRIES + 4) + [201]
+    async with pki.client(server.url(), retry_time=60.0) as client:
+        result = await client.put("s/segment_1001.m4s", b"data", "video/mp4")
+    assert (result.status, result.attempts) == (201, MIN_RETRIES + 5)
+
+
+async def test_retry_delay_doubles_up_to_a_bound(
+    pki: Pki, server: IngestServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test the waits between the attempts, and that they fill the retry time."""
+    server.statuses["segment"] = [503]
+    now = 1000.0
+    waits: list[float] = []
+
+    async def wait_for(waiting: Any, timeout: float) -> None:
+        nonlocal now
+        waiting.close()
+        waits.append(timeout)
+        now += timeout
+        raise TimeoutError
+
+    async with pki.client(server.url(), retry_delay=1.0, retry_time=30.0) as client:
+        monkeypatch.setattr("pyhap.media.ingest.asyncio.wait_for", wait_for)
+        monkeypatch.setattr("pyhap.media.ingest.time.monotonic", lambda: now)
+        result = await client.put("s/segment_1001.m4s", b"data", "video/mp4")
+        monkeypatch.undo()
+    assert waits == [1.0, 2.0, 4.0, MAX_RETRY_DELAY, MAX_RETRY_DELAY]
+    assert (result.status, result.attempts) == (503, len(waits) + 1)
+
+
+async def test_default_retries(pki: Pki, server: IngestServer) -> None:
+    """Test a client waits between its attempts without being told to."""
+    client = IngestClient(
+        server.url(), pki.client_key, der(pki.client_certificate), user_agent=AGENT
+    )
+    assert client._retry_delay == DEFAULT_RETRY_DELAY > 0
+    assert client._retry_time == DEFAULT_RETRY_TIME > 10 * DEFAULT_RETRY_DELAY
+
+
+async def test_close_ends_an_object_that_waits_for_its_retry(
+    pki: Pki, server: IngestServer
+) -> None:
+    """Test closing does not wait for the next attempt, and there is none."""
+    server.statuses["segment"] = [503]
+    client = pki.client(server.url(), retry_delay=600.0)
+    waiting = asyncio.ensure_future(
+        client.put("s/segment_1001.m4s", b"data", "video/mp4")
+    )
+    await wait_until(lambda: len(server.requests) == 1 and not client._attempts)
+    await client.close()
+    assert await waiting == PutResult(0, 2, "Closed")
+    assert len(server.requests) == 1
 
 
 @pytest.mark.parametrize("status", [400, 401, 404, 413, 426])
@@ -454,7 +522,7 @@ async def test_dropped_connection_gives_up(
     """Test a connection that always drops ends without a status."""
     server.statuses["segment"] = [DROP]
     result = await client.put("s/segment_1001.m4s", b"data", "video/mp4")
-    assert (result.status, result.ok, result.attempts) == (0, False, MAX_RETRIES + 1)
+    assert (result.status, result.ok, result.attempts) == (0, False, MIN_RETRIES + 1)
     assert result.error
 
 
@@ -503,7 +571,7 @@ async def test_no_answer_in_time(pki: Pki, server: IngestServer) -> None:
     server.statuses["segment"] = [HANG]
     async with pki.client(server.url(), timeout=0.1) as client:
         result = await client.put("s/segment_1001.m4s", b"data", "video/mp4")
-    assert (result.status, result.attempts) == (0, MAX_RETRIES + 1)
+    assert (result.status, result.attempts) == (0, MIN_RETRIES + 1)
     assert result.error is not None
     assert "Timeout" in result.error
 
@@ -559,10 +627,122 @@ async def test_answer_over_another_protocol_is_not_trusted(
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", downgraded)
     result = await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)
-    assert result == PutResult(0, MAX_RETRIES + 1, "NotHttp2")
+    assert result == PutResult(0, MIN_RETRIES + 1, "NotHttp2")
     assert not result.ok
     # Each attempt went over a connection of its own.
-    assert server.connections == MAX_RETRIES + 1
+    assert server.connections == MIN_RETRIES + 1
+
+
+async def test_environment_proxy_is_not_used(
+    pki: Pki, server: IngestServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test the objects go to the publishing point, whatever the environment says."""
+    for name in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")
+    for name in ("SSL_CERT_FILE", "NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    created: list[dict[str, Any]] = []
+    transport = httpx.AsyncHTTPTransport
+
+    def create(**options: Any) -> httpx.AsyncHTTPTransport:
+        created.append(options)
+        return transport(**options)
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", create)
+    async with pki.client(server.url()) as client:
+        assert (await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)).ok
+    (options,) = created
+    assert options["trust_env"] is False
+    assert (options["http1"], options["http2"]) == (False, True)
+    # One connection, whose loss retires it, for all objects of the client.
+    assert options["limits"].max_connections == 1
+
+
+async def test_tls_version_floor(pki: Pki, server: IngestServer) -> None:
+    """Test the client offers no TLS version before 1.2."""
+    async with pki.client(server.url()) as client:
+        assert (await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)).ok
+        assert client._context is not None
+        assert client._context.minimum_version == ssl.TLSVersion.TLSv1_2
+        assert client._context.verify_mode == ssl.CERT_REQUIRED
+        assert client._context.check_hostname
+
+
+async def test_client_key_file(
+    pki: Pki, server: IngestServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test the key ssl reads from a file is encrypted, private and gone after."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    seen: list[tuple[int, int, bytes]] = []
+    load = ssl.SSLContext.load_cert_chain
+
+    def load_cert_chain(context: ssl.SSLContext, path: str, **options: Any) -> None:
+        file = Path(path)
+        seen.append(
+            (
+                stat.S_IMODE(file.stat().st_mode),
+                stat.S_IMODE(file.parent.stat().st_mode),
+                file.read_bytes(),
+            )
+        )
+        load(context, path, **options)
+
+    monkeypatch.setattr(ssl.SSLContext, "load_cert_chain", load_cert_chain)
+    async with pki.client(server.url()) as client:
+        assert (await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)).ok
+    ((mode, folder_mode, content),) = seen
+    if os.name == "posix":
+        assert (mode, folder_mode) == (0o600, 0o700)
+    assert b"BEGIN ENCRYPTED PRIVATE KEY" in content
+    assert b"BEGIN PRIVATE KEY" not in content
+    assert not list(tmp_path.iterdir())
+
+
+async def test_long_answer_is_cut_off(pki: Pki, server: IngestServer) -> None:
+    """Test an answer that does not end is read up to a bound only."""
+    size = 1000
+    read = 0
+
+    async def body() -> AsyncIterator[bytes]:
+        nonlocal read
+        while True:
+            read += size
+            yield b"x" * size
+
+    async def handle(request: Any) -> Any:
+        return httpx.Response(
+            400, content=body(), extensions={"http_version": b"HTTP/2"}
+        )
+
+    async with pki.client(server.url()) as client:
+        connection = await client._connect()
+        assert connection is not None
+        connection.transport.handle_async_request = handle
+        result = await client.put("s/segment_1001.m4s", b"data", "video/mp4")
+    assert (result.status, result.attempts) == (400, 1)
+    assert MAX_ANSWER < read <= MAX_ANSWER + size
+
+
+async def test_server_authority_that_is_no_root(pki: Pki, server: IngestServer) -> None:
+    """Test an intermediate authority the hub names is enough on its own."""
+    root = make_authority("Test Root")
+    between = make_authority("Test Between", root)
+    context = dataclasses.replace(pki, server_authority=between).server_context(
+        x509.DNSName("localhost")
+    )
+    other, listener = await serve(context)
+    try:
+        async with pki.client(
+            other.url(), server_authorities=[der(between[1])]
+        ) as client:
+            assert (await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)).ok
+        async with pki.client(
+            other.url(), server_authorities=[der(pki.server_authority[1])]
+        ) as client:
+            result = await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)
+        assert (result.status, result.attempts) == (0, 1)
+    finally:
+        await stop(other, listener)
 
 
 async def test_wrong_host_in_certificate(pki: Pki) -> None:
@@ -599,6 +779,7 @@ async def test_client_certificate_is_required(pki: Pki, server: IngestServer) ->
         user_agent=AGENT,
         server_authorities=[der(pki.server_authority[1])],
         retry_delay=0.0,
+        retry_time=0.0,
     )
     async with client:
         result = await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)
@@ -820,6 +1001,44 @@ async def test_close_ends_an_object_that_is_connecting(
     assert len(server.requests) == held
     with pytest.raises(IngestError, match="closed"):
         await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)
+
+
+async def test_close_while_the_credentials_load(
+    pki: Pki, server: IngestServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test a client closed while a thread loads its credentials sends nothing."""
+    client = pki.client(server.url())
+    prepare = ingest_module._prepare
+
+    def load(*args: Any) -> ssl.SSLContext:
+        # close() cancels the object, which leaves the thread behind.
+        client._closed = True
+        return prepare(*args)
+
+    monkeypatch.setattr(ingest_module, "_prepare", load)
+    result = await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)
+    assert result == PutResult(0, 1, "Closed")
+    assert not server.connections
+
+
+async def test_connection_that_does_not_close(
+    pki: Pki, server: IngestServer, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test a retired connection that fails to close does not fail the object."""
+    caplog.set_level(logging.DEBUG)
+    server.statuses["segment"] = [503, 201]
+    async with pki.client(server.url()) as client:
+        connection = await client._connect()
+        assert connection is not None
+        aclose = connection.transport.aclose
+
+        async def fail() -> None:
+            await aclose()
+            raise OSError("gone")
+
+        connection.transport.aclose = fail
+        assert (await client.put("s/segment_1001.m4s", b"x", "video/mp4")).attempts == 2
+    assert "Closing an ingest connection failed" in caplog.text
 
 
 async def test_cancelled_caller_is_not_taken_for_a_close(

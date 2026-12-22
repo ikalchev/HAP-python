@@ -227,7 +227,9 @@ Publishing point client
 
 .. autofunction:: pyhap.media.ingest.require_http2
 
-.. autodata:: pyhap.media.ingest.MAX_RETRIES
+.. autodata:: pyhap.media.ingest.MIN_RETRIES
+
+.. autodata:: pyhap.media.ingest.DEFAULT_RETRY_TIME
 
 .. autodata:: pyhap.media.ingest.DEFAULT_TIMEOUT
 

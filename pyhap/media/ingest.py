@@ -27,7 +27,7 @@ The client speaks HTTP/2 only and authenticates with the client certificate
 (mutual TLS). It sends to the host of the publishing point and nowhere else:
 it follows no redirect and uses no proxy from the environment. An object is
 sent again, on a new connection, after a ``5xx`` answer or a failed
-connection, at most :data:`MAX_RETRIES` times; any other answer is final.
+connection, at least :data:`MIN_RETRIES` times; any other answer is final.
 
 The publishing point address is a credential. It never reaches a log line,
 a result or an exception of this module; what is logged is the path below it.
@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping, Sequence
+import contextlib
 from dataclasses import dataclass
 import logging
 import os
@@ -69,9 +70,10 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "DEFAULT_CONNECT_TIMEOUT",
     "DEFAULT_RETRY_DELAY",
+    "DEFAULT_RETRY_TIME",
     "DEFAULT_TIMEOUT",
     "KEEPALIVE",
-    "MAX_RETRIES",
+    "MIN_RETRIES",
     "SLOW_UPLINK",
     "IngestClient",
     "IngestError",
@@ -80,9 +82,9 @@ __all__ = [
     "user_agent",
 ]
 
-#: How often an object is sent again after a ``5xx`` answer or a failed
-#: connection.
-MAX_RETRIES = 2
+#: How often an object is sent again at least after a ``5xx`` answer or a
+#: failed connection.
+MIN_RETRIES = 2
 DEFAULT_TIMEOUT = 30.0
 # Bits per second. An attempt gets the time its body takes at this rate on
 # top of the client's timeout: a fragment of some megabytes does not fit
@@ -90,6 +92,12 @@ DEFAULT_TIMEOUT = 30.0
 SLOW_UPLINK = 1_000_000
 DEFAULT_CONNECT_TIMEOUT = 10.0
 DEFAULT_RETRY_DELAY = 1.0
+# The delay doubles with every retry up to this.
+MAX_RETRY_DELAY = 8.0
+#: Seconds an object is sent again for. A refused connection fails at once,
+#: and a router that restarts refuses them for a while. What is recorded
+#: meanwhile waits in the clip buffer.
+DEFAULT_RETRY_TIME = 30.0
 # The time between two segments of a clip is a few seconds; keep the
 # connection for the next one. A clip uploader closes a connection that no
 # clip has used for this long.
@@ -213,6 +221,8 @@ def _prepare(
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     if server_authorities:
         context.load_verify_locations(cadata=b"".join(server_authorities))
+        # An authority the hub names is trusted as it is, a root or not.
+        context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
     else:
         context.load_default_certs()
     chain = b"".join(
@@ -257,6 +267,7 @@ class IngestClient:
         timeout: float = DEFAULT_TIMEOUT,
         connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
         retry_delay: float = DEFAULT_RETRY_DELAY,
+        retry_time: float = DEFAULT_RETRY_TIME,
     ) -> None:
         """Initialize the client; nothing is sent yet.
 
@@ -277,7 +288,11 @@ class IngestClient:
             wait for the publishing point while the object is sent and for
             its answer.
         :param connect_timeout: Seconds connecting may take.
-        :param retry_delay: Seconds to wait before an object is sent again.
+        :param retry_delay: Seconds to wait before an object is sent again,
+            doubled with every retry up to 8.
+        :param retry_time: Seconds after its first attempt an object is
+            still sent again. :data:`MIN_RETRIES` retries are made in any
+            case.
         :raises ValueError: If the publishing point is not a plain ``https``
             address, a certificate cannot be read or the client certificate
             is not for the client key.
@@ -319,11 +334,14 @@ class IngestClient:
         self._timeout = timeout
         self._connect_timeout = connect_timeout
         self._retry_delay = retry_delay
+        self._retry_time = retry_time
         self._context: ssl.SSLContext | None = None
         self._connection: _Connection | None = None
         self._attempts: set[asyncio.Task[tuple[int, str | None, bool]]] = set()
         self._lock = asyncio.Lock()
         self._closed = False
+        # Wakes the objects that wait to be sent again.
+        self._closing = asyncio.Event()
 
     @property
     def host(self) -> str:
@@ -354,9 +372,14 @@ class IngestClient:
         """Send one object and return the publishing point's answer.
 
         The object is sent again, on a new connection, after a ``5xx``
-        answer, a timeout or a failed connection, at most
-        :data:`MAX_RETRIES` times. Any other answer is returned as it came,
+        answer, a timeout or a failed connection: at least
+        :data:`MIN_RETRIES` times, and for as long as the client's
+        ``retry_time`` lasts. Any other answer is returned as it came,
         a redirect included. A failed certificate check is not retried.
+
+        A publishing point that refuses an object before it has all of it
+        can go unnoticed until the timeout: the attempts then end without a
+        status.
 
         A call that is cancelled takes its connection along: objects that
         are on it are finished there, the next one makes a new connection.
@@ -393,6 +416,8 @@ class IngestClient:
                 raise ValueError(f"the header {name} has characters it cannot carry")
         url = f"{self._base}{path}{self._query}"
         attempt = 0
+        delay = self._retry_delay
+        give_up = time.monotonic() + self._retry_time
         while True:
             attempt += 1
             started = time.monotonic()
@@ -405,9 +430,15 @@ class IngestClient:
                 status or error,
                 (time.monotonic() - started) * 1000,
             )
-            if final or attempt > MAX_RETRIES or self._closed:
+            if (
+                final
+                or self._closed
+                or (attempt > MIN_RETRIES and time.monotonic() + delay > give_up)
+            ):
                 return PutResult(status, attempt, error)
-            await asyncio.sleep(self._retry_delay)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._closing.wait(), delay)
+            delay = min(delay * 2, MAX_RETRY_DELAY)
 
     async def close(self) -> None:
         """Close the connection.
@@ -416,6 +447,7 @@ class IngestClient:
         nothing anymore.
         """
         self._closed = True
+        self._closing.set()
         # Wherever they are: connecting, or on a connection that a failed
         # object has left behind.
         attempts = [attempt for attempt in self._attempts if not attempt.done()]
