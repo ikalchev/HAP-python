@@ -773,6 +773,8 @@ class Camera(Accessory):
         self._motion_detected_char = None
         # Bumped on stop so a start still binding does not publish its listener.
         self._hds_generation = 0
+        # Held while the recording transport stops.
+        self._transport_stop = asyncio.Lock()
         self._hds_listener = None
         self._hds_connections = set()
         self._recording_stream = None
@@ -887,7 +889,9 @@ class Camera(Accessory):
         from pyhap.media.clip_recording import ClipBufferDelegate  # noqa: PLC0415
         from pyhap.media.clip_upload import ClipUploader  # noqa: PLC0415
 
-        controller = BufferController(self)
+        # The controller is the camera's for good, an uploader ends with the
+        # recording transport.
+        controller = self._buffer or BufferController(self)
         uploader = ClipUploader(
             controller,
             user_agent=self._clip_upload_user_agent,
@@ -897,6 +901,30 @@ class Camera(Accessory):
         controller.delegate = delegate
         self._clip_uploader = uploader
         self._clip_delegate = delegate
+
+    async def _close_clip_upload(self) -> None:
+        """End the uploads and the checks of the certificate.
+
+        Nothing of them may outlive the camera: an application can have a
+        new one on the same state file by then.
+        """
+        if self._buffer is not None:
+            # First: it can have that new one while the uploads still end.
+            self._buffer.close()
+        try:
+            if self._clip_uploader is not None:
+                await self._clip_uploader.close()
+        finally:
+            if self._clip_delegate is not None:
+                self._clip_delegate.close()
+
+    def _open_clip_upload(self) -> None:
+        """Take clips again after :meth:`_close_clip_upload`."""
+        if self._buffer is None or not self._buffer.closed:
+            return
+        self._buffer.open()
+        if self._clip_uploader is not None:
+            self._setup_clip_upload(self._recording_media)
 
     def _clip_upload_user_agent(self) -> str:
         """The ``User-Agent`` of the camera's clip uploads."""
@@ -1056,7 +1084,10 @@ class Camera(Accessory):
 
     @property
     def clip_uploader(self) -> "ClipUploader | None":
-        """The uploader of a camera that uploads its clips, else ``None``."""
+        """The uploader of a camera that uploads its clips, else ``None``.
+
+        A new one each time the recording transport starts again.
+        """
         return self._clip_uploader
 
     def _handle_stream_enabled(self, value: Any) -> None:
@@ -2481,17 +2512,23 @@ class Camera(Accessory):
         """Start the HDS listener on the HAP server's listen address(es).
 
         ``run()`` calls this. Call it directly when ``run()`` is not awaited.
-        Does nothing without the recording service. If
+        After :meth:`stop_recording_transport` the camera also uploads its
+        clips again. Without the recording service there is no listener. If
         :meth:`stop_recording_transport` is called while this still starts,
-        nothing is left listening or armed.
+        nothing is left listening or armed. If it is still stopping, this
+        waits for its end and starts then.
         """
-        if self._recording_service is not None:
+        async with self._transport_stop:
             generation = self._hds_generation
+        if self._recording_service is not None:
             await self._ensure_hds_listener()
-            # A stop that came in meanwhile has closed the delegate already.
-            if generation == self._hds_generation:
-                self._recording_media_running = True
-                self._arm_recording_media()
+        # A stop that came in meanwhile has closed everything already.
+        if generation != self._hds_generation:
+            return
+        self._open_clip_upload()
+        if self._recording_service is not None:
+            self._recording_media_running = True
+            self._arm_recording_media()
 
     @property
     def recording_transport_port(self) -> int | None:
@@ -2504,24 +2541,40 @@ class Camera(Accessory):
         return len(self._hds_connections)
 
     async def stop_recording_transport(self) -> None:
-        """Close the HDS listener and its connections, then await recordings."""
-        self._hds_generation += 1
-        listener, self._hds_listener = self._hds_listener, None
-        if listener is not None:
-            await listener.stop()
+        """Close the HDS listener, end the clip uploads and await recordings.
+
+        ``stop()`` calls this. Call it directly when ``stop()`` is overridden
+        without it. Ending the clips on their way can take some seconds, see
+        :meth:`ClipUploader.close <pyhap.media.clip_upload.ClipUploader.close>`.
+        """
+        async with self._transport_stop:
+            self._hds_generation += 1
+            try:
+                # First: no hub may connect while the clips are ended.
+                listener, self._hds_listener = self._hds_listener, None
+                if listener is not None:
+                    await listener.stop()
+            finally:
+                try:
+                    await self._close_clip_upload()
+                finally:
+                    await self._close_recording_media()
+
+    async def _close_recording_media(self) -> None:
         self._recording_media_running = False
-        if self._recording_media is not None:
-            if (task := self._recording_media_task) is not None:
-                self._recording_media_wake.set()
-                await asyncio.gather(task, return_exceptions=True)
-            self._recording_media_armed = False
-            await self._recording_media.close()
+        if self._recording_media is None:
+            return
+        if (task := self._recording_media_task) is not None:
+            self._recording_media_wake.set()
+            await asyncio.gather(task, return_exceptions=True)
+        self._recording_media_armed = False
+        await self._recording_media.close()
 
     async def stop(self) -> None:
-        """Stop all streaming sessions and the HDS listener.
+        """Stop all streaming sessions, the clip uploads and the HDS listener.
 
-        The HKSV 17.99 stream services and the clip upload stay closed.
-        Create a new accessory to stream on them and to upload clips again.
+        The HKSV 17.99 stream services stay closed. Create a new accessory
+        to stream on them again.
         """
         try:
             await asyncio.gather(
@@ -2533,15 +2586,7 @@ class Camera(Accessory):
             )
         finally:
             # A stream that cannot be closed must not keep the uploads open.
-            try:
-                if self._clip_uploader is not None:
-                    await self._clip_uploader.close()
-            finally:
-                if self._clip_delegate is not None:
-                    self._clip_delegate.close()
-                if self._buffer is not None:
-                    self._buffer.close()
-                await self.stop_recording_transport()
+            await self.stop_recording_transport()
 
     # ### For client extensions ###
 

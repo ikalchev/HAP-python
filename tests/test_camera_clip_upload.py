@@ -15,7 +15,7 @@ import pytest
 from pyhap import camera_buffer as cb, hksv_recording
 from pyhap.accessory_driver import AccessoryDriver
 from pyhap.camera import SETUP_TYPES, Camera
-from pyhap.const import __version__
+from pyhap.const import HAP_SERVER_STATUS, __version__
 from pyhap.media import (
     ClipBufferDelegate,
     ClipRecordingMediaDelegate,
@@ -526,18 +526,24 @@ async def test_refused_object_is_reported_to_the_hub(
 # --- Shutdown and unpairing --------------------------------------------------
 
 
-async def test_stop_ends_the_uploads(rig: Rig, hub: Hub) -> None:
+@pytest.mark.parametrize("stop", ["stop", "stop_recording_transport"])
+async def test_stop_ends_the_uploads(rig: Rig, hub: Hub, stop: str) -> None:
+    """Verify nothing goes on after either, an application may override stop."""
     await hub.provision(rig.controller)
+    timer = rig.controller._renewal_timer
+    assert timer is not None
     rig.sink.gates["segment_1002"] = asyncio.Event()
     rig.record(0, 1, 2)
     assert await rig.command(_upload_value(os.urandom(8), 1, T0)) == 1
     await wait_until(lambda: len(rig.sink.objects) == 4)
     delegate = cast(ClipBufferDelegate, rig.controller.delegate)
     (clip,) = delegate.running
-    await rig.camera.stop()
+    await getattr(rig.camera, stop)()
     assert rig.uploader.running == 0
     assert clip.ended
     assert rig.sink.closed == 1
+    assert timer.cancelled()
+    assert rig.controller._renewal_timer is None
     # The clip ends with the fragment the publishing point holds.
     assert rig.events() == [
         (EVENT.SESSION_START, 1, None),
@@ -549,6 +555,137 @@ async def test_stop_ends_the_uploads(rig: Rig, hub: Hub) -> None:
         cmaf.media_playlist("video", key, TARGET_DURATION, [2.0]).encode()
     )
     assert rig.clips.init is None
+
+
+async def test_camera_uploads_again_after_a_restart(rig: Rig, hub: Hub) -> None:
+    """Verify the recording transport takes the clip upload up again."""
+    await hub.provision(rig.controller)
+    await rig.camera.start_recording_transport()
+    # The first start leaves the uploader of the options in place.
+    assert rig.camera.clip_uploader is rig.uploader
+    await rig.camera.stop_recording_transport()
+    rig.record(0)
+    status, _ = await _write(
+        rig.controller, rig.controller._upload_char, _upload_value(os.urandom(8), 1, T0)
+    )
+    assert status == HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE
+    await rig.camera.start_recording_transport()
+    uploader = rig.camera.clip_uploader
+    assert uploader is not None and uploader is not rig.uploader
+    assert rig.camera.buffer_controller is rig.controller
+    assert rig.controller._renewal_timer is not None
+    session = os.urandom(8)
+    number = await rig.command(_upload_value(session, 1, T0))
+    assert await rig.command(_stop_value(session, T0 + seconds(2.0))) == number
+    await wait_until(lambda: uploader.running == 0)
+    assert rig.events() == [
+        (EVENT.SESSION_START, number, None),
+        (EVENT.SESSION_STOP, number, None),
+    ]
+    await rig.camera.stop_recording_transport()
+
+
+async def _stop_with_a_clip(rig: Rig) -> tuple[asyncio.Task[None], asyncio.Event]:
+    """Stop the transport, with the closing playlist of a clip on its way.
+
+    Returns the stop and what lets the playlist through.
+    """
+    rig.record(0, 1, 2)
+    await rig.command(_upload_value(os.urandom(8), 1, T0))
+    await wait_until(lambda: len(rig.sink.objects) == 5)
+    rig.sink.gates["video/index"] = gate = asyncio.Event()
+    stopping = asyncio.create_task(rig.camera.stop_recording_transport())
+    await wait_until(lambda: rig.sink.held != [])
+    return stopping, gate
+
+
+async def test_start_while_the_transport_stops_waits_for_its_end(
+    rig: Rig, hub: Hub
+) -> None:
+    """Verify a stop that takes its time does not undo a later start."""
+    await hub.provision(rig.controller)
+    await rig.camera.start_recording_transport()
+    stopping, gate = await _stop_with_a_clip(rig)
+    # No hub connects while the clip ends.
+    assert rig.camera.recording_transport_port is None
+    starting = asyncio.create_task(rig.camera.start_recording_transport())
+    await asyncio.sleep(0.01)
+    assert not starting.done()
+    assert rig.camera.recording_transport_port is None
+    gate.set()
+    await stopping
+    await starting
+    assert rig.camera.recording_transport_port is not None
+    assert not rig.controller.closed
+    assert rig.camera._recording_media_running
+    await rig.camera.stop_recording_transport()
+
+
+@pytest.mark.parametrize("saved", [False, True])
+async def test_old_camera_leaves_the_state_of_the_new_one(
+    rig: Rig, hub: Hub, saved: bool
+) -> None:
+    """Verify a clip that ends late does not undo what a hub gave the new one.
+
+    An application can replace a camera while the old one still stops.
+    """
+    await hub.provision(rig.controller)
+    stopping, gate = await _stop_with_a_clip(rig)
+    driver = rig.camera.driver
+    new = Camera(options_of({"upload": recording_delegate()}), driver, "Cam")
+    new.aid = rig.camera.aid
+    driver.accessory = new
+    controller = new.buffer_controller
+    assert controller is not None
+    assert new.aid is not None
+    state = driver.accessory_state(new.aid)
+    new_hub = Hub()
+    if saved:
+        await new_hub.provision(controller)
+    before = state[cb.STATE_KEY]
+    gate.set()
+    await stopping
+    # Without a new state the end of the clip is kept for the hub.
+    assert (state[cb.STATE_KEY] is before) is saved
+    assert rig.events()[-1] == (EVENT.SESSION_STOP, 1, None)
+    if not saved:
+        # What the old camera saved does not keep the new one from it.
+        await new_hub.provision(controller)
+    assert (
+        state[cb.STATE_KEY]["certificate"] == controller._provisioned.certificate_value
+    )
+    controller.close()
+
+
+async def test_stop_that_is_cancelled_closes_everything(rig: Rig, hub: Hub) -> None:
+    await hub.provision(rig.controller)
+    await rig.camera.start_recording_transport()
+    stopping, gate = await _stop_with_a_clip(rig)
+    stopping.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+    assert rig.camera.recording_transport_port is None
+    assert not rig.camera._recording_media_running
+    assert rig.controller.closed
+    assert rig.controller._renewal_timer is None
+    # The clip still ends as far as the publishing point takes it.
+    gate.set()
+    await rig.idle()
+    assert rig.events()[-1] == (EVENT.SESSION_STOP, 1, None)
+
+
+async def test_stop_while_the_transport_starts_leaves_the_upload_closed(
+    rig: Rig, hub: Hub
+) -> None:
+    await hub.provision(rig.controller)
+    await rig.camera.stop_recording_transport()
+    starting = asyncio.ensure_future(rig.camera.start_recording_transport())
+    await asyncio.sleep(0)
+    await rig.camera.stop_recording_transport()
+    await starting
+    assert rig.controller.closed
+    assert rig.controller._renewal_timer is None
+    assert rig.camera.recording_transport_port is None
 
 
 async def test_stop_ends_the_uploads_after_a_failure(

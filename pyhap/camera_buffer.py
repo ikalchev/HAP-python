@@ -771,6 +771,8 @@ class BufferController:
         self._motion = False
         # The aid whose stored state is held, None while none is.
         self._loaded_aid: int | None = None
+        # The stored state as this controller loaded or saved it last.
+        self._last_stored: Any = None
         self._renewal_timer: asyncio.TimerHandle | None = None
         self._closed = False
 
@@ -893,6 +895,11 @@ class BufferController:
     def _adopt(self, aid: int | None) -> None:
         """Hold the stored state of ``aid``, nothing without one."""
         self._loaded_aid = aid
+        self._last_stored = (
+            None
+            if aid is None
+            else self.camera.driver.accessory_state(aid).get(STATE_KEY)
+        )
         self._provisioned = self._load(aid)
         self._forget_uploads()
         self._show(notify=False)
@@ -942,8 +949,22 @@ class BufferController:
         for task in self._waiting:
             task.cancel()
 
+    @property
+    def closed(self) -> bool:
+        """Whether :meth:`close` was called, and :meth:`open` not since."""
+        return self._closed
+
+    def open(self) -> None:
+        """Check the certificate again. The camera calls this when it restarts."""
+        self._closed = False
+        self.check_certificate()
+
     def close(self) -> None:
-        """Stop checking the certificate. The camera calls this when it stops."""
+        """Stop checking the certificate. The camera calls this when it stops.
+
+        What still changes is saved until another camera with the same aid
+        has saved its state, then that one is left alone.
+        """
         self._closed = True
         self._stop_waiting()
         if self._renewal_timer is not None:
@@ -1184,6 +1205,10 @@ class BufferController:
         # Never over a stored state that was not loaded.
         if (aid := self._sync()) is None or not self._paired():
             return
+        state = self.camera.driver.accessory_state(aid)
+        if self._closed and state.get(STATE_KEY) is not self._last_stored:
+            # A new camera uses it by now, the application replaced this one.
+            return
         held = self._provisioned
         if write:
             # The mark only moves with a save that puts it on disk.
@@ -1212,7 +1237,7 @@ class BufferController:
             )
         if held.publishing_point is not None:
             stored["publishing_point"] = held.publishing_point_value
-        self.camera.driver.accessory_state(aid)[STATE_KEY] = stored
+        state[STATE_KEY] = self._last_stored = stored
         if write:
             self.camera._schedule_save("camera")
 
