@@ -120,19 +120,19 @@ def test_init(mock_driver: Any) -> None:
 @pytest.mark.parametrize(
     ("suites", "expected"),
     [
-        ([camera.SRTP_CRYPTO_SUITES["AES_CM_128_HMAC_SHA1_80"]], b"\x02\x01\x00"),
+        ((camera.SRTP_CRYPTO_SUITES["AES_CM_128_HMAC_SHA1_80"],), b"\x02\x01\x00"),
         (
-            [
+            (
                 camera.SRTP_CRYPTO_SUITES["AES_CM_128_HMAC_SHA1_80"],
                 camera.SRTP_CRYPTO_SUITES["AES_256_CM_HMAC_SHA1_80"],
                 camera.SRTP_CRYPTO_SUITES["NONE"],
-            ],
+            ),
             b"\x02\x01\x00\x00\x00\x02\x01\x01\x00\x00\x02\x01\x02",
         ),
     ],
 )
 def test_supported_rtp_config_encodes_suite_list(
-    suites: list[bytes], expected: bytes
+    suites: tuple[bytes, ...], expected: bytes
 ) -> None:
     """One suite has no separator; each advertised suite is preserved."""
     value = camera.Camera.get_supported_rtp_config(suites)

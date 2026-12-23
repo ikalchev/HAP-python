@@ -451,15 +451,13 @@ class Camera(Accessory):
     category = CATEGORY_CAMERA
 
     @staticmethod
-    def get_supported_rtp_config(suites: list[bytes]) -> Any:
-        """Return a tlv representation of the RTP configuration we support.
+    def get_supported_rtp_config(suites: tuple[bytes, ...]) -> Any:
+        """Return a TLV representation of the supported RTP configuration.
 
-        Advertise the values from :data:`SRTP_CRYPTO_SUITES` in order,
-        separated by the TLV zero-length separator. A single suite does not
-        need a separator.
+        Advertise the SRTP crypto suites in the given order, separated by
+        the TLV zero-length separator.
 
-        :param suites: An ordered sequence of values from
-            :data:`SRTP_CRYPTO_SUITES`.
+        :param suites: A tuple of SRTP crypto suite identifiers.
         """
         items: list[bytes] = []
         for index, suite in enumerate(suites):
@@ -723,9 +721,9 @@ class Camera(Accessory):
         """
         srtp_option = options.get("srtp", [SRTP_CRYPTO_SUITES["NONE"]])
         self.srtp_suites = (
-            [SRTP_CRYPTO_SUITES["AES_CM_128_HMAC_SHA1_80" if srtp_option else "NONE"]]
+            (SRTP_CRYPTO_SUITES["AES_CM_128_HMAC_SHA1_80" if srtp_option else "NONE"],)
             if isinstance(srtp_option, bool)
-            else list(srtp_option)
+            else tuple(srtp_option)
         )
         self.support_talkback = options.get("talkback", False)
         self.start_stream_cmd = options.get("start_stream_cmd", FFMPEG_CMD)
