@@ -20,7 +20,7 @@ import logging
 import secrets
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
-from pyhap import hksv3
+from pyhap import hksv3, tlv
 from pyhap.camera_stream import (
     DEFAULT_HOOK_TIMEOUT,
     HookFailed,
@@ -291,7 +291,8 @@ class MultiTierController(StreamController[MultiTierSession]):
             service.configure_char(name, value=to_base64_str(value))
         # The guide allows AES_CM_128_HMAC_SHA1_80 only.
         service.configure_char(
-            "SupportedRTPConfiguration", value=camera.get_supported_rtp_config(True)
+            "SupportedRTPConfiguration",
+            value=tlv.encode(b"\x02", b"\x00", to_base64=True),
         )
         self.streaming_enabled = service.configure_char("StreamingEnabled", value=True)
         self._status_active = service.get_characteristic("StatusActive")

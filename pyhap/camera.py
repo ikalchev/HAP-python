@@ -115,7 +115,7 @@ RTP_CONFIG_TYPES = {
 
 SRTP_CRYPTO_SUITES = {
     "AES_CM_128_HMAC_SHA1_80": b"\x00",
-    "AES_CM_256_HMAC_SHA1_80": b"\x01",
+    "AES_256_CM_HMAC_SHA1_80": b"\x01",
     "NONE": b"\x02",
 }
 
@@ -340,7 +340,7 @@ class _CameraDelegate(CharacteristicDelegate):
 
 def _decode_setup_endpoints(
     session_id: UUID, objs: dict[bytes, Any]
-) -> tuple[str, bool, int, int, tuple[bytes, bytes], tuple[bytes, bytes]]:
+) -> tuple[str, bool, int, int, tuple[bytes, bytes, bytes], tuple[bytes, bytes, bytes]]:
     """Decode a Setup Endpoints write.
 
     Returns the controller address, whether it is IPv6, its video and audio
@@ -385,10 +385,12 @@ def _decode_setup_endpoints(
         (
             bytes(video[SETUP_SRTP_PARAM["MASTER_KEY"]]),
             bytes(video[SETUP_SRTP_PARAM["MASTER_SALT"]]),
+            bytes(video[SETUP_SRTP_PARAM["CRYPTO"]]),
         ),
         (
             bytes(audio[SETUP_SRTP_PARAM["MASTER_KEY"]]),
             bytes(audio[SETUP_SRTP_PARAM["MASTER_SALT"]]),
+            bytes(audio[SETUP_SRTP_PARAM["CRYPTO"]]),
         ),
     )
 
@@ -449,19 +451,20 @@ class Camera(Accessory):
     category = CATEGORY_CAMERA
 
     @staticmethod
-    def get_supported_rtp_config(support_srtp: bool) -> Any:
-        """Return a tlv representation of the RTP configuration we support.
+    def get_supported_rtp_config(suites: tuple[bytes, ...]) -> Any:
+        """Return a TLV representation of the supported RTP configuration.
 
-        SRTP support allows only the AES_CM_128_HMAC_SHA1_80 cipher for now.
+        Advertise the SRTP crypto suites in the given order, separated by
+        the TLV zero-length separator.
 
-        :param support_srtp: True if SRTP is supported, False otherwise.
-        :type support_srtp: bool
+        :param suites: A tuple of SRTP crypto suite identifiers.
         """
-        if support_srtp:
-            crypto = SRTP_CRYPTO_SUITES["AES_CM_128_HMAC_SHA1_80"]
-        else:
-            crypto = SRTP_CRYPTO_SUITES["NONE"]
-        return tlv.encode(RTP_CONFIG_TYPES["CRYPTO"], crypto, to_base64=True)
+        items: list[bytes] = []
+        for index, suite in enumerate(suites):
+            if index:
+                items.extend((b"\x00", b""))
+            items.extend((RTP_CONFIG_TYPES["CRYPTO"], suite))
+        return tlv.encode(*items, to_base64=True)
 
     @staticmethod
     def get_supported_video_stream_config(video_params: dict[str, Any]) -> Any:
@@ -634,12 +637,21 @@ class Camera(Accessory):
                             }
                         ],
                     },
+                    "srtp": [
+                        camera.SRTP_CRYPTO_SUITES["AES_CM_128_HMAC_SHA1_80"],
+                    ],
                     "address": "192.168.1.226",  # The camera streams from here
                 }
 
             Additional optional values are:
 
-            - srtp - boolean, defaults to False. Whether the camera supports SRTP.
+            - srtp - sequence of values from :data:`SRTP_CRYPTO_SUITES`,
+              defaults to ``[SRTP_CRYPTO_SUITES["NONE"]]``. Legacy booleans
+              map ``True`` to AES 128 and ``False`` to ``NONE``. For example,
+              ``[SRTP_CRYPTO_SUITES["AES_CM_128_HMAC_SHA1_80"],
+              SRTP_CRYPTO_SUITES["AES_256_CM_HMAC_SHA1_80"],
+              SRTP_CRYPTO_SUITES["NONE"]]`` advertises all three values.
+              The default FFmpeg command supports AES_CM_128_HMAC_SHA1_80.
             - stream_count - integer, defaults to 1. The maximum number of
               simultaneous streams supported by the camera.
             - talkback - boolean, defaults to False. Whether the camera supports
@@ -707,7 +719,12 @@ class Camera(Accessory):
 
         :type options: ``dict``
         """
-        self.has_srtp = options.get("srtp", False)
+        srtp_option = options.get("srtp", [SRTP_CRYPTO_SUITES["NONE"]])
+        self.srtp_suites = (
+            (SRTP_CRYPTO_SUITES["AES_CM_128_HMAC_SHA1_80" if srtp_option else "NONE"],)
+            if isinstance(srtp_option, bool)
+            else tuple(srtp_option)
+        )
         self.support_talkback = options.get("talkback", False)
         self.start_stream_cmd = options.get("start_stream_cmd", FFMPEG_CMD)
         self._camera_delegate = _CameraDelegate()
@@ -849,7 +866,7 @@ class Camera(Accessory):
         )
         management.configure_char(
             "SupportedRTPConfiguration",
-            value=self.get_supported_rtp_config(options.get("srtp", False)),
+            value=self.get_supported_rtp_config(self.srtp_suites),
         )
         management.configure_char(
             "SupportedVideoStreamConfiguration",
@@ -1887,7 +1904,7 @@ class Camera(Accessory):
             success = await self.start_stream(session_info, opts)
             if success and self.support_talkback:
                 session_info["audio_backchannel"].start(
-                    {key: opts[key] for key in ("a_codec",)}
+                    {key: opts[key] for key in ("a_codec", "a_crypto_suite")}
                 )
 
         if success:
@@ -2129,8 +2146,8 @@ class Camera(Accessory):
                 is_ipv6,
                 target_video_port,
                 target_audio_port,
-                (video_master_key, video_master_salt),
-                (audio_master_key, audio_master_salt),
+                (video_master_key, video_master_salt, video_crypto_suite),
+                (audio_master_key, audio_master_salt, audio_crypto_suite),
             ) = _decode_setup_endpoints(session_id, objs)
         except (IndexError, KeyError, ValueError, struct.error) as ex:
             logger.warning("[%s] Refusing the endpoints: %s", session_id, ex)
@@ -2147,27 +2164,31 @@ class Camera(Accessory):
 
         # Configure the SetupEndpoints response
 
-        if self.has_srtp:
-            video_srtp_tlv = tlv.encode(
+        video_srtp_tlv = (
+            NO_SRTP
+            if video_crypto_suite == SRTP_CRYPTO_SUITES["NONE"]
+            else tlv.encode(
                 SETUP_SRTP_PARAM["CRYPTO"],
-                SRTP_CRYPTO_SUITES["AES_CM_128_HMAC_SHA1_80"],
+                video_crypto_suite,
                 SETUP_SRTP_PARAM["MASTER_KEY"],
                 video_master_key,
                 SETUP_SRTP_PARAM["MASTER_SALT"],
                 video_master_salt,
             )
+        )
 
-            audio_srtp_tlv = tlv.encode(
+        audio_srtp_tlv = (
+            NO_SRTP
+            if audio_crypto_suite == SRTP_CRYPTO_SUITES["NONE"]
+            else tlv.encode(
                 SETUP_SRTP_PARAM["CRYPTO"],
-                SRTP_CRYPTO_SUITES["AES_CM_128_HMAC_SHA1_80"],
+                audio_crypto_suite,
                 SETUP_SRTP_PARAM["MASTER_KEY"],
                 audio_master_key,
                 SETUP_SRTP_PARAM["MASTER_SALT"],
                 audio_master_salt,
             )
-        else:
-            video_srtp_tlv = NO_SRTP
-            audio_srtp_tlv = NO_SRTP
+        )
 
         video_ssrc = int.from_bytes(os.urandom(3), byteorder="big")
         audio_ssrc = int.from_bytes(os.urandom(3), byteorder="big")
@@ -2231,9 +2252,11 @@ class Camera(Accessory):
             "address": address,
             "v_port": target_video_port,
             "v_srtp_key": to_base64_str(video_master_key + video_master_salt),
+            "v_crypto_suite": video_crypto_suite,
             "v_ssrc": video_ssrc,
             "a_port": target_audio_port,
             "a_srtp_key": to_base64_str(audio_master_key + audio_master_salt),
+            "a_crypto_suite": audio_crypto_suite,
             "a_ssrc": audio_ssrc,
             "audio_backchannel": audio_backchannel,
         }
@@ -2389,11 +2412,16 @@ class Camera(Accessory):
 
             - address - The IP address from which the camera will stream
             - v_port - Remote port to which to stream video
+            - v_crypto_suite - The selected video SRTP suite value as one byte,
+              from :data:`SRTP_CRYPTO_SUITES`.
             - v_srtp_key - Base64-encoded key and salt value for the
-              AES_CM_128_HMAC_SHA1_80 cipher to use when streaming video.
-              The key and the salt are concatenated before encoding
+              selected video SRTP suite. The key and salt are concatenated
+              before encoding.
             - a_port - Remote audio port to which to stream audio
-            - a_srtp_key - As v_srtp_params, but for the audio stream.
+            - a_crypto_suite - The selected audio SRTP suite value as one byte,
+              from :data:`SRTP_CRYPTO_SUITES`.
+            - a_srtp_key - The selected audio SRTP key and salt, concatenated
+              and Base64-encoded.
 
             Video configuration:
 
