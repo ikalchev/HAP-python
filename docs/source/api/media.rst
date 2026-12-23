@@ -79,9 +79,6 @@ Clip recording
    :members:
    :show-inheritance:
 
-.. autoclass:: pyhap.media.clip_recording.ClipBufferDelegate
-   :members:
-
 Clip buffer
 ===========
 
@@ -89,24 +86,9 @@ Clip buffer
    :no-members:
 
 .. autoclass:: pyhap.media.clip_buffer.ClipBuffer
-   :members:
-
-.. autoclass:: pyhap.media.clip_buffer.Clip
-   :members:
-
-.. autoclass:: pyhap.media.clip_buffer.ClipEnd
-   :members:
+   :members: begin, add, end, expire, close, init, recording, fragments
 
 .. autoclass:: pyhap.media.clip_buffer.ClipFragment
-   :members:
-
-Clip uploader
-=============
-
-.. automodule:: pyhap.media.clip_upload
-   :no-members:
-
-.. autoclass:: pyhap.media.clip_upload.ClipUploader
    :members:
 
 WebRTC

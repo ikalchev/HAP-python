@@ -12,18 +12,9 @@ from typing import Any, cast
 
 import pytest
 
-from pyhap.camera_buffer import (
-    BufferActivity,
-    BufferActivityType,
-    BufferDelegate,
-    BufferStopAction,
-    BufferUpload,
-    UploadCredentials,
-)
 from pyhap.hds_recording import RecordingPacket
 from pyhap.media import (
     _cmaf as cmaf,
-    clip_buffer,
     clip_recording,
     mpegts,
     recording,
@@ -31,7 +22,6 @@ from pyhap.media import (
 from pyhap.media._cmaf import CmafError
 from pyhap.media.clip_buffer import Clip, ClipBuffer
 from pyhap.media.clip_recording import (
-    ClipBufferDelegate,
     ClipRecordingMediaDelegate,
     _FragmentDater,
 )
@@ -73,13 +63,6 @@ def reader_of(*segments: bytes) -> asyncio.StreamReader:
     reader.feed_data(b"".join(segments))
     reader.feed_eof()
     return reader
-
-
-def upload(
-    session: bytes = b"\x01" * 8, number: int = 7, start: int | None = T0
-) -> BufferUpload:
-    """A clip a hub started."""
-    return BufferUpload(session, number, start, cast(UploadCredentials, None))
 
 
 async def fragments_of(clip: Clip) -> list[bytes]:
@@ -663,189 +646,6 @@ async def test_disarm_ends_the_recording_in_the_buffer(
     assert await fragments_of(clip)
     assert clip.reason == "the recording ended"
     await delegate.close()
-
-
-# --- The hub's commands -------------------------------------------------------
-
-
-def recording_of(count: int) -> ClipBuffer:
-    """A buffer with a running recording of ``count`` 2 s fragments."""
-    buffer = ClipBuffer(stop_grace=0.05)
-    buffer.begin(INIT)
-    for index in range(count):
-        buffer.add(T0 + seconds(2 * index), 2.0, bytes([index]))
-    return buffer
-
-
-async def test_commands_cut_a_clip() -> None:
-    """Verify Start hands out a clip and Stop ends it."""
-    buffer = recording_of(2)
-    handed: list[tuple[BufferUpload, Clip]] = []
-    delegate = ClipBufferDelegate(buffer, lambda *clip: handed.append(clip))
-    commands: BufferDelegate = delegate
-    started = upload(start=T0 + seconds(2.0))
-    await commands.handle_upload_start(started)
-    assert [item[0] for item in handed] == [started]
-    clip = handed[0][1]
-    assert clip.init == INIT
-    assert delegate.clips == (clip,)
-    reading = asyncio.ensure_future(fragments_of(clip))
-    buffer.add(T0 + seconds(4.0), 2.0, b"\x02")
-    buffer.end()
-    started.stop = T0 + seconds(6.0)
-    started.stop_action = BufferStopAction.FINALIZE
-    await commands.handle_upload_stop(started)
-    assert await reading == [b"\x01", b"\x02"]
-    assert clip.reason == "stopped"
-    assert delegate.clips == ()
-    # A stop for a clip that ended changes nothing.
-    await commands.handle_upload_stop(started)
-
-
-async def test_late_stop_is_reported(caplog: pytest.LogCaptureFixture) -> None:
-    """Verify a Stop behind fragments that went out leaves them and says so."""
-    buffer = recording_of(1)
-    handed: list[Clip] = []
-    delegate = ClipBufferDelegate(buffer, lambda _upload, clip: handed.append(clip))
-    command = upload()
-    await delegate.handle_upload_start(command)
-    reading = asyncio.ensure_future(fragments_of(handed[0]))
-    for index in range(1, 5):
-        buffer.add(T0 + seconds(2 * index), 2.0, bytes([index]))
-        for _ in range(5):
-            await asyncio.sleep(0)
-    command.stop = T0 + seconds(4.0)
-    with caplog.at_level(logging.WARNING, logger=clip_buffer.__name__):
-        await delegate.handle_upload_stop(command)
-    assert "fragments up to 4.0 s after its stop time" in caplog.text
-    assert await reading == [b"\x00", b"\x01", b"\x02", b"\x03"]
-    assert handed[0].reason == "stopped"
-
-
-async def test_start_and_stop_in_one_command() -> None:
-    """Verify a clip that comes with its stop needs no second command."""
-    buffer = recording_of(3)
-    handed: list[tuple[BufferUpload, Clip]] = []
-    delegate = ClipBufferDelegate(buffer, lambda *clip: handed.append(clip))
-    command = upload()
-    command.stop = T0 + seconds(4.0)
-    command.stop_action = BufferStopAction.FINALIZE
-    command._stopped = True
-    await delegate.handle_upload_start(command)
-    clip = handed[0][1]
-    assert clip.stop_time == T0 + seconds(4.0)
-    assert await fragments_of(clip) == [b"\x00", b"\x01"]
-    # A stop without a time and an action stops the clip as well.
-    bare = upload(b"\x02" * 8)
-    bare._stopped = True
-    await delegate.handle_upload_start(bare)
-    assert handed[1][1].stopped
-    assert await fragments_of(handed[1][1]) == [b"\x00", b"\x01", b"\x02"]
-
-
-async def test_clips_run_side_by_side() -> None:
-    """Verify each session stops its own clip."""
-    buffer = recording_of(3)
-    handed: dict[bytes, Clip] = {}
-    delegate = ClipBufferDelegate(
-        buffer, lambda command, clip: handed.update({command.session_id: clip})
-    )
-    first, second = upload(b"a" * 8), upload(b"b" * 8, 8, T0 + seconds(2.0))
-    await delegate.handle_upload_start(first)
-    await delegate.handle_upload_start(second)
-    assert set(delegate.clips) == set(handed.values())
-    first.stop = T0 + seconds(2.0)
-    await delegate.handle_upload_stop(first)
-    assert handed[b"a" * 8].stopped
-    assert not handed[b"b" * 8].stopped
-    assert await fragments_of(handed[b"a" * 8]) == [b"\x00"]
-    delegate.close()
-    assert handed[b"b" * 8].reason == "closed"
-    assert delegate.clips == ()
-
-
-async def test_refused_clip_is_closed() -> None:
-    """Verify a clip nobody takes is closed and the command fails."""
-    buffer = recording_of(2)
-    handed: list[Clip] = []
-
-    def refuse(_upload: BufferUpload, clip: Clip) -> None:
-        handed.append(clip)
-        raise RuntimeError("no uploader")
-
-    delegate = ClipBufferDelegate(buffer, refuse)
-    with pytest.raises(RuntimeError, match="no uploader"):
-        await delegate.handle_upload_start(upload())
-    assert handed[0].reason == "closed"
-    assert delegate.clips == ()
-    assert buffer.clips == ()
-
-
-async def test_clip_nobody_takes_does_not_stay(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify a clip whose on_clip never reads it is dropped after its recording."""
-    timers = catch_timers(monkeypatch)
-    buffer = recording_of(3)
-    delegate = ClipBufferDelegate(buffer, lambda _upload, _clip: None)
-    await delegate.handle_upload_start(upload())
-    (clip,) = delegate.clips
-    buffer.end()
-    buffer.expire()
-    assert delegate.clips == (clip,)
-    assert timers[0].fire()
-    assert clip.reason == "the reader fell behind"
-    assert delegate.clips == ()
-
-
-async def test_clip_without_a_recording_is_handed_out_empty() -> None:
-    """Verify a start without a recording gives a clip that has ended."""
-    handed: list[Clip] = []
-    delegate = ClipBufferDelegate(
-        ClipBuffer(), lambda _upload, clip: handed.append(clip)
-    )
-    await delegate.handle_upload_start(upload())
-    assert handed[0].reason == "no recording"
-    assert delegate.clips == ()
-
-
-async def test_late_start_for_the_recording_before_is_handed_out_empty() -> None:
-    """Verify a start that names the recording before gets none of the next."""
-    buffer = recording_of(3)
-    buffer.end()
-    buffer.begin(INIT)
-    buffer.add(T0 + seconds(11.0), 2.0, b"next")
-    handed: list[Clip] = []
-    delegate = ClipBufferDelegate(buffer, lambda _upload, clip: handed.append(clip))
-    await delegate.handle_upload_start(upload(start=T0 + seconds(2.0)))
-    buffer.add(T0 + seconds(13.0), 2.0, b"next")
-    assert handed[0].reason == "its recording is gone"
-    assert await fragments_of(handed[0]) == []
-    assert delegate.clips == ()
-
-
-async def test_verdicts_reach_the_fragments(caplog: pytest.LogCaptureFixture) -> None:
-    """Verify a verdict is noted on its fragment and changes no clip."""
-    buffer = recording_of(2)
-    delegate = ClipBufferDelegate(buffer, lambda *_clip: None)
-    await delegate.handle_upload_start(upload())
-    (clip,) = delegate.clips
-    with caplog.at_level(logging.DEBUG, logger=clip_recording.__name__):
-        await delegate.handle_activity(
-            BufferActivity(T0, 2000, BufferActivityType.SHOULD_RECORD)
-        )
-        await delegate.handle_activity(BufferActivity(T0 + seconds(2.0), 2000, 9))
-        await delegate.handle_activity(BufferActivity(T0 - seconds(60.0), 2000, 1))
-    assert [item.activity for item in buffer.fragments] == [
-        BufferActivityType.SHOULD_RECORD,
-        9,
-    ]
-    assert "Fragment 1: the hub says record" in caplog.text
-    assert "Fragment 2: the hub says do not record" in caplog.text
-    assert "not held" in caplog.text
-    assert not clip.stopped
-    assert not clip.ended
-    delegate.close()
 
 
 # --- Real ffmpeg --------------------------------------------------------------

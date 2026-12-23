@@ -5,7 +5,7 @@ experimental and may change.
 
 A camera with the Camera Buffer Management service still sends each
 recording to a home hub over the HomeKit Data Stream, and the hub answers
-with the clips to upload, see :mod:`pyhap.camera_buffer`.
+with the clips to upload.
 :class:`ClipRecordingMediaDelegate` makes these recordings from one camera
 channel. It differs from
 :class:`~pyhap.media.recording_delegate.RecordingMediaDelegate` in three
@@ -19,22 +19,15 @@ ways:
 * The fragments are also kept in a
   :class:`~pyhap.media.clip_buffer.ClipBuffer`, from which the clips are cut.
 
-:class:`ClipBufferDelegate` is the other half: it takes the hub's verdicts
-and upload commands from a :class:`~pyhap.camera_buffer.BufferController`
-and hands out each clip as an iterator over its fragments::
+The camera uploads the clips with ``"upload": True`` in its ``recording``
+option, also for a :class:`ClipRecordingProducer` of your own::
 
     recording = ClipRecordingMediaDelegate(provider, tier, prebuffer_ms=4000)
-    camera = Camera({..., "recording": {"delegate": recording}}, driver, "Camera")
-
-    def on_clip(upload: BufferUpload, clip: Clip) -> None:
-        ...  # start a task that reads the clip
-
-    delegate = ClipBufferDelegate(recording.clip_buffer, on_clip)
-    controller = BufferController(camera, delegate)
-
-Nothing here uploads a clip. ``"upload": True`` beside the ``delegate`` does,
-with a :class:`~pyhap.media.clip_upload.ClipUploader` as the ``on_clip``, and
-builds the rest too, also for a :class:`ClipRecordingProducer` of your own.
+    camera = Camera(
+        {..., "recording": {"delegate": recording, "upload": True}},
+        driver,
+        "Camera",
+    )
 
 Observed with home hubs on tvOS 27: a hub takes H.265 over the data stream
 if the sample entry is ``hvc1``, and counts the time of a fragment from the
@@ -50,7 +43,7 @@ from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
 import logging
 import time
-from typing import TYPE_CHECKING, Protocol
+from typing import Protocol
 
 from pyhap import hksv3, hksv_recording
 from pyhap.hds_recording import (
@@ -62,7 +55,7 @@ from pyhap.hds_recording import (
 )
 
 from . import _cmaf as cmaf
-from .clip_buffer import _NTP_SECOND, Clip, ClipBuffer
+from .clip_buffer import _NTP_SECOND, ClipBuffer
 from .recording import MAX_BUFFER_BYTES, passthrough_ffmpeg_args
 from .recording_delegate import (
     DEFAULT_FIRST_VIDEO_TIMEOUT,
@@ -71,13 +64,9 @@ from .recording_delegate import (
     RecordingMediaDelegate,
 )
 
-if TYPE_CHECKING:
-    from pyhap.camera_buffer import BufferActivity, BufferUpload
-
 logger = logging.getLogger(__name__)
 
 __all__ = [
-    "ClipBufferDelegate",
     "ClipRecordingMediaDelegate",
     "ClipRecordingProducer",
 ]
@@ -326,82 +315,3 @@ class ClipRecordingMediaDelegate(RecordingMediaDelegate):
         expiry, self._expiry = self._expiry, None
         if expiry is not None:
             expiry.cancel()
-
-
-class ClipBufferDelegate:
-    """Turns a hub's upload commands into clips of a :class:`ClipBuffer`.
-
-    A :class:`~pyhap.camera_buffer.BufferDelegate`. The hub's verdicts are
-    noted on the fragments. For each clip the hub starts, ``on_clip`` gets
-    the command and a :class:`~pyhap.media.clip_buffer.Clip`: its
-    initialization segment and an asynchronous iterator over its fragments,
-    which ends where the hub stops the clip. ``on_clip`` starts whatever
-    reads the clip and returns; if it raises, the hub's command is refused.
-
-    A clip keeps the fragments that are not read yet, and the buffer bounds
-    each clip only. ``on_clip`` owns the total: it has every clip read or
-    closed. A clip nobody reads is dropped, see
-    :class:`~pyhap.media.clip_buffer.Clip`.
-
-    :param clip_buffer: The fragments of the camera's recordings, e.g.
-        :attr:`ClipRecordingMediaDelegate.clip_buffer`.
-    :param on_clip: Called in the event loop for each clip.
-    """
-
-    def __init__(
-        self, clip_buffer: ClipBuffer, on_clip: Callable[[BufferUpload, Clip], None]
-    ) -> None:
-        self.clip_buffer = clip_buffer
-        self.on_clip = on_clip
-        self._running: dict[bytes, Clip] = {}
-
-    @property
-    def clips(self) -> tuple[Clip, ...]:
-        """The clips handed out that have not ended."""
-        self._prune()
-        return tuple(self._running.values())
-
-    async def handle_activity(self, activity: BufferActivity) -> None:
-        """Note the hub's verdict on the fragment it is about."""
-        fragment = self.clip_buffer.judge(activity.start, int(activity.activity))
-        if fragment is None:
-            logger.debug("Verdict on a fragment that is not held")
-            return
-        logger.debug(
-            "Fragment %d: the hub says %s",
-            fragment.index,
-            "record" if activity.should_record else "do not record",
-        )
-
-    async def handle_upload_start(self, upload: BufferUpload) -> None:
-        """Cut the clip and hand it to ``on_clip``."""
-        self._prune()
-        clip = self.clip_buffer.clip(upload.start)
-        if upload.stopped:
-            # Started and stopped in one command.
-            clip.stop(upload.stop)
-        try:
-            self.on_clip(upload, clip)
-        except BaseException:
-            clip.close()
-            raise
-        if not clip.ended:
-            self._running[upload.session_id] = clip
-
-    async def handle_upload_stop(self, upload: BufferUpload) -> None:
-        """Tell the clip where it ends."""
-        clip = self._running.get(upload.session_id)
-        if clip is None:
-            logger.debug("Stop for clip %d, which has ended", upload.number)
-            return
-        clip.stop(upload.stop)
-
-    def close(self) -> None:
-        """End the clips handed out, e.g. on shutdown."""
-        running, self._running = self._running, {}
-        for clip in running.values():
-            clip.close()
-
-    def _prune(self) -> None:
-        for session_id in [s for s, clip in self._running.items() if clip.ended]:
-            del self._running[session_id]

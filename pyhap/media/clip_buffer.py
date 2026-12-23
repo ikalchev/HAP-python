@@ -5,23 +5,18 @@ experimental and may change.
 
 A camera that uploads its clips itself still sends each recording to a home
 hub over the HomeKit Data Stream. The hub analyses the fragments and answers
-with verdicts and upload commands that name fragments by time: a clip starts
-at one time and stops at another. The commands come late, a start names a
-fragment the hub got seconds ago and a stop can arrive after the recording
-has ended. So the camera has to keep what it sent.
+with upload commands that name fragments by time: a clip starts at one time
+and stops at another. The commands come late, a start names a fragment the
+hub got seconds ago and a stop can arrive after the recording has ended. So
+the camera has to keep what it sent.
 
 A :class:`ClipBuffer` holds the initialization segment and the last fragments
-of the recording that runs or ran last. :meth:`ClipBuffer.clip` gives a
-:class:`Clip`, an asynchronous iterator over the whole fragments from a start
-time on, until :meth:`Clip.stop` says where the clip ends::
+of the recording that runs or ran last. The recorder fills it, the camera
+cuts the clips the hub commands out of it::
 
     clips = ClipBuffer()
     clips.begin(init)                    # a recording begins
     clips.add(start, duration, data)     # each of its fragments
-    clip = clips.clip(upload.start)      # the hub started a clip
-    async for fragment in clip:          # clip.init, then whole fragments
-        ...
-    clip.stop(upload.stop)               # the hub stopped it
     clips.end()                          # the recording ended
 
 This is logic only, it does no I/O.
@@ -47,9 +42,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 __all__ = [
-    "Clip",
     "ClipBuffer",
-    "ClipEnd",
     "ClipFragment",
 ]
 
@@ -82,7 +75,7 @@ class ClipEnd(StrEnum):
     OTHER_RECORDING = "its recording is gone"
     #: The recording ran on but delivered no fragment in time.
     TIMEOUT = "no fragment in time"
-    #: It held more unread fragments than it may, or nobody read it.
+    #: It held more unread fragments than it may.
     BEHIND = "the reader fell behind"
     #: The clip, its iteration or the buffer was closed.
     CLOSED = "closed"
@@ -96,15 +89,12 @@ class ClipFragment:
     :ivar start: The 64-bit NTP timestamp it begins at.
     :ivar duration: The length of its video in seconds.
     :ivar data: The fragment as the hub got it.
-    :ivar activity: The hub's verdict on it, the value of its Buffer
-        Activity Command, ``None`` until the hub gave one.
     """
 
     index: int
     start: int
     duration: float
     data: bytes
-    activity: int | None = None
 
     @property
     def end(self) -> int:
@@ -145,11 +135,10 @@ class Clip:
     for it, then ends with the fragment it held back. A clip that is not
     read to its end is ended with :meth:`close`.
 
-    A clip keeps the fragments it has not delivered. A clip nobody reads
-    ends as one whose reader fell behind: when it holds more than the
-    buffer's ``max_bytes`` on top of the fragments it was cut with, or the
-    buffer's ``fragment_timeout`` after no more fragments come to it. That
-    bounds one clip, see :class:`ClipBuffer` for all of them.
+    A clip keeps the fragments it has not delivered. One that holds more
+    than the buffer's ``max_bytes`` on top of the fragments it was cut with
+    ends, its reader fell behind. That bounds one clip, see
+    :class:`ClipBuffer` for all of them.
 
     :ivar start: The 64-bit NTP timestamp the clip starts at, ``None`` to
         start with the newest fragment.
@@ -172,7 +161,6 @@ class Clip:
         self._input_closed = False
         self._reason: ClipEnd | None = None
         self._iterating = False
-        self._unread: asyncio.TimerHandle | None = None
         # The newest fragment delivered while no stop was known, unless it
         # is the clip's first.
         self._passed: ClipFragment | None = None
@@ -260,7 +248,6 @@ class Clip:
         if self._iterating:
             raise RuntimeError("A clip is iterated once")
         self._iterating = True
-        self._cancel_unread()
         return self._fragments()
 
     # --- Input, from the buffer ------------------------------------------------
@@ -284,7 +271,7 @@ class Clip:
         else:
             self._pending_bytes += len(fragment.data)
             if self._pending_bytes > self._buffer.max_bytes:
-                # Nobody reads the clip, do not keep its recording for ever.
+                # Do not keep the recording for a reader that hangs.
                 self._finish(ClipEnd.BEHIND)
                 self._ready.set()
                 return
@@ -296,30 +283,6 @@ class Clip:
             return
         self._input_closed = True
         self._put(_End(reason))
-        if not self._iterating:
-            self._await_reader()
-
-    def _await_reader(self) -> None:
-        """Give a reader the fragment timeout to come, then drop the clip."""
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            # No loop, no reader: there is nothing to wait for.
-            return
-        self._unread = loop.call_later(self._buffer.fragment_timeout, self._abandon)
-
-    def _abandon(self) -> None:
-        self._unread = None
-        logger.warning(
-            "Dropping a clip nobody read for %.1f s after its last fragment",
-            self._buffer.fragment_timeout,
-        )
-        self.close(ClipEnd.BEHIND)
-
-    def _cancel_unread(self) -> None:
-        unread, self._unread = self._unread, None
-        if unread is not None:
-            unread.cancel()
 
     def _put(self, item: ClipFragment | _Wake | _End) -> None:
         self._queue.append(item)
@@ -362,7 +325,6 @@ class Clip:
         if self._reason is None:
             self._reason = reason
             self._input_closed = True
-            self._cancel_unread()
             self._drop_pending()
             self._buffer._forget(self)
 
@@ -448,18 +410,14 @@ class ClipBuffer:
     The limits bound the buffer and each clip, not the clips together. A
     clip holds the fragments its reader has not taken: those it was cut
     with and at most ``max_bytes`` more. Every clip that is still read adds
-    to that, also the clips of recordings that have ended. Whoever takes
-    the clips, e.g. the ``on_clip`` of a
-    :class:`~pyhap.media.clip_recording.ClipBufferDelegate`, owns the
-    total: it reads each clip or closes it, and decides how many it reads
-    at once.
+    to that, also the clips of recordings that have ended. The camera takes
+    the clips: it uploads eight at most at once.
 
     :ivar max_seconds: Seconds of a recording the buffer keeps.
     :ivar max_bytes: Bytes of a recording the buffer keeps. Also what a clip
-        nobody reads may hold, on top of the fragments it was cut with,
-        before it ends.
-    :ivar fragment_timeout: Seconds a clip waits for the next fragment, and
-        for a reader once no more fragments come.
+        may hold unread, on top of the fragments it was cut with, before it
+        ends.
+    :ivar fragment_timeout: Seconds a clip waits for the next fragment.
     :ivar stop_grace: Seconds a clip waits for its stop once its recording
         has ended, before it delivers the fragment it holds. 0 to not wait.
     :ivar tolerance: Seconds a time may be off a fragment's edge and still
@@ -585,22 +543,6 @@ class ClipBuffer:
         self._recording = False
         self.expire()
 
-    def judge(self, start: int, activity: int) -> ClipFragment | None:
-        """Note the hub's verdict on the fragment that holds ``start``.
-
-        A verdict does not change what a clip holds, the upload commands do
-        that. It is kept on the fragment for whoever wants to know.
-
-        :param start: The 64-bit NTP timestamp of the hub's Buffer Activity
-            Command.
-        :param activity: Its activity value.
-        :return: The fragment, ``None`` if the buffer does not hold it.
-        """
-        fragment = self._holding(start)
-        if fragment is not None:
-            fragment.activity = int(activity)
-        return fragment
-
     def clip(self, start: int | None) -> Clip:
         """A clip of the newest recording from the fragment that holds ``start``.
 
@@ -651,19 +593,6 @@ class ClipBuffer:
             early,
         )
         return True
-
-    def _holding(self, time: int) -> ClipFragment | None:
-        """The fragment a time falls into, an edge counting for the later one."""
-        before: int | None = None
-        for fragment in self._fragments:
-            edge = _edge(fragment, self.tolerance)
-            # Both sides of a boundary use the edge of its earlier fragment,
-            # so no time falls between a long fragment and a short one.
-            first = fragment.start - (edge if before is None else before)
-            if first <= time < fragment.end - edge:
-                return fragment
-            before = edge
-        return None
 
     def _trim(self) -> None:
         while len(self._fragments) > 1 and (

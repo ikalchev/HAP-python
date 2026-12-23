@@ -1,7 +1,4 @@
-"""Clip upload provisioning of a HomeKit Secure Video 17.99 camera.
-
-Developer Preview: HomeKit Secure Video 17.99 is a preview, so this API is
-experimental and may change.
+"""The clip upload services of a HomeKit Secure Video 17.99 camera (internal).
 
 A camera that uploads its own clips has three more services. A home hub
 provisions the camera through them and then tells it what to upload:
@@ -16,9 +13,8 @@ provisions the camera through them and then tells it what to upload:
   Command) and when a clip starts and stops (Buffer Upload Command).
 
 A :class:`BufferController` adds the three services to a camera, keeps what
-the hub provisioned in the accessory's stored state and hands the verdicts
-and upload commands to a :class:`BufferDelegate`. Uploading is the
-delegate's job, with the :class:`UploadCredentials` each upload comes with.
+the hub provisioned in the accessory's stored state and has a
+:class:`~pyhap.media._clip_upload.uploader.ClipUploader` upload the clips.
 
 The field layouts are what home hubs on tvOS 27 were seen to write and to
 accept. What a hub does with them follows the HAP-NodeJS write-up of the
@@ -34,7 +30,7 @@ import datetime as dt
 from enum import IntEnum
 import logging
 import time
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any
 import urllib.parse
 
 from cryptography import x509
@@ -45,7 +41,6 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from cryptography.x509.oid import NameOID
 
 from pyhap import hksv3
-from pyhap.camera_stream import DEFAULT_HOOK_TIMEOUT, check_hook_timeout
 from pyhap.characteristic import ADMIN_ONLY_WRITE, PROP_ADMIN_ONLY_ACCESS
 from pyhap.const import HAP_SERVER_STATUS
 from pyhap.context import CharReadContext, CharWriteContext
@@ -53,21 +48,14 @@ from pyhap.delegates import CharacteristicDelegate
 from pyhap.errors import HapStatusError
 from pyhap.util import base64_to_bytes, to_base64_str
 
+from .uploader import ClipUploader
+
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Iterable
+    from collections.abc import Callable, Iterable
 
     from pyhap.camera import Camera
     from pyhap.characteristic import Characteristic
-
-__all__ = [
-    "BufferActivity",
-    "BufferActivityType",
-    "BufferController",
-    "BufferDelegate",
-    "BufferStopAction",
-    "BufferUpload",
-    "UploadCredentials",
-]
+    from pyhap.media.clip_buffer import ClipBuffer
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +88,8 @@ _MAX_SESSION_NUMBER = (1 << 48) - 1
 _MAX_EVENT_SEQUENCE = (1 << 63) - 1
 # Characters a common name may have (X.520).
 _MAX_COMMON_NAME = 64
+# The error code of a failed session. No hub was seen to read it.
+_UPLOAD_ERROR = 1
 # Bytes of the nonce of a certificate request write, as hubs send it. The
 # camera signs it with its client key, so nothing longer is taken: a longer
 # value could be a message of another protocol that key is used in.
@@ -109,26 +99,12 @@ _RENEWAL_CHECK_INTERVAL = 6 * 3600.0
 _UINT64_MAX = (1 << 64) - 1
 
 
-class BufferActivityType(IntEnum):
-    """A hub's verdict on one fragment of a recording."""
-
-    SHOULD_RECORD = 1
-    SHOULD_NOT_RECORD = 2
-
-
 class _BufferUploadCommandType(IntEnum):
     """What a Buffer Upload Command does with a clip."""
 
     START = 1
     START_AND_STOP = 2
     STOP = 3
-
-
-class BufferStopAction(IntEnum):
-    """The stop action a Buffer Upload Command names for a clip."""
-
-    PAUSE = 1
-    FINALIZE = 2
 
 
 class _BufferEventCommandType(IntEnum):
@@ -171,16 +147,6 @@ def _to_int(data: bytes) -> int:
 
 def _optional_int(fields: dict[int, list[bytes]], tag: int) -> int | None:
     return _to_int(fields[tag][0]) if tag in fields else None
-
-
-def _to_enum(enum_type: type[IntEnum], value: int | None) -> Any:
-    # Values a newer hub may send are kept as plain ints.
-    if value is None:
-        return None
-    try:
-        return enum_type(value)
-    except ValueError:
-        return value
 
 
 def _uint64(value: int) -> bytes:
@@ -322,33 +288,11 @@ def _https_url(data: bytes) -> str:
     raise ValueError("Publishing point is no HTTPS address") from None
 
 
-@dataclass(frozen=True)
-class BufferActivity:
-    """A Buffer Activity Command: the hub's verdict on one fragment.
-
-    ``start`` is the 64-bit NTP timestamp the fragment begins at, counted
-    from the time the recording's first fragment states: seconds since 1900
-    in the upper 32 bits, the fraction in the lower. ``duration`` is the
-    fragment's, in milliseconds.
-    """
-
-    start: int
-    duration: int
-    activity: BufferActivityType | int
-
-    @property
-    def should_record(self) -> bool:
-        """Whether the hub wants the fragment kept."""
-        return self.activity == BufferActivityType.SHOULD_RECORD
-
-    @classmethod
-    def _decode(cls, data: bytes) -> BufferActivity:
-        fields = _fields(data)
-        return cls(
-            _to_int(_required(fields, 1)),
-            _to_int(_required(fields, 2)),
-            _to_enum(BufferActivityType, _to_int(_required(fields, 3))),
-        )
+def _decode_activity(data: bytes) -> tuple[int, int, int]:
+    """The start, the milliseconds and the verdict of a Buffer Activity Command."""
+    fields = _fields(data)
+    start, duration, activity = (_to_int(_required(fields, tag)) for tag in (1, 2, 3))
+    return start, duration, activity
 
 
 @dataclass(frozen=True)
@@ -356,14 +300,15 @@ class _BufferUploadCommand:
     """A Buffer Upload Command of the hub.
 
     ``session_id`` is the hub's name for the clip. ``start`` and ``stop``
-    are 64-bit NTP timestamps like those of :class:`BufferActivity`.
+    are 64-bit NTP timestamps on the clock of the recording: seconds since
+    1900 in the upper 32 bits, the fraction in the lower. The stop action,
+    pause or finalize, changes nothing here and is not read.
     """
 
     session_id: bytes
-    command: _BufferUploadCommandType | int
+    command: int
     start: int | None = None
     stop: int | None = None
-    stop_action: BufferStopAction | int | None = None
 
     @classmethod
     def decode(cls, data: bytes) -> _BufferUploadCommand:
@@ -373,10 +318,9 @@ class _BufferUploadCommand:
             raise ValueError("Empty session ID")
         return cls(
             session_id,
-            _to_enum(_BufferUploadCommandType, _to_int(_required(fields, 2))),
+            _to_int(_required(fields, 2)),
             _optional_int(fields, 3),
             _optional_int(fields, 4),
-            _to_enum(BufferStopAction, _optional_int(fields, 5)),
         )
 
 
@@ -389,7 +333,7 @@ def _encode_clip_id(clip_id: int) -> bytes:
 class _BufferEventCommand:
     """A Buffer Event Command: query the event queue or acknowledge events."""
 
-    command: _BufferEventCommandType | int
+    command: int
     sequence_number: int | None = None
     limit: int | None = None
 
@@ -397,7 +341,7 @@ class _BufferEventCommand:
     def decode(cls, data: bytes) -> _BufferEventCommand:
         fields = _fields(data)
         return cls(
-            _to_enum(_BufferEventCommandType, _to_int(_required(fields, 1))),
+            _to_int(_required(fields, 1)),
             _optional_int(fields, 2),
             _optional_int(fields, 3),
         )
@@ -533,11 +477,10 @@ class BufferUpload:
 
     ``session_id`` is the hub's name for the clip, ``number`` the session
     number the camera uploads it under, which is also the Clip ID the hub
-    is answered. A session number is used once.
-    ``start`` and, once the hub stopped the clip, ``stop`` are 64-bit NTP
-    timestamps on the clock of the recording the hub pulled: the clip is
-    the run of whole fragments between them. ``credentials`` are the ones
-    held when the clip started.
+    is answered. ``start`` and, once the hub stopped the clip, ``stop`` are
+    64-bit NTP timestamps on the clock of the recording: the clip is the run
+    of whole fragments between them. ``credentials`` are the ones held when
+    the clip started.
 
     ``continues`` is set for a clip the camera began itself, see
     :meth:`BufferController.continue_upload`: the clip it carries on. Such a
@@ -549,49 +492,13 @@ class BufferUpload:
     start: int | None
     credentials: UploadCredentials
     stop: int | None = None
-    stop_action: BufferStopAction | int | None = None
+    # A Stop can come without a time.
+    stopped: bool = False
     continues: BufferUpload | None = None
-    # A Stop can come without a time and without an action.
-    _stopped: bool = field(default=False, init=False, repr=False)
     # Its upload failed: a Start for its session begins another clip.
-    _failed: bool = field(default=False, init=False, repr=False)
+    failed: bool = field(default=False, repr=False)
     # The camera ended it itself and carried on: nothing is left to stop.
-    _cut: bool = field(default=False, init=False, repr=False)
-
-    @property
-    def stopped(self) -> bool:
-        """Whether the hub stopped the clip."""
-        return self._stopped
-
-
-class BufferDelegate(Protocol):
-    """Acts on a hub's verdicts and upload commands.
-
-    The hooks run in the event loop, each within the controller's
-    ``hook_timeout``. A hub writes its commands in the middle of a
-    recording, so a hook starts the work and returns.
-    """
-
-    async def handle_activity(self, activity: BufferActivity) -> None:
-        """The hub judged one fragment of the recording it pulls.
-
-        A failure is logged and does not fail the hub's write.
-        """
-
-    async def handle_upload_start(self, upload: BufferUpload) -> None:
-        """Start uploading a clip.
-
-        ``upload.stop`` is set already if the hub started and stopped the
-        clip in one command. A failure refuses the hub's command, its
-        session number is not used again.
-        """
-
-    async def handle_upload_stop(self, upload: BufferUpload) -> None:
-        """The hub stopped the clip: ``upload.stop`` says where it ends.
-
-        A command can arrive after the recording it is about has ended.
-        A failure is logged, the hub is answered the Clip ID regardless.
-        """
+    cut: bool = field(default=False, repr=False)
 
 
 class _CharDelegate(CharacteristicDelegate):
@@ -617,7 +524,7 @@ class _CharDelegate(CharacteristicDelegate):
         return char.value
 
     async def on_set(self, value: Any, context: CharWriteContext) -> Any:
-        return await self._controller._write(context.characteristic, value)
+        return self._controller._write(context.characteristic, value)
 
 
 class _PublishingPointDelegate(_CharDelegate):
@@ -711,43 +618,36 @@ class BufferController:
     provisions the camera gets its clips. Hubs were seen to write with an
     admin pairing.
 
-    ``delegate`` gets the hub's verdicts and upload commands. Without one,
-    and without a complete set of credentials, an upload command is
-    refused: a clip is never uploaded unsealed. ``common_name`` is the
-    subject of the certificate request, by default the UUID of the camera's
-    first sensor or the first 64 characters of its name.
+    Its :class:`~pyhap.media._clip_upload.uploader.ClipUploader` cuts the clips
+    out of ``clip_buffer`` and uploads them. Without a complete set of
+    credentials an upload command is refused: a clip is never uploaded
+    unsealed.
 
-    :raises ValueError: For a ``common_name`` that is empty or longer than
-        the 64 characters a certificate request takes.
+    :param camera: The camera, with its sensors set up.
+    :param clip_buffer: The fragments of the camera's recordings.
+    :param user_agent: Gives the ``User-Agent`` of the uploads.
+    :raises ImportError: The ``Recording`` extra is not installed.
     """
 
     def __init__(
         self,
         camera: Camera,
-        delegate: BufferDelegate | None = None,
-        *,
-        common_name: str | None = None,
-        hook_timeout: float = DEFAULT_HOOK_TIMEOUT,
+        clip_buffer: ClipBuffer,
+        user_agent: Callable[[], str],
     ) -> None:
-        check_hook_timeout(hook_timeout)
-        if camera._buffer is not None:
-            raise ValueError("The camera has a BufferController already")
         self.camera = camera
-        self.delegate = delegate
-        self._hook_timeout = hook_timeout
-        if common_name is None:
-            sensors = camera._sensors
-            common_name = (
-                str(sensors[0].sensor_uuid).upper()
-                if sensors
-                else str(camera.display_name)[:_MAX_COMMON_NAME]
-            )
-        self._common_name = str(common_name)
-        if not 0 < len(self._common_name) <= _MAX_COMMON_NAME:
-            # Here, not at every certificate request of a hub.
-            raise ValueError(
-                f"common_name must have 1 to {_MAX_COMMON_NAME} characters"
-            )
+        self.clip_buffer = clip_buffer
+        # A clip names its sensor, and the clips come from one channel.
+        sensor_id = camera._sensors[0].sensor_uuid if camera._sensors else None
+        self.uploader = ClipUploader(
+            self, clip_buffer, user_agent=user_agent, sensor_id=sensor_id
+        )
+        # The subject of the certificate request.
+        self._common_name = (
+            str(sensor_id).upper()
+            if sensor_id is not None
+            else str(camera.display_name)[:_MAX_COMMON_NAME] or "Camera"
+        )
         self._provisioned = _Provisioned()
         # The clip that answers for each Session ID of the hub, the newest
         # one where the camera cut a clip and carried on.
@@ -756,10 +656,6 @@ class BufferController:
         self._named: dict[bytes, BufferUpload] = {}
         # Clips the camera carried on by itself that no hub session joined.
         self._continued: list[BufferUpload] = []
-        # The outcome of each Start whose hook has not returned yet.
-        self._starting: dict[bytes, asyncio.Future[None]] = {}
-        # Stops at a cut of the camera that wait for the hub's next Start.
-        self._waiting: set[asyncio.Task[None]] = set()
         self._motion = False
         # The aid whose stored state is held, None while none is.
         self._loaded_aid: int | None = None
@@ -817,8 +713,7 @@ class BufferController:
             self._certificate_char,
         ):
             char.override_properties({PROP_ADMIN_ONLY_ACCESS: [ADMIN_ONLY_WRITE]})
-        camera._buffer = self
-        self._restore()
+        self.restore()
 
     # --- State ---------------------------------------------------------------
 
@@ -860,20 +755,7 @@ class BufferController:
             held.publishing_point.server_authorities,
         )
 
-    @property
-    def key_number(self) -> int | None:
-        """The number of the Camera Key held, if any."""
-        self._sync()
-        key = self._provisioned.camera_key
-        return None if key is None else key.number
-
-    @property
-    def event_sequence_number(self) -> int:
-        """The sequence number of the newest event."""
-        self._sync()
-        return self._provisioned.event_sequence
-
-    def _restore(self) -> None:
+    def restore(self) -> None:
         """Load what the stored state holds, without notifying.
 
         The camera calls this when its driver loaded the state file.
@@ -910,11 +792,15 @@ class BufferController:
             self._adopt(aid)
         return aid
 
-    def _reset(self) -> None:
+    def reset(self) -> None:
         """Forget everything the hub provisioned, without notifying.
 
-        The camera calls this when its last pairing is removed.
+        The camera calls this when its last pairing is removed. The
+        credentials are void, so the clips on their way are dropped, and the
+        next home must not get the footage of this one.
         """
+        self.uploader.abort()
+        self.clip_buffer.close()
         # The next home's clips count on: the numbers are the camera's.
         self._provisioned = _Provisioned(next_session=self._provisioned.next_session)
         self._forget_uploads()
@@ -930,29 +816,27 @@ class BufferController:
         self._uploads.clear()
         self._named.clear()
         self._continued.clear()
-        self._starting.clear()
-        self._stop_waiting()
 
-    def _stop_waiting(self) -> None:
-        for task in self._waiting:
-            task.cancel()
+    def open(self) -> None:
+        """Take clips again after :meth:`close`. Does nothing while open."""
+        if self._closed:
+            self._closed = False
+            self.uploader.open()
+            self._check_status()
 
-    def _open(self) -> None:
-        """Check the certificate again. The camera calls this when it restarts."""
-        self._closed = False
-        self._check_status()
+    async def close(self) -> None:
+        """End the uploads and the checks of the certificate.
 
-    def _close(self) -> None:
-        """Stop checking the certificate. The camera calls this when it stops.
-
-        What still changes is saved until another camera with the same aid
-        has saved its state, then that one is left alone.
+        Nothing of them may outlive the camera: an application can have a
+        new one on the same state file by then, also while the uploads still
+        end. What changes meanwhile is saved until that camera has saved its
+        state, then that one is left alone.
         """
         self._closed = True
-        self._stop_waiting()
         if self._renewal_timer is not None:
             self._renewal_timer.cancel()
             self._renewal_timer = None
+        await self.uploader.close()
 
     def _check_status(self) -> None:
         """Raise or clear Needs Update, telling the hub if it changed.
@@ -1054,11 +938,10 @@ class BufferController:
             start,
             upload.credentials,
             stop=upload.stop,
-            stop_action=upload.stop_action,
+            stopped=upload.stopped,
             continues=upload,
         )
-        follow._stopped = upload._stopped
-        upload._cut = True
+        upload.cut = True
         for session_id, known in self._uploads.items():
             if known is upload:
                 self._uploads[session_id] = follow
@@ -1071,7 +954,7 @@ class BufferController:
     def _join(self, start: int | None) -> BufferUpload | None:
         """The clip the camera carried on that a Start at ``start`` is for."""
         for follow in reversed(self._continued):
-            if follow._stopped:
+            if follow.stopped:
                 continue
             # Only the Start of the hub's own cut. One for a later time is
             # another clip: joined, it would get what came since the cut.
@@ -1090,9 +973,10 @@ class BufferController:
                 return follow
         return None
 
-    def _ended(self, number: int) -> None:
-        """Session ``number`` is over: no Start joins it anymore."""
-        self._continued = [u for u in self._continued if u.number != number]
+    def _ended(self, upload: BufferUpload) -> None:
+        """``upload`` is over: no Start joins it anymore."""
+        if upload in self._continued:
+            self._continued.remove(upload)
 
     def _stored_aid(self) -> int | None:
         """The aid the camera's stored state is under, once it can be used.
@@ -1266,14 +1150,14 @@ class BufferController:
 
     # --- Writes --------------------------------------------------------------
 
-    async def _write(self, char: Characteristic, value: Any) -> Any:
+    def _write(self, char: Characteristic, value: Any) -> Any:
         """Answer a write of one of the services' characteristics."""
         if self._sync() is None:
             # Nothing is taken or answered ahead of the stored state.
             raise HapStatusError(HAP_SERVER_STATUS.RESOURCE_BUSY)
-        return await self._handlers[char](value)
+        return self._handlers[char](value)
 
-    async def _set_csr(self, value: Any) -> str:
+    def _set_csr(self, value: Any) -> str:
         """Answer the certificate request and the nonce's signature."""
         try:
             nonce = _decode_csr_request(_decode_value(value))
@@ -1290,7 +1174,7 @@ class BufferController:
             self._save()
         return to_base64_str(_encode_csr_response(request, signature))
 
-    async def _set_certificate(self, value: Any) -> None:
+    def _set_certificate(self, value: Any) -> None:
         """Keep the client certificate. An empty value clears it."""
         data = _decode_value(value)
         held = self._provisioned
@@ -1319,7 +1203,7 @@ class BufferController:
         self._save()
         self._check_status()
 
-    async def _set_camera_key(self, value: Any) -> None:
+    def _set_camera_key(self, value: Any) -> None:
         """Keep the Camera Key. An empty value clears it."""
         # Write only: the key must not stay in the characteristic.
         self._key_char.value = ""
@@ -1342,7 +1226,7 @@ class BufferController:
             self._save()
         self._check_status()
 
-    async def _set_publishing_point(self, value: Any) -> None:
+    def _set_publishing_point(self, value: Any) -> None:
         """Keep the publishing point. An empty value clears it."""
         # Read back through the delegate only.
         self._publishing_point_char.value = ""
@@ -1371,23 +1255,21 @@ class BufferController:
         self._save()
         self._check_status()
 
-    async def _set_activity(self, value: Any) -> None:
-        """Hand the hub's verdict to the delegate."""
+    def _set_activity(self, value: Any) -> None:
+        """Take the hub's verdict on a fragment.
+
+        It changes nothing: the upload commands say what a clip holds.
+        """
         # Write only, nothing reads the verdict back.
         self._activity_char.value = ""
         try:
-            activity = BufferActivity._decode(_decode_value(value))
+            start, _, activity = _decode_activity(_decode_value(value))
         except ValueError:
             logger.warning("Ignoring a malformed Buffer Activity Command write")
             raise _invalid() from None
-        if self.delegate is None:
-            return
-        try:
-            await self._hook(self.delegate.handle_activity(activity))
-        except Exception:
-            logger.warning("The buffer delegate failed a verdict", exc_info=True)
+        logger.debug("Verdict on the fragment at %d: %d", start, activity)
 
-    async def _set_upload(self, value: Any) -> str:
+    def _set_upload(self, value: Any) -> str:
         """Start or stop a clip and answer its Clip ID."""
         try:
             command = _BufferUploadCommand.decode(_decode_value(value))
@@ -1395,83 +1277,51 @@ class BufferController:
             logger.warning("Ignoring a malformed Buffer Upload Command write")
             raise _invalid() from None
         if command.command == _BufferUploadCommandType.STOP:
-            return to_base64_str(_encode_clip_id(await self._stop_upload(command)))
+            return to_base64_str(_encode_clip_id(self._stop_upload(command)))
         if command.command not in (
             _BufferUploadCommandType.START,
             _BufferUploadCommandType.START_AND_STOP,
         ):
             logger.warning("Ignoring an unknown Buffer Upload Command")
             raise _invalid()
-        known = self._uploads.get(command.session_id)
-        if known is not None and not known._failed:
-            # A repeated Start is the clip that runs already. One that comes
-            # while the first is being started is answered like the first.
-            if (starting := self._starting.get(command.session_id)) is not None:
-                await asyncio.shield(starting)
-            number = known.number
-            if command.command == _BufferUploadCommandType.START_AND_STOP:
-                number = await self._stop_upload(command)
-            return to_base64_str(_encode_clip_id(number))
-        if (joined := self._join(command.start)) is not None:
-            # The hub's own cut of a clip the camera has cut already.
-            self._uploads[command.session_id] = joined
-            self._named[command.session_id] = joined
-            self._trim_uploads()
-            if command.command == _BufferUploadCommandType.START_AND_STOP:
-                await self._stop(joined, command)
-            return to_base64_str(_encode_clip_id(joined.number))
-        credentials = self.credentials
-        if self.delegate is None or credentials is None:
-            if credentials is None:
-                logger.warning(
-                    "Refusing an upload command, the camera is not provisioned"
-                )
-            raise HapStatusError(HAP_SERVER_STATUS.RESOURCE_DOES_NOT_EXIST)
-        number = self.next_session_number()
-        upload = BufferUpload(command.session_id, number, command.start, credentials)
+        upload = self._uploads.get(command.session_id)
+        # A repeated Start is the clip that runs already.
+        if upload is None or upload.failed:
+            # The hub's own cut of a clip the camera has cut already, or a
+            # clip of its own.
+            upload = self._join(command.start) or self._start_upload(command)
+            self._uploads[command.session_id] = upload
+            self._named[command.session_id] = upload
+            for session_id in list(self._uploads)[:-_MAX_UPLOAD_SESSIONS]:
+                del self._uploads[session_id]
+                self._named.pop(session_id, None)
+        number = upload.number
         if command.command == _BufferUploadCommandType.START_AND_STOP:
-            upload.stop = command.stop
-            upload.stop_action = command.stop_action
-            upload._stopped = True
-        # Known before the hook runs, a repeated Start must not start it twice.
-        self._uploads[command.session_id] = upload
-        self._named[command.session_id] = upload
-        started: asyncio.Future[None] = self.camera.driver.loop.create_future()
-        self._starting[command.session_id] = started
-        refusal = HapStatusError(HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE)
-        try:
-            await self._hook(self.delegate.handle_upload_start(upload))
-            started.set_result(None)
-        except HapStatusError as err:
-            refusal = err
-            raise
-        except Exception:
-            logger.warning("The buffer delegate failed an upload", exc_info=True)
-            raise refusal from None
-        finally:
-            # Also for a write that is cancelled while the hook runs: a
-            # clip that did not start must not answer the hub's next Start.
-            if self._starting.get(command.session_id) is started:
-                del self._starting[command.session_id]
-            if not started.done():
-                if self._named.get(command.session_id) is upload:
-                    del self._uploads[command.session_id]
-                    del self._named[command.session_id]
-                started.set_exception(refusal)
-                # Nobody may be waiting for it.
-                started.exception()
-        self._trim_uploads()
+            number = self._stop_upload(command)
         return to_base64_str(_encode_clip_id(number))
 
-    def _trim_uploads(self) -> None:
-        for session_id in list(self._uploads)[:-_MAX_UPLOAD_SESSIONS]:
-            del self._uploads[session_id]
-            self._named.pop(session_id, None)
+    def _start_upload(self, command: _BufferUploadCommand) -> BufferUpload:
+        """Begin a clip of its own for a Start."""
+        credentials = self.credentials
+        if credentials is None:
+            logger.warning("Refusing an upload command, the camera is not provisioned")
+            raise HapStatusError(HAP_SERVER_STATUS.RESOURCE_DOES_NOT_EXIST)
+        upload = BufferUpload(
+            command.session_id, self.next_session_number(), command.start, credentials
+        )
+        try:
+            self.uploader.start(upload)
+        except RuntimeError as err:
+            logger.warning("Refusing an upload command: %s", err)
+            raise HapStatusError(
+                HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE
+            ) from None
+        return upload
 
-    async def _stop_upload(self, command: _BufferUploadCommand) -> int:
+    def _stop_upload(self, command: _BufferUploadCommand) -> int:
         """Stop a clip and return its Clip ID, 0 for a clip not known."""
         upload = self._uploads.get(command.session_id)
-        if upload is None or self.delegate is None:
+        if upload is None:
             return 0
         if command.stop is not None:
             # Where the camera cut the clip, the Stop is for the part its
@@ -1493,50 +1343,38 @@ class BufferController:
                     newest.start is not None
                     and command.stop < newest.start - _CUT_TOLERANCE
                 ):
-                    await self._stop(newest, command)
+                    self._stop(newest, command)
                 else:
-                    waiting = self.camera.driver.loop.create_task(
-                        self._stop_unless_joined(command)
+                    self.camera.driver.loop.call_later(
+                        _JOIN_TIMEOUT, self._stop_unless_joined, command
                     )
-                    self._waiting.add(waiting)
-                    waiting.add_done_callback(self._waiting.discard)
                 return upload.number
-        await self._stop(upload, command)
+        self._stop(upload, command)
         return upload.number
 
-    async def _stop_unless_joined(self, command: _BufferUploadCommand) -> None:
+    def _stop_unless_joined(self, command: _BufferUploadCommand) -> None:
         """Stop the clip the camera carried on if the hub has let go of it.
 
         A Stop at the camera's cut is the hub's own cut if its Start follows.
         Without one the recording's event ended just there, and nothing else
         would stop the clip before the recording ends.
         """
-        await asyncio.sleep(_JOIN_TIMEOUT)
         upload = self._uploads.get(command.session_id)
         if upload is not None and upload in self._continued:
-            await self._stop(upload, command)
+            self._stop(upload, command)
 
-    async def _stop(self, upload: BufferUpload, command: _BufferUploadCommand) -> None:
+    def _stop(self, upload: BufferUpload, command: _BufferUploadCommand) -> None:
         """Stop ``upload`` as ``command`` says. A repeated Stop changes nothing."""
-        if upload._stopped or upload._cut or self.delegate is None:
+        if upload.stopped or upload.cut:
             return
         upload.stop = command.stop
-        upload.stop_action = command.stop_action
-        upload._stopped = True
-        if upload in self._continued:
-            self._continued.remove(upload)
-        try:
-            await self._hook(self.delegate.handle_upload_stop(upload))
-        except Exception:
-            logger.warning("The buffer delegate failed a stop", exc_info=True)
-
-    async def _hook(self, hook: Awaitable[None]) -> None:
-        async with asyncio.timeout(self._hook_timeout):
-            await hook
+        upload.stopped = True
+        self._ended(upload)
+        self.uploader.stop(upload)
 
     # --- Events --------------------------------------------------------------
 
-    def _motion_changed(self, active: bool) -> None:
+    def motion_changed(self, active: bool) -> None:
         """Queue a motion event if the motion state changed.
 
         The camera calls this with what Motion Detected reads. A motion
@@ -1556,7 +1394,7 @@ class BufferController:
             in_loop = not loop.is_running()
         if not in_loop:
             try:
-                loop.call_soon_threadsafe(self._motion_changed, active)
+                loop.call_soon_threadsafe(self.motion_changed, active)
             except RuntimeError:
                 logger.debug("Dropping a motion event, the loop is closed")
             return
@@ -1565,31 +1403,25 @@ class BufferController:
             self._motion = active
             self._push_event(_BufferEventType.MOTION, active=active)
 
-    def session_started(self, number: int) -> None:
-        """Queue the event that the upload of session ``number`` started."""
-        self._push_event(_BufferEventType.SESSION_START, session=number)
+    def session_started(self, upload: BufferUpload) -> None:
+        """Queue the event that the session of ``upload`` started."""
+        self._push_event(_BufferEventType.SESSION_START, session=upload.number)
 
-    def session_stopped(self, number: int) -> None:
-        """Queue the event that the upload of session ``number`` is complete."""
-        self._ended(number)
-        self._push_event(_BufferEventType.SESSION_STOP, session=number)
+    def session_stopped(self, upload: BufferUpload) -> None:
+        """Queue the event that the session of ``upload`` is complete."""
+        self._ended(upload)
+        self._push_event(_BufferEventType.SESSION_STOP, session=upload.number)
 
-    def session_failed(self, number: int, error: int) -> None:
-        """Queue the event that session ``number`` failed with ``error``.
+    def session_failed(self, upload: BufferUpload) -> None:
+        """Queue the event that the session of ``upload`` failed.
 
         The hub's clip is over then: a repeated Start begins another one.
-
-        :param error: The code of the event, one byte. The camera's own
-            uploads give 1, no hub was seen to read it.
-        :raises ValueError: ``error`` does not fit one byte.
         """
-        if not 0 <= error <= 255:
-            raise ValueError("The error code must fit one byte")
-        self._ended(number)
-        for upload in self._uploads.values():
-            if upload.number == number:
-                upload._failed = True
-        self._push_event(_BufferEventType.SESSION_ERROR, session=number, error=error)
+        self._ended(upload)
+        upload.failed = True
+        self._push_event(
+            _BufferEventType.SESSION_ERROR, session=upload.number, error=_UPLOAD_ERROR
+        )
 
     def _push_event(
         self,
@@ -1612,7 +1444,7 @@ class BufferController:
         self._save(write=kind != _BufferEventType.MOTION)
         self._sequence_char.set_value(held.event_sequence & 0xFFFFFFFF)
 
-    async def _set_event_command(self, value: Any) -> str:
+    def _set_event_command(self, value: Any) -> str:
         """Answer the queued events, or drop the acknowledged ones."""
         try:
             command = _BufferEventCommand.decode(_decode_value(value))

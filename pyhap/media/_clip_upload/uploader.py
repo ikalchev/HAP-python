@@ -1,16 +1,4 @@
-"""Upload of the clips a home hub tells a camera to keep.
-
-A camera with the Camera Buffer Management service sends each recording to
-a home hub, and the hub answers with the clips to upload, see
-:mod:`pyhap.camera_buffer`. :class:`ClipUploader` uploads them: it takes
-each clip :class:`~pyhap.media.clip_recording.ClipBufferDelegate` hands out,
-packages its fragments, seals them under the Camera Key and sends them to
-the publishing point, while the hub still pulls the recording. A camera with
-``"upload": True`` in its ``recording`` option builds one, see
-:attr:`Camera.clip_uploader <pyhap.camera.Camera.clip_uploader>`.
-
-Developer Preview: HomeKit Secure Video 17.99 is a preview, so this uploader
-is experimental and may change.
+"""The uploads of a camera's clips (internal).
 
 A clip goes out as one session: the multivariant playlist, the opening
 media playlist and the sealed initialization segment as soon as its first
@@ -31,15 +19,12 @@ has not started by then is reported as failed.
 A session holds at most five minutes. The uploader ends a clip where its
 next fragment would end later than that after the clip's start and carries
 the recording on at once in a new clip, under a new session number it takes
-from the controller, see
-:meth:`~pyhap.camera_buffer.BufferController.continue_upload`.
+from the controller, see :meth:`.BufferController.continue_upload`.
 
 Observed with home hubs on tvOS 27: clips sent this way, of fragments about
 5 s long, appear in the Home app. The order of the objects, the longest clip
 and a target duration above the length of the fragments follow the
 HAP-NodeJS write-up of the protocol (``guides/HKSV3Protocol.md``).
-
-Needs the ``Recording`` extra (``httpx`` with HTTP/2).
 """
 
 from __future__ import annotations
@@ -53,21 +38,17 @@ import logging
 import math
 from typing import TYPE_CHECKING, Protocol
 
-from . import _cmaf as cmaf, _ingest as ingest
-from .clip_buffer import _NTP_SECOND, ClipEnd
+from pyhap.media import _cmaf as cmaf, _ingest as ingest
+from pyhap.media.clip_buffer import _NTP_SECOND, ClipEnd
 
 if TYPE_CHECKING:
     import uuid
 
-    from pyhap.camera_buffer import BufferController, BufferUpload, UploadCredentials
+    from pyhap.media.clip_buffer import Clip, ClipBuffer, ClipFragment
 
-    from .clip_buffer import Clip, ClipFragment
+    from .controller import BufferController, BufferUpload, UploadCredentials
 
 logger = logging.getLogger(__name__)
-
-__all__ = [
-    "ClipUploader",
-]
 
 # The longest clip, in seconds. A hub cuts a recording into clips of this
 # length too.
@@ -85,9 +66,6 @@ _TARGET_DURATION = 15
 _PEAK_HEADROOM = 1.2
 # The folder of a clip's one rendition, picture and sound together.
 _RENDITION = "video"
-# The error code of the session error event for an upload that failed. No
-# hub was seen to read the event.
-_UPLOAD_ERROR = 1
 # Seconds a clip gets to send its closing playlist when the uploader closes.
 # The object that was on its way took its connection along, so this covers
 # connecting anew.
@@ -164,16 +142,9 @@ class _Run:
 class ClipUploader:
     """Uploads the clips of a camera as the hub commands them.
 
-    A camera with ``upload`` builds it, closes it with the recording
-    transport, which gets a new one if it starts again, and drops its clips
-    once the last pairing is gone.
-
-    :meth:`upload` takes a clip and returns at once, the upload runs in a
-    task of its own: it is the ``on_clip`` of a
-    :class:`~pyhap.media.clip_recording.ClipBufferDelegate`.
-    The uploader tells ``controller`` when a session started, is complete
-    or failed, and takes the session number of a clip it had to cut from
-    it.
+    Each upload runs in a task of its own. The uploader tells ``controller``
+    when a session started, is complete or failed, and takes the upload that
+    carries on a clip it had to cut from it.
 
     Each clip has a connection of its own, also where the uploader cuts it:
     clips that overlap do not wait for each other's fragments. It is closed
@@ -186,8 +157,9 @@ class ClipUploader:
     reported as failed.
 
     :param controller: The camera's buffer controller.
-    :param user_agent: The ``User-Agent`` of the uploads, or a function
-        returning it, asked for each clip. A publishing point takes the form
+    :param clip_buffer: The fragments of the camera's recordings.
+    :param user_agent: Gives the ``User-Agent`` of the uploads, asked for
+        each clip. A publishing point takes the form
         ``HKSV/3.0 <software> (<vendor>; <model>; <firmware>)`` only.
     :param sensor_id: The sensor the clips come from, stated in their
         multivariant playlist. ``None`` leaves it out.
@@ -195,22 +167,21 @@ class ClipUploader:
     :param timeout: Seconds one attempt to send an object may take, on top
         of the time its body takes at 1 Mbit/s.
     :raises ImportError: The ``Recording`` extra is not installed.
-    :raises ValueError: ``max_clip_seconds`` is not positive.
     """
 
     def __init__(
         self,
         controller: BufferController,
+        clip_buffer: ClipBuffer,
         *,
-        user_agent: str | Callable[[], str],
+        user_agent: Callable[[], str],
         sensor_id: uuid.UUID | None = None,
         max_clip_seconds: float = _MAX_CLIP_SECONDS,
         timeout: float = ingest.DEFAULT_TIMEOUT,
     ) -> None:
-        if max_clip_seconds <= 0:
-            raise ValueError("A clip needs a length")
         ingest.require_http2()
         self.controller = controller
+        self.clip_buffer = clip_buffer
         self.sensor_id = sensor_id
         self.max_clip_seconds = max_clip_seconds
         self._user_agent = user_agent
@@ -227,13 +198,9 @@ class ClipUploader:
         """The number of clips being uploaded."""
         return len(self._runs)
 
-    def upload(self, upload: BufferUpload, clip: Clip) -> None:
-        """Start uploading ``clip``. Must be called in the event loop.
+    def start(self, upload: BufferUpload) -> None:
+        """Cut the clip of ``upload`` out of the recording and upload it.
 
-        :param upload: The hub's command, with the session number and the
-            credentials of the clip.
-        :param clip: The clip. The uploader reads it to its end and closes
-            it.
         :raises RuntimeError: The uploader is closed, or it uploads
             eight clips already.
         """
@@ -241,17 +208,28 @@ class ClipUploader:
             raise RuntimeError("The clip uploader is closed")
         if len(self._runs) >= _MAX_UPLOADS:
             raise RuntimeError("The clip uploader takes no more clips at once")
-        run = _Run(upload, clip)
-        task = asyncio.get_running_loop().create_task(self._upload(run, clip))
+        run = _Run(upload, self.clip_buffer.clip(upload.start))
+        task = asyncio.get_running_loop().create_task(self._upload(run, run.clip))
         self._runs[task] = run
         task.add_done_callback(self._done)
+
+    def stop(self, upload: BufferUpload) -> None:
+        """Tell the clip of ``upload`` where it ends."""
+        for run in self._runs.values():
+            if run.upload is upload:
+                run.clip.stop(upload.stop)
+                return
+        logger.debug("Stop for clip %d, which has ended", upload.number)
+
+    def open(self) -> None:
+        """Take clips again after :meth:`close`."""
+        self._closed = False
 
     def abort(self) -> None:
         """Drop the clips being uploaded without a word to the controller.
 
-        For a camera that lost its last pairing: the credentials are void
-        and the controller has forgotten its sessions. The uploader stays
-        usable.
+        For a camera that lost its last pairing: the controller has forgotten
+        its sessions. The uploader stays usable.
         """
         for task, run in self._runs.items():
             if run.cancelled == _DROPPED:
@@ -268,11 +246,11 @@ class ClipUploader:
         point holds: its closing playlist is sent, for at most 15 seconds,
         and the session is complete. If it holds no fragment or the playlist
         is not taken, the session is reported as failed, and so is a clip
-        whose session had not started. The uploader takes no clip afterwards.
+        whose session had not started. It takes no clip until :meth:`open`.
 
         A call while the uploader closes waits for that to end.
         """
-        if self._shutdown is None:
+        if not self._closed or self._shutdown is None:
             self._closed = True
             runs = dict(self._runs)
             for task, run in runs.items():
@@ -298,7 +276,7 @@ class ClipUploader:
                 # The hub has the number of a session that never started, or
                 # of a clip whose task never ran.
                 run.settled = True
-                self._report_failed(run.upload.number)
+                self._report_failed(run.upload)
 
     def _done(self, task: asyncio.Task[None]) -> None:
         self._runs.pop(task, None)
@@ -312,10 +290,7 @@ class ClipUploader:
         credentials = run.upload.credentials
         sink: _ClipSink | None = None
         try:
-            agent = self._user_agent
-            sink = self._connect(
-                credentials, agent if isinstance(agent, str) else agent()
-            )
+            sink = self._connect(credentials, self._user_agent())
             key = cmaf.content_key(credentials.camera_key, credentials.key_number)
             async with contextlib.aclosing(aiter(clip)) as fragments:
                 await self._sessions(run, clip, fragments, sink, key)
@@ -325,7 +300,7 @@ class ClipUploader:
                     "Clip %d has no fragment: %s", run.upload.number, clip.reason
                 )
                 run.settled = True
-                self._report_failed(run.upload.number)
+                self._report_failed(run.upload)
         except asyncio.CancelledError:
             if run.cancelled == _CLOSING and sink is not None:
                 await self._end_early(sink, run)
@@ -376,7 +351,7 @@ class ClipUploader:
                     fragment.start,
                     max(_TARGET_DURATION, math.ceil(fragment.duration)),
                 )
-                await self._open(sink, run.session, init, clip.init, fragment)
+                await self._open(sink, run, run.session, init, clip.init, fragment)
             session = run.session
             await self._put(
                 sink,
@@ -398,6 +373,7 @@ class ClipUploader:
     async def _open(
         self,
         sink: _ClipSink,
+        run: _Run,
         session: _Session,
         init: cmaf.InitInfo,
         init_segment: bytes,
@@ -439,7 +415,7 @@ class ClipUploader:
             cmaf.INIT_CONTENT_TYPE,
         )
         session.started = True
-        self.controller.session_started(session.number)
+        self.controller.session_started(run.upload)
 
     async def _finish(self, sink: _ClipSink, run: _Run) -> None:
         """Send the closing playlist of the run's session, tell the controller."""
@@ -449,7 +425,7 @@ class ClipUploader:
         session.done = True
         run.session = None
         run.settled = True
-        self.controller.session_stopped(session.number)
+        self.controller.session_stopped(run.upload)
         logger.info(
             "Clip %d uploaded: %d fragments, %.1f s",
             session.number,
@@ -503,7 +479,7 @@ class ClipUploader:
                 return
         session.done = True
         run.settled = True
-        self._report_failed(session.number)
+        self._report_failed(run.upload)
 
     async def _put(
         self,
@@ -535,14 +511,14 @@ class ClipUploader:
         if run.session is not None:
             run.session.done = True
         if not run.settled:
-            self._report_failed(run.upload.number)
+            self._report_failed(run.upload)
         run.settled = True
 
-    def _report_failed(self, number: int) -> None:
+    def _report_failed(self, upload: BufferUpload) -> None:
         try:
-            self.controller.session_failed(number, _UPLOAD_ERROR)
+            self.controller.session_failed(upload)
         except Exception:
-            logger.exception("Could not report the failed clip %d", number)
+            logger.exception("Could not report the failed clip %d", upload.number)
 
 
 def _ingest_client(

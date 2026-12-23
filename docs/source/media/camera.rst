@@ -150,11 +150,10 @@ Recordings of a camera that uploads its clips
    HomeKit Secure Video 17.99 is a Developer Preview: this API is
    experimental and may change.
 
-A camera with the Camera Buffer Management service (see
-:doc:`/api/camera_buffer`) uploads its clips itself, in H.265. It still
-sends each recording to a home hub over the data stream: the hub analyses
-the fragments and answers with the clips to upload, named by the times of
-their fragments.
+A camera with the Camera Buffer Management service uploads its clips itself,
+in H.265. It still sends each recording to a home hub over the data stream:
+the hub analyses the fragments and answers with the clips to upload, named by
+the times of their fragments.
 :class:`~pyhap.media.clip_recording.ClipRecordingMediaDelegate` makes these
 recordings from one channel:
 
@@ -169,8 +168,7 @@ recordings from one channel:
 
 With ``upload`` the camera adds the Camera Buffer Management, Camera Key
 Management and Camera Client Certificate Management services after its other
-services, and uploads each clip a hub commands with a
-:class:`~pyhap.media.clip_upload.ClipUploader`: sealed under the Camera Key,
+services, and uploads each clip a hub commands: sealed under the Camera Key,
 to the publishing point the hub provisioned, while the hub still pulls the
 recording. This needs the ``Recording`` extra, without it the camera raises
 ``ImportError`` when it is built. A recorder of your own also works as the
@@ -203,7 +201,17 @@ default: the clips are cut from what the default records. Only cameras with
 * Stopping the camera, or its recording transport alone, ends the clips on
   their way with the fragments already sent: each gets its closing playlist.
   Observed with tvOS 27: such a clip stays in the Home app at that length.
-  Removing the last pairing drops the uploads and what the hub provisioned.
+  Removing the last pairing drops the uploads, the footage kept for clips
+  and what the hub provisioned.
+
+What a hub provisions is secret: the client key, the Camera Key and the
+path of the publishing point. They are stored in the accessory's state file,
+see :ref:`advanced-state-camera`, and stay out of log messages, with two
+exceptions at debug level: ``pyhap.hap_handler`` shows every value a
+controller writes, as it arrived, and ``hpack``, the HTTP/2 library an upload
+goes through, the address of the publishing point. Keep both above debug level
+where logs are shared. Only a pairing with admin rights may provision the
+camera, command its uploads and read the publishing point.
 
 A camera with ``multi_tier`` that uploads its clips needs no ``video`` and
 ``audio`` options. Without them it has no ``CameraRTPStreamManagement``
@@ -242,40 +250,9 @@ It differs from the H.264 recording above:
   (observed with tvOS 27), so its commands name the fragments exactly.
 * The fragments also go into a :class:`~pyhap.media.clip_buffer.ClipBuffer`,
   :attr:`~pyhap.media.clip_recording.ClipRecordingMediaDelegate.clip_buffer`, and
-  stay there for a minute after the recording ended.
-
-:class:`~pyhap.media.clip_recording.ClipBufferDelegate` takes the hub's
-commands from the :class:`~pyhap.camera_buffer.BufferController`. For each
-clip the hub starts it calls ``on_clip`` with the command and a
-:class:`~pyhap.media.clip_buffer.Clip`: the initialization segment and an
-asynchronous iterator over the clip's whole fragments, from the one that
-holds the start time to the one that ends at the stop time. The hub's stop
-can come after the recording has ended, so a clip holds its newest fragment
-back until the next one arrives or the stop is known. The hub's verdicts
-are noted on the fragments and change no clip.
-
-To do something else with the clips, leave ``upload`` out and build the
-controller yourself:
-
-.. code-block:: python
-
-    from pyhap.camera_buffer import BufferController
-    from pyhap.media.clip_recording import ClipBufferDelegate
-
-    camera = Camera({..., "recording": {"delegate": recording}}, driver, "Camera")
-
-    def on_clip(upload, clip):
-        # start a task: clip.init, then "async for fragment in clip"
-        ...
-
-    delegate = ClipBufferDelegate(recording.clip_buffer, on_clip)
-    controller = BufferController(camera, delegate)
-
-The camera does not know these clips. Once the last pairing is gone, in
-:meth:`~pyhap.accessory.Accessory.reset_accessory_state`, close the
-``ClipBufferDelegate`` and ``recording.clip_buffer``, so that the next home
-gets no footage of the last one. Such a camera keeps its ``video`` and ``audio``
-options: only the ``upload`` option lets a camera leave them out.
+  stay there for a minute after the recording ended: a hub's commands come
+  late. A clip begins with the fragment that holds the time of the hub's
+  Start and ends with the one that ends at the time of its Stop.
 
 .. _HAP-NodeJS write-up of the protocol: https://github.com/homebridge/HAP-NodeJS/blob/latest/guides/HKSV3Protocol.md
 

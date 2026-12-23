@@ -6,10 +6,11 @@ from typing import cast
 
 import pytest
 
-from pyhap.camera_buffer import BufferController, UploadCredentials
-from pyhap.media import ClipUploader, _cmaf as cmaf
+from pyhap.media import _cmaf as cmaf
+from pyhap.media._clip_upload.controller import BufferController, UploadCredentials
+from pyhap.media._clip_upload.uploader import _TARGET_DURATION, ClipUploader
 from pyhap.media._ingest import user_agent
-from pyhap.media.clip_upload import _TARGET_DURATION
+from pyhap.media.clip_buffer import ClipBuffer
 
 from .clip_media import INIT, T0
 from .media_peer import wait_until
@@ -20,6 +21,7 @@ from .test_media_clip_upload import (
     Controller,
     payload,
     recording_of,
+    start_clip,
     start_time,
     stopped_clip,
     upload_of,
@@ -53,18 +55,24 @@ def credentials_of(pki: Pki, server: IngestServer) -> UploadCredentials:
     )
 
 
+def uploader_of(controller: Controller) -> ClipUploader:
+    return ClipUploader(
+        cast(BufferController, controller), ClipBuffer(), user_agent=lambda: AGENT
+    )
+
+
 async def test_clips_reach_the_publishing_point(
     pki: Pki, server: IngestServer, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Verify two clips arrive sealed, in order, each on one connection."""
     caplog.set_level("DEBUG", logger="pyhap")
     controller = Controller([])
-    uploader = ClipUploader(cast(BufferController, controller), user_agent=AGENT)
+    uploader = uploader_of(controller)
     credentials = credentials_of(pki, server)
     buffer = recording_of(3)
-    uploader.upload(upload_of(7, credentials), stopped_clip(buffer, 3))
+    start_clip(uploader, upload_of(7, credentials), stopped_clip(buffer, 3))
     await wait_until(lambda: uploader.running == 0)
-    uploader.upload(upload_of(8, credentials), stopped_clip(buffer, 1))
+    start_clip(uploader, upload_of(8, credentials), stopped_clip(buffer, 1))
     await wait_until(lambda: uploader.running == 0)
     await uploader.close()
     assert controller.log == [
@@ -125,12 +133,12 @@ async def test_refused_segment_fails_the_clip(
     """Verify a segment the publishing point refuses ends the clip."""
     server.statuses["segment_1002"] = [403]
     controller = Controller([])
-    uploader = ClipUploader(cast(BufferController, controller), user_agent=AGENT)
+    uploader = uploader_of(controller)
     clip = stopped_clip(recording_of(3), 3)
-    uploader.upload(upload_of(7, credentials_of(pki, server)), clip)
+    start_clip(uploader, upload_of(7, credentials_of(pki, server)), clip)
     await wait_until(lambda: uploader.running == 0)
     await uploader.close()
-    assert controller.log == [("started", 7), ("failed", 7, 1)]
+    assert controller.log == [("started", 7), ("failed", 7)]
     refused, last = server.requests[-2:]
     assert refused.path.startswith(
         f"/v1/{PATH_SECRET}/session_7/video/segment_1002.m4s"
@@ -152,9 +160,9 @@ async def test_close_while_a_segment_is_on_its_way(
     """Verify a clip is closed over a new connection when the uploader closes."""
     server.statuses["segment_1002"] = [HANG]
     controller = Controller([])
-    uploader = ClipUploader(cast(BufferController, controller), user_agent=AGENT)
+    uploader = uploader_of(controller)
     clip = recording_of(3).clip(T0)
-    uploader.upload(upload_of(7, credentials_of(pki, server)), clip)
+    start_clip(uploader, upload_of(7, credentials_of(pki, server)), clip)
     await wait_until(
         lambda: any("segment_1002" in request.path for request in server.requests)
     )

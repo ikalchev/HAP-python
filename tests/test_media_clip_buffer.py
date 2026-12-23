@@ -9,10 +9,10 @@ from typing import Any
 
 import pytest
 
-from pyhap.media import clip_buffer, clip_recording, clip_upload
+from pyhap.media import clip_buffer, clip_recording
 from pyhap.media.clip_buffer import Clip, ClipBuffer, ClipEnd, ClipFragment
 
-from .clip_media import T0, catch_timers, seconds
+from .clip_media import T0, seconds
 
 pytestmark = pytest.mark.timeout(10)
 
@@ -53,28 +53,13 @@ async def settle() -> None:
 @pytest.mark.parametrize(
     ("module", "names"),
     [
-        (clip_buffer, {"Clip", "ClipBuffer", "ClipEnd", "ClipFragment"}),
-        (
-            clip_recording,
-            {
-                "ClipBufferDelegate",
-                "ClipRecordingMediaDelegate",
-                "ClipRecordingProducer",
-            },
-        ),
-        (clip_upload, {"ClipUploader"}),
+        (clip_buffer, {"ClipBuffer", "ClipFragment"}),
+        (clip_recording, {"ClipRecordingMediaDelegate", "ClipRecordingProducer"}),
     ],
 )
 def test_public_names(module: ModuleType, names: set[str]) -> None:
     """Verify the clip modules offer what an application uses and nothing else."""
     assert set(module.__all__) == names
-    own = {
-        name
-        for name, value in vars(module).items()
-        if not name.startswith("_")
-        and getattr(value, "__module__", None) == module.__name__
-    }
-    assert own == names
 
 
 def test_end_reasons() -> None:
@@ -95,7 +80,6 @@ def test_fragment_times() -> None:
     """Verify a fragment ends its duration after its start."""
     fragment = ClipFragment(1, T0, 2.5, b"x")
     assert fragment.end == T0 + seconds(2.5)
-    assert fragment.activity is None
 
 
 @pytest.mark.parametrize(
@@ -165,22 +149,8 @@ def test_overflow_by_duration() -> None:
     assert [fragment.index for fragment in buffer.fragments] == [4, 5, 6]
 
 
-def test_verdicts_are_kept_per_fragment() -> None:
-    """Verify a verdict lands on the fragment its time names."""
-    buffer = filled(3)
-    # A hub adds up the fragment lengths itself: a little off the edge.
-    assert buffer.judge(at(2.0) - seconds(0.01), 1) is buffer.fragments[1]
-    assert buffer.judge(at(4.1), 2) is buffer.fragments[2]
-    assert [fragment.activity for fragment in buffer.fragments] == [None, 1, 2]
-    assert buffer.judge(at(-3.0), 1) is None
-    assert buffer.judge(at(6.5), 1) is None
-    # A later verdict replaces the first.
-    buffer.judge(at(2.0), 2)
-    assert buffer.fragments[1].activity == 2
-
-
-async def test_verdict_between_a_long_and_a_short_fragment() -> None:
-    """Verify every time of a recording falls into one of its fragments."""
+async def test_start_between_a_long_and_a_short_fragment() -> None:
+    """Verify a clip starts with the fragment its start falls into."""
     buffer = ClipBuffer()
     buffer.begin(INIT)
     buffer.add(at(0.0), 4.0, b"a")
@@ -199,20 +169,9 @@ async def test_verdict_between_a_long_and_a_short_fragment() -> None:
         4.2: 3,
     }
     for time, index in expected.items():
-        fragment = buffer.judge(at(time), 1)
-        assert fragment is not None, time
-        assert fragment.index == index, time
-        # A clip starts with the fragment a verdict of that time lands on.
         clip = buffer.clip(at(time))
         clip.stop(None)
         assert (await read(clip))[0] == index, time
-    # No gap anywhere from the first edge to the last.
-    found = [
-        buffer.judge(time, 1) for time in range(at(-0.25), at(8.05), seconds(0.01))
-    ]
-    indexes = [fragment.index for fragment in found if fragment is not None]
-    assert len(indexes) == len(found)
-    assert indexes == sorted(indexes)
 
 
 async def test_stop_after_a_fragment() -> None:
@@ -500,7 +459,6 @@ async def test_short_last_fragment() -> None:
     clip = buffer.clip(at(2.0))
     clip.stop(at(4.1))
     assert await read(clip) == [2, 3]
-    assert buffer.judge(at(4.02), 1) is buffer.fragments[2]
 
 
 async def test_clip_without_a_recording() -> None:
@@ -612,15 +570,6 @@ async def test_no_fragment_in_time() -> None:
     assert buffer.clips == ()
 
 
-def test_recording_that_ends_outside_a_loop() -> None:
-    """Verify a clip nobody can read yet waits for no reader."""
-    buffer = filled(2)
-    clip = buffer.clip(at(0.0))
-    buffer.end()
-    assert clip._unread is None
-    assert not clip.ended
-
-
 async def test_clip_nobody_reads_is_bounded() -> None:
     """Verify an unread clip stops taking fragments at the byte limit."""
     buffer = filled(0, max_bytes=35)
@@ -668,70 +617,6 @@ async def test_bound_counts_what_arrived_after_the_cut() -> None:
     add(buffer, 7)
     assert clip.reason == "the reader fell behind"
     await fragments.aclose()
-
-
-@pytest.mark.parametrize("how", ["end", "begin", "stop", "cut"])
-async def test_clip_nobody_reads_is_dropped(
-    how: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Verify a clip without a reader ends a while after its last fragment."""
-    timers = catch_timers(monkeypatch)
-    buffer = filled(2, fragment_timeout=7.0)
-    if how == "cut":
-        buffer.end()
-    clip = buffer.clip(at(0.0))
-    if how == "end":
-        buffer.end()
-    elif how == "begin":
-        buffer.begin(b"next")
-    elif how == "stop":
-        clip.stop(None)
-    assert [timer.delay for timer in timers] == [7.0]
-    assert not clip.ended
-    with caplog.at_level(logging.WARNING, logger=clip_buffer.__name__):
-        assert timers[0].fire()
-    assert "nobody read for 7.0 s" in caplog.text
-    assert clip.reason == "the reader fell behind"
-    assert await read(clip) == []
-    # The buffer has let go of it.
-    buffer.close()
-    assert clip.reason == "the reader fell behind"
-
-
-async def test_clip_that_is_read_is_not_dropped(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify a reader that comes in time gets the clip, however long it takes."""
-    timers = catch_timers(monkeypatch)
-    buffer = filled(2, stop_grace=0.0)
-    clip = buffer.clip(at(0.0))
-    buffer.end()
-    fragments = aiter(clip)
-    assert not timers[0].fire()
-    assert [item.index async for item in fragments] == [1, 2]
-    assert clip.reason == "the recording ended"
-    # A clip that is read when its recording ends waits for nobody.
-    buffer = filled(2, stop_grace=0.0)
-    clip = buffer.clip(at(0.0))
-    reading = asyncio.ensure_future(read(clip))
-    await settle()
-    buffer.end()
-    assert len(timers) == 1
-    assert await reading == [1, 2]
-
-
-async def test_closing_an_unread_clip_cancels_its_timer(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify a clip that is closed leaves no timer behind."""
-    timers = catch_timers(monkeypatch)
-    buffer = filled(2)
-    clip = buffer.clip(at(0.0))
-    buffer.end()
-    assert not timers[0].cancelled
-    clip.close()
-    assert timers[0].cancelled
-    assert clip.reason == "closed"
 
 
 async def test_reader_that_gives_up() -> None:

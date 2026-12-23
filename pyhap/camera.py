@@ -58,9 +58,8 @@ from pyhap.util import (
 )
 
 if TYPE_CHECKING:
-    from pyhap.camera_buffer import BufferController
-    from pyhap.media.clip_recording import ClipBufferDelegate
-    from pyhap.media.clip_upload import ClipUploader
+    from pyhap.media._clip_upload import BufferController
+    from pyhap.media.clip_buffer import ClipBuffer
 
 # Seconds before arming a recording delegate is tried again, doubling up to
 # the maximum while it keeps failing.
@@ -680,7 +679,7 @@ class Camera(Accessory):
               as
               :class:`pyhap.media.clip_recording.ClipRecordingMediaDelegate`
               (Developer Preview of HomeKit Secure Video 17.99,
-              experimental), see :mod:`pyhap.media.clip_upload`. This adds
+              experimental), see :mod:`pyhap.media.clip_recording`. This adds
               the Camera Buffer Management, Camera Key Management and Camera
               Client Certificate Management services after every other
               service and needs the ``Recording`` extra, without it the
@@ -789,12 +788,12 @@ class Camera(Accessory):
         uploads = recording.get("upload") if isinstance(recording, dict) else None
         if uploads is not None and not isinstance(uploads, bool):
             raise TypeError("The upload of the recording option is True or False")
-        if uploads:
-            self._check_clip_upload(recording_media, options)
+        clip_buffer = (
+            self._check_clip_upload(recording_media, options) if uploads else None
+        )
         self._recording_media: hds_recording.RecordingProducer | None = recording_media
         # Set with the upload of the recording option.
-        self._clip_uploader: ClipUploader | None = None
-        self._clip_delegate: ClipBufferDelegate | None = None
+        self._clip_upload: BufferController | None = None
         self._recording_media_running = False
         # What the delegate was last armed to; one task reconciles it.
         self._recording_media_armed = False
@@ -824,8 +823,6 @@ class Camera(Accessory):
         self._motion_enabled_char: Characteristic | None = None
         self._multi_tier: dict[UUID, MultiTierController] = {}
         self._webrtc: dict[UUID, WebRTCController] = {}
-        # Set by a BufferController built on this camera.
-        self._buffer: BufferController | None = None
         self._stream_status_scheduled = False
         if options.get("multi_tier") is not None or options.get("webrtc") is not None:
             self._setup_stream_controllers(options, uploads=bool(uploads))
@@ -838,19 +835,33 @@ class Camera(Accessory):
             if transport is not None:
                 for controller in self._stream_controllers():
                     controller.service.add_linked_service(transport)
+            if self._multi_tier and self._records_over_hds() and not uploads:
+                logger.warning(
+                    "%s: hubs with iOS or tvOS 27 do not upload HDS recordings of "
+                    "a camera with multi-tier streams, they will not appear in "
+                    "the Home app",
+                    self.display_name,
+                )
         if self._sensors:
             self._setup_camera_capabilities()
         # Last, so the instance IDs of the other services stay the same.
         if options.get("global_operating_mode") is not None:
             self._setup_global_operating_mode(options["global_operating_mode"])
         # After every other service, for the same reason.
-        if uploads:
-            self._setup_clip_upload(recording_media)
+        if clip_buffer is not None:
+            from pyhap.media import _clip_upload  # noqa: PLC0415
+
+            self._clip_upload = _clip_upload.BufferController(
+                self, clip_buffer, self._clip_upload_user_agent
+            )
         self._restore_hksv3_state()
 
-    def _check_clip_upload(self, recording: Any, options: dict[str, Any]) -> None:
+    def _check_clip_upload(
+        self, recording: Any, options: dict[str, Any]
+    ) -> "ClipBuffer":
         """Refuse an upload of the ``recording`` option that cannot work.
 
+        :return: The fragments the clips are cut from.
         :raises TypeError: ``recording``, the delegate of the option, is no
             :class:`~pyhap.media.clip_recording.ClipRecordingProducer`.
         :raises ValueError: The camera cannot upload what it records.
@@ -860,7 +871,8 @@ class Camera(Accessory):
         from pyhap.media import _ingest  # noqa: PLC0415
         from pyhap.media.clip_buffer import ClipBuffer  # noqa: PLC0415
 
-        if not isinstance(getattr(recording, "clip_buffer", None), ClipBuffer):
+        clip_buffer = getattr(recording, "clip_buffer", None)
+        if not isinstance(clip_buffer, ClipBuffer):
             raise TypeError(
                 "The upload of the recording option needs a delegate that keeps "
                 "its clips, such as ClipRecordingMediaDelegate"
@@ -871,57 +883,7 @@ class Camera(Accessory):
                 "The upload of the recording option takes a camera with one sensor"
             )
         _ingest.require_http2()
-
-    def _setup_clip_upload(self, recording: Any) -> None:
-        """Add the clip upload services and wire the upload of the clips.
-
-        ``recording`` is the delegate of the ``recording`` option. A
-        :class:`~pyhap.camera_buffer.BufferController` takes what the hub
-        provisions, a
-        :class:`~pyhap.media.clip_recording.ClipBufferDelegate` cuts the
-        clips the hub commands out of the recordings and a
-        :class:`~pyhap.media.clip_upload.ClipUploader` sends them.
-        """
-        from pyhap.camera_buffer import BufferController  # noqa: PLC0415
-        from pyhap.media.clip_recording import ClipBufferDelegate  # noqa: PLC0415
-        from pyhap.media.clip_upload import ClipUploader  # noqa: PLC0415
-
-        # The controller is the camera's for good, an uploader ends with the
-        # recording transport.
-        controller = self._buffer or BufferController(self)
-        uploader = ClipUploader(
-            controller,
-            user_agent=self._clip_upload_user_agent,
-            sensor_id=self._sensors[0].sensor_uuid if self._sensors else None,
-        )
-        delegate = ClipBufferDelegate(recording.clip_buffer, uploader.upload)
-        controller.delegate = delegate
-        self._clip_uploader = uploader
-        self._clip_delegate = delegate
-
-    async def _close_clip_upload(self) -> None:
-        """End the uploads and the checks of the certificate.
-
-        Nothing of them may outlive the camera: an application can have a
-        new one on the same state file by then.
-        """
-        if self._buffer is not None:
-            # First: it can have that new one while the uploads still end.
-            self._buffer._close()
-        try:
-            if self._clip_uploader is not None:
-                await self._clip_uploader.close()
-        finally:
-            if self._clip_delegate is not None:
-                self._clip_delegate.close()
-
-    def _open_clip_upload(self) -> None:
-        """Take clips again after :meth:`_close_clip_upload`."""
-        if self._buffer is None or not self._buffer._closed:
-            return
-        self._buffer._open()
-        if self._clip_uploader is not None:
-            self._setup_clip_upload(self._recording_media)
+        return clip_buffer
 
     def _clip_upload_user_agent(self) -> str:
         """The ``User-Agent`` of the camera's clip uploads."""
@@ -1073,19 +1035,6 @@ class Camera(Accessory):
     def webrtc_controllers(self) -> "Mapping[UUID, WebRTCController]":
         """The WebRTC controller of each sensor (17.99), by sensor UUID."""
         return MappingProxyType(self._webrtc)
-
-    @property
-    def buffer_controller(self) -> "BufferController | None":
-        """The controller of the camera buffer services (17.99), if any."""
-        return self._buffer
-
-    @property
-    def clip_uploader(self) -> "ClipUploader | None":
-        """The uploader of a camera that uploads its clips, else ``None``.
-
-        A new one each time the recording transport starts again.
-        """
-        return self._clip_uploader
 
     def _handle_stream_enabled(self, value: Any) -> None:
         self._schedule_stream_status()
@@ -1794,8 +1743,8 @@ class Camera(Accessory):
         """Restore the stored recording and HKSV 17.99 state."""
         self._restore_recording_state()
         self._restore_hksv3_state()
-        if self._buffer is not None:
-            self._buffer._restore()
+        if self._clip_upload is not None:
+            self._clip_upload.restore()
 
     def _restore_recording_state(self) -> None:
         # Private so construction does not run a subclass override early.
@@ -1873,15 +1822,8 @@ class Camera(Accessory):
             if self.aid is not None:
                 self.driver.accessory_state(self.aid).pop("recording", None)
             self._schedule_recording_save()
-        if self._clip_uploader is not None:
-            # The credentials are void, drop the clips on their way.
-            self._clip_uploader.abort()
-        if self._clip_delegate is not None:
-            self._clip_delegate.close()
-            # The next home must not get the footage of this one.
-            self._clip_delegate.clip_buffer.close()
-        if self._buffer is not None:
-            self._buffer._reset()
+        if self._clip_upload is not None:
+            self._clip_upload.reset()
         for handler, value in handlers:
             handler(value)
         self._update_stream_status()
@@ -1918,8 +1860,8 @@ class Camera(Accessory):
             )
         if self._motion_detected_char is not None:
             self._motion_detected_char.set_value(detected)
-        if self._buffer is not None:
-            self._buffer._motion_changed(detected)
+        if self._clip_upload is not None:
+            self._clip_upload.motion_changed(detected)
 
     def _recording_open_gate(
         self, manager: hds_recording.RecordingStreamManager
@@ -2437,19 +2379,6 @@ class Camera(Accessory):
     async def run(self) -> None:
         """Start the HDS listener when recording transport is available."""
         await super().run()
-        # Not before: a BufferController may be built on the camera after it.
-        if (
-            self._recording_service is not None
-            and self._multi_tier
-            and self._records_over_hds()
-            and self._buffer is None
-        ):
-            logger.warning(
-                "%s: hubs with iOS or tvOS 27 do not upload HDS recordings of "
-                "a camera with multi-tier streams, they will not appear in "
-                "the Home app",
-                self.display_name,
-            )
         await self.start_recording_transport()
 
     def _recording_media_wanted(self) -> bool:
@@ -2524,7 +2453,8 @@ class Camera(Accessory):
         # A stop that came in meanwhile has closed everything already.
         if generation != self._hds_generation:
             return
-        self._open_clip_upload()
+        if self._clip_upload is not None:
+            self._clip_upload.open()
         if self._recording_service is not None:
             self._recording_media_running = True
             self._arm_recording_media()
@@ -2543,8 +2473,8 @@ class Camera(Accessory):
         """Close the HDS listener, end the clip uploads and await recordings.
 
         ``stop()`` calls this. Call it directly when ``stop()`` is overridden
-        without it. Ending the clips on their way can take some seconds, see
-        :meth:`ClipUploader.close <pyhap.media.clip_upload.ClipUploader.close>`.
+        without it. Ending the clips on their way can take 15 seconds: each
+        one is closed with the fragments sent so far.
         """
         async with self._transport_stop:
             self._hds_generation += 1
@@ -2555,7 +2485,8 @@ class Camera(Accessory):
                     await listener.stop()
             finally:
                 try:
-                    await self._close_clip_upload()
+                    if self._clip_upload is not None:
+                        await self._clip_upload.close()
                 finally:
                     await self._close_recording_media()
 

@@ -188,26 +188,25 @@ Clips a camera uploads itself
 
 A camera with ``upload`` in the ``recording`` option sends the clips a
 hub asks for to the hub's publishing point (see
-:ref:`media-clip-recording`). Four objects share the work:
+:ref:`media-clip-recording`). Three objects share the work:
 
 * The :class:`~pyhap.media.clip_recording.ClipRecordingMediaDelegate`
   records as every recording delegate does and also puts each dated fragment
   into its :class:`~pyhap.media.clip_buffer.ClipBuffer`.
-* The :class:`~pyhap.camera_buffer.BufferController` owns what a hub
-  provisions: client certificate, Camera Key and publishing point. It keeps
-  them in the accessory's stored state and takes the hub's Start and Stop.
-* The :class:`~pyhap.media.clip_recording.ClipBufferDelegate` cuts a
-  :class:`~pyhap.media.clip_buffer.Clip` out of the buffer for each Start.
-* The :class:`~pyhap.media.clip_upload.ClipUploader` runs one task per clip.
-  It packages and seals the fragments and sends them over HTTP/2.
+* The buffer controller owns what a hub provisions: client certificate,
+  Camera Key and publishing point. It keeps them in the accessory's stored
+  state and takes the hub's Start and Stop.
+* The clip uploader cuts a clip out of the buffer for each Start and runs one
+  task per clip, which packages and seals the fragments and sends them over
+  HTTP/2.
 
-All four run on the camera's loop. Only the TLS setup of a new connection
+All three run on the camera's loop. Only the TLS setup of a new connection
 and the writing of the state file leave it, for a thread.
 
 A clip begins with the hub's Start and ends with its Stop, with the end of
 its recording, or after five minutes, where the camera carries on in a new
 clip. Memory is bounded per clip: one that is recorded faster than it is
-sent, or that nobody reads, is dropped and reported to the hub as failed.
+sent is dropped and reported to the hub as failed.
 Nothing is kept to be sent later. ``Camera.stop()`` closes the clips on
 their way with what was sent, and removing the last pairing drops them
 together with what the hub provisioned.
@@ -236,11 +235,11 @@ The modules
      - ``ClipRecordingMediaDelegate``: recordings of a camera that uploads
        its clips itself, H.265 as it is in dated fragments
    * - :mod:`pyhap.media.clip_buffer`
-     - ``ClipBuffer``: the fragments of a recording and the clips a hub
-       cuts from them
-   * - :mod:`pyhap.media.clip_upload`
-     - ``ClipUploader``: packages, seals and uploads the clips, one session
-       of at most five minutes each
+     - ``ClipBuffer``: the fragments of a recording and the clips cut from
+       them
+   * - ``pyhap.media._clip_upload``
+     - The HomeKit services a hub provisions and commands, and the upload
+       of the clips, one session of at most five minutes each (internal)
    * - :mod:`pyhap.media._cmaf`
      - Clip packaging: content key, sealing, playlists, reading fragmented
        MP4, no I/O (internal)

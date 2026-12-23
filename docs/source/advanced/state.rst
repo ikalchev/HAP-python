@@ -128,12 +128,17 @@ and on in the Home app should make it select one. The 17.99 values a
 controller writes, like the global operating mode and the motion zones, are
 kept as well. A new home resets all of it.
 
-A camera with a :class:`~pyhap.camera_buffer.BufferController` also keeps what
-a hub provisioned for its clip uploads: the client key and certificate, the
-Camera Key, the publishing point and the next session number. These are
-secrets, so protect the state file accordingly. They are gone with the last
-pairing, only the session numbers count on. Whatever does not load is asked
-for again.
+A camera that uploads its clips (see :ref:`media-clip-recording`) also keeps
+what a hub provisioned for it: the client key and certificate, the Camera Key,
+the publishing point and the next session number. These are secrets, so
+protect the state file accordingly. They are gone with the last pairing, only
+the session numbers count on. Whatever does not load is asked for again.
+
+The session numbers begin at the current Unix time and none is used twice. A
+camera that restarts carries on from the stored number, or from the current
+time if that is higher, also if the state file was put back from an older
+backup. That relies on the clock: one that is wrong at the start of such a
+camera leaves it with the stored number.
 
 What an adaptive lighting controller keeps
 ==========================================
