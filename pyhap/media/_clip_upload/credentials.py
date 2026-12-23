@@ -10,7 +10,7 @@ from typing import Any
 import urllib.parse
 
 from cryptography import x509
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
@@ -225,7 +225,7 @@ class Credentials:
             issuer = _load_authority(authority)
             try:
                 leaf.verify_directly_issued_by(issuer)
-            except (ValueError, TypeError, InvalidSignature):
+            except (ValueError, TypeError, InvalidSignature, UnsupportedAlgorithm):
                 # Kept: the service decides whether it takes the chain.
                 logger.warning(
                     "The client certificate is not issued by the authority it came with"

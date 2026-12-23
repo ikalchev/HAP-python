@@ -116,7 +116,9 @@ class HubSessions:
             later = (part for part in reversed(parts[1:]) if _from_cut(part, time) > 0)
             part = next(later, parts[0])
         if part is not newest and time is not None and _from_cut(newest, time) == 0:
-            self._loop.call_later(_JOIN_TIMEOUT, self._stop_unless_joined, command)
+            self._loop.call_later(
+                _JOIN_TIMEOUT, self._stop_unless_joined, parts, command
+            )
         else:
             self._end(newest, command)
         return part.number
@@ -155,14 +157,15 @@ class HubSessions:
         ]
         return max(found, key=lambda parts: parts[-1].number).pop() if found else None
 
-    def _stop_unless_joined(self, command: UploadCommand) -> None:
+    def _stop_unless_joined(
+        self, parts: list[BufferUpload], command: UploadCommand
+    ) -> None:
         """Stop the part the camera carried on if the hub has let go of it.
 
         The recording's event ended just at the cut then, and nothing else
         would stop the clip before the recording ends.
         """
-        parts = self._sessions.get(command.session_id, ())
-        if len(parts) > 1:
+        if len(parts) > 1 and self._sessions.get(command.session_id) is parts:
             self._end(parts[-1], command)
 
     def _end(self, upload: BufferUpload, command: UploadCommand) -> None:

@@ -167,15 +167,23 @@ async def test_certificate_request(
     # The key is stored at once, the next request is on the same key.
     stored = controller.camera.driver.accessory_state(1)[cb._STATE_KEY]
     assert "BEGIN PRIVATE KEY" in stored["client_key"]
-    again = await hub.request(controller)
+    with patch.object(controller, "_save") as save:
+        again = await hub.request(controller)
     assert again.public_numbers() == public_key.public_numbers()
+    save.assert_not_called()
     # A request alone changes nothing a hub reads.
     assert await read(controller, controller._status_char) == NEEDS_UPDATE
 
 
 @pytest.mark.parametrize(
     ("name", "expected"),
-    [("Cam", "Cam"), ("C" * 64 + "amera", "C" * 64), ("", "Camera")],
+    [
+        ("Cam", "Cam"),
+        ("C" * 64 + "amera", "C" * 64),
+        ("カメラ" * 8, "カメラ" * 7),
+        ("\udc80", "Camera"),
+        ("", "Camera"),
+    ],
 )
 async def test_certificate_request_subject(
     driver: AccessoryDriver, name: str, expected: str
@@ -339,12 +347,22 @@ async def test_certificate_without_authority(
     assert held[1] is None
 
 
+@pytest.mark.parametrize("known", [True, False])
 async def test_certificate_of_another_authority_is_kept(
-    controller: cb.ClipUploadController, hub: Hub, caplog: pytest.LogCaptureFixture
+    controller: cb.ClipUploadController,
+    hub: Hub,
+    caplog: pytest.LogCaptureFixture,
+    known: bool,
 ) -> None:
     public_key = await hub.request(controller)
     other = ec.generate_private_key(ec.SECP256R1())
-    value = item(1, hub.issue(public_key, key=other)) + item(2, hub.authority)
+    authority = hub.authority
+    if not known:
+        # A type of key that cryptography does not know.
+        ec_key = bytes.fromhex("06072a8648ce3d0201")
+        assert ec_key in authority
+        authority = authority.replace(ec_key, ec_key[:-1] + b"\x7f")
+    value = item(1, hub.issue(public_key, key=other)) + item(2, authority)
     status, _ = await write(controller, controller._certificate_char, value)
     assert status == 0
     assert controller._credentials._certificate is not None

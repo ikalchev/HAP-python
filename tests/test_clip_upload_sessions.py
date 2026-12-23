@@ -226,11 +226,15 @@ CUT = NTP + 300 * SECOND
 
 
 async def _cut_clip(
-    controller: cb.ClipUploadController, uploader: Mock, hub: Hub, session_id: bytes
+    controller: cb.ClipUploadController,
+    uploader: Mock,
+    hub: Hub,
+    session_id: bytes,
+    number: int = 1,
 ) -> tuple[cb.BufferUpload, cb.BufferUpload]:
     """A clip a hub started and the clip the camera carries it on in."""
     await hub.provision(controller)
-    assert await command_upload(controller, upload_value(session_id, 1)) == 1
+    assert await command_upload(controller, upload_value(session_id, 1)) == number
     (first,) = uploader.start.call_args.args
     assert isinstance(first, cb.BufferUpload)
     return first, controller.continue_upload(first, CUT)
@@ -313,6 +317,8 @@ async def test_stop_at_the_cut_waits_for_the_start(
         controller.session_stopped(follow)
     else:
         controller.reset()
+        # The same session again, for the next hub.
+        _, follow = await _cut_clip(controller, uploader, hub, old, 3)
     await asyncio.sleep(0.1)
     uploader.stop.assert_not_called()
     assert follow.stop is None

@@ -56,7 +56,7 @@ logger = logging.getLogger(__name__)
 _STATE_KEY = "buffer"
 # Anything above is damage: the time in seconds stays far below it.
 _MAX_SESSION_NUMBER = (1 << 48) - 1
-# Characters a common name may have (X.520).
+# X.520 allows 64 characters, cryptography counts the bytes of their UTF-8.
 _MAX_COMMON_NAME = 64
 # The certificate is checked again at least this often, in seconds.
 _RENEWAL_CHECK_INTERVAL = 6 * 3600.0
@@ -174,11 +174,9 @@ class ClipUploadController:
             self, clip_buffer, user_agent=self._user_agent, sensor_id=sensor_id
         )
         # The subject of the certificate request.
-        self._common_name = (
-            str(sensor_id).upper()
-            if sensor_id is not None
-            else str(camera.display_name)[:_MAX_COMMON_NAME] or "Camera"
-        )
+        name = str(sensor_id).upper() if sensor_id else str(camera.display_name)
+        name = name.encode(errors="ignore")[:_MAX_COMMON_NAME].decode(errors="ignore")
+        self._common_name = name or "Camera"
         self._credentials = Credentials()
         self._sessions = HubSessions(
             self._begin_upload, self.uploader.stop, camera.driver.loop
@@ -416,8 +414,10 @@ class ClipUploadController:
 
     def _answer_request(self, nonce: bytes) -> bytes:
         """Answer the certificate request and the nonce's signature."""
+        first = self._credentials.client_key is None
         answer = self._credentials.answer_request(nonce, self._common_name)
-        self._save()
+        if first:
+            self._save()
         return answer
 
     def _provisioned(self, changed: bool) -> None:
