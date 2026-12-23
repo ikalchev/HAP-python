@@ -77,6 +77,7 @@ Clip recording
 
 .. autoclass:: pyhap.media.clip_recording.ClipRecordingProducer
    :members:
+   :show-inheritance:
 
 .. autoclass:: pyhap.media.clip_recording.ClipBufferDelegate
    :members:

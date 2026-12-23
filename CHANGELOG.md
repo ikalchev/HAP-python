@@ -57,7 +57,8 @@ Sections
   multi-tier camera. `Camera.stop()` ends the uploads and the recording
   listener also when a stream cannot be closed, and
   `Camera.stop_recording_transport()` ends the uploads for an application that
-  overrides `stop()`. `Camera.clip_uploader` is the camera's uploader.
+  overrides `stop()`. The footage kept for clips goes with the last pairing.
+  `Camera.clip_uploader` is the camera's uploader.
 - Camera snapshots over the HomeKit Data Stream: a camera with `recording`
   answers `dataSend` streams of type `ipcamera.snapshot` from
   `get_snapshot`/`async_get_snapshot`, like the `/resource` request.

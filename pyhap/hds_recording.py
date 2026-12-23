@@ -102,10 +102,17 @@ class RecordingProducer(Protocol):
     def record(
         self, selected: SelectedRecordingConfiguration, audio: bool
     ) -> AsyncGenerator[RecordingPacket, None]:
-        """Yield the selected recording, the init segment first."""
+        """Yield the selected recording.
+
+        The init segment comes first and a packet with ``is_last`` at the
+        end: without that one the hub is told that the recording failed.
+        """
 
     async def close(self) -> None:
-        """Disarm and release everything."""
+        """Disarm and release everything.
+
+        A camera that starts again arms the producer again.
+        """
 
 
 # An open gate returns a reason to reject a dataSend/open, or None to accept it.

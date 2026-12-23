@@ -684,8 +684,9 @@ class Camera(Accessory):
               the Camera Buffer Management, Camera Key Management and Camera
               Client Certificate Management services after every other
               service and needs the ``Recording`` extra, without it the
-              camera raises ``ImportError``. An ``upload`` that is no bool,
-              or one without such a delegate, raises ``TypeError``.
+              camera raises ``ImportError``. ``True`` without such a
+              delegate and a value that is no bool raise ``TypeError``, more
+              than one sensor raises ``ValueError``.
               A camera with ``multi_tier`` that uploads its clips needs no
               ``video`` and ``audio``: without them it has no RTP stream
               management service and produces no H.264, so controllers that
@@ -1877,6 +1878,8 @@ class Camera(Accessory):
             self._clip_uploader.abort()
         if self._clip_delegate is not None:
             self._clip_delegate.close()
+            # The next home must not get the footage of this one.
+            self._clip_delegate.clips.close()
         if self._buffer is not None:
             self._buffer.reset()
         for handler, value in handlers:

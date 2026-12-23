@@ -40,6 +40,7 @@ from .media_peer import wait_until
 from .test_camera_buffer import (
     TOKEN,
     Hub,
+    _admin,
     _clip_id,
     _stop_value,
     _upload_value,
@@ -247,12 +248,18 @@ async def test_upload_needs_a_delegate_that_keeps_its_clips(
 
 
 class OwnRecorder:
-    """A recorder of an application, none of the package's classes."""
+    """A recorder of an application, written as ClipRecordingProducer says."""
 
     prebuffer_ms = 4000
 
     def __init__(self) -> None:
-        self.clips = ClipBuffer()
+        self.clips = ClipBuffer(stop_grace=0.05)
+        # The fragments of each recording, None ends it.
+        self.feeds: list[asyncio.Queue[int | None]] = []
+        # What a recording waits for as it cleans up.
+        self.cleaned_up = asyncio.Event()
+        self.cleaned_up.set()
+        self._newest: object | None = None
 
     async def set_armed(self, armed: bool) -> None:
         """Nothing to arm."""
@@ -260,35 +267,128 @@ class OwnRecorder:
     async def record(
         self, selected: hksv_recording.SelectedRecordingConfiguration, audio: bool
     ) -> AsyncGenerator[RecordingPacket, None]:
-        self.clips.begin(INIT)
-        yield RecordingPacket(INIT)
-        for index in range(2):
-            self.clips.add(T0 + seconds(2.0 * index), 2.0, payload(index))
-            yield RecordingPacket(payload(index))
-        self.clips.end()
-        yield RecordingPacket(b"", is_last=True)
+        feed: asyncio.Queue[int | None] = asyncio.Queue()
+        self.feeds.append(feed)
+        recording = object()
+        try:
+            self._newest = recording
+            self.clips.begin(INIT)
+            yield RecordingPacket(INIT)
+            while (index := await feed.get()) is not None:
+                if self._newest is recording and self.clips.recording:
+                    self.clips.add(T0 + seconds(2.0 * index), 2.0, payload(index))
+                yield RecordingPacket(payload(index))
+            yield RecordingPacket(b"", is_last=True)
+        finally:
+            if self._newest is recording:
+                self.clips.end()
+            await self.cleaned_up.wait()
 
     async def close(self) -> None:
         self.clips.close()
 
 
-async def test_upload_takes_a_recorder_of_the_application(
-    driver: AccessoryDriver, monkeypatch: pytest.MonkeyPatch, hub: Hub
-) -> None:
+class OwnRig(Rig):
+    """A camera with a recorder of the application."""
+
+    def __init__(
+        self, driver: AccessoryDriver, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self.recorder = OwnRecorder()
+        super().__init__(driver, monkeypatch, self.recorder)
+        self.camera._selected_recording_config = selected()
+
+    async def pull(self, *indexes: int) -> AsyncGenerator[RecordingPacket, None]:
+        """Start a recording and read these fragments of it."""
+        packets = self.camera.handle_recording_stream(1)
+        assert (await anext(packets)).data == INIT
+        for index in indexes:
+            reading = asyncio.ensure_future(anext(packets))
+            await wait_until(lambda: len(self.recorder.feeds) > 0)
+            self.recorder.feeds[-1].put_nowait(index)
+            assert (await reading).data == payload(index)
+        return packets
+
+
+@pytest.fixture(name="own_rig")
+def own_rig_fixture(driver: AccessoryDriver, monkeypatch: pytest.MonkeyPatch) -> OwnRig:
+    return OwnRig(driver, monkeypatch)
+
+
+async def test_own_recorder_whole_recording(own_rig: OwnRig, hub: Hub) -> None:
     """Verify the clips of any producer with a clip buffer are uploaded."""
-    recorder: ClipRecordingProducer = OwnRecorder()
-    rig = Rig(driver, monkeypatch, recorder)
-    assert rig.camera._recording_media is recorder
-    await hub.provision(rig.controller)
-    rig.camera._selected_recording_config = selected()
-    packets = [packet async for packet in rig.camera.handle_recording_stream(1)]
-    assert [packet.data for packet in packets] == [INIT, payload(0), payload(1), b""]
+    producer: ClipRecordingProducer = own_rig.recorder
+    assert own_rig.camera._recording_media is producer
+    await hub.provision(own_rig.controller)
+    packets = await own_rig.pull(0, 1)
+    own_rig.recorder.feeds[-1].put_nowait(None)
+    assert [packet.is_last async for packet in packets] == [True]
     session = os.urandom(8)
-    number = await rig.command(_upload_value(session, 1, T0))
-    await rig.command(_stop_value(session, T0 + seconds(4.0)))
-    await rig.idle()
+    number = await own_rig.command(_upload_value(session, 1, T0))
+    await own_rig.command(_stop_value(session, T0 + seconds(4.0)))
+    await own_rig.idle()
     key = cmaf.content_key(hub.camera_key, hub.key_number)
-    assert rig.segments(number, key) == [payload(0), payload(1)]
+    assert own_rig.segments(number, key) == [payload(0), payload(1)]
+
+
+async def test_own_recorder_the_hub_closes(own_rig: OwnRig, hub: Hub) -> None:
+    """Verify a recording the hub ends midway gives its last fragment too."""
+    await hub.provision(own_rig.controller)
+    packets = await own_rig.pull(0, 1, 2)
+    number = await own_rig.command(_upload_value(os.urandom(8), 1, T0))
+    await packets.aclose()
+    # The hub never says where the clip stops.
+    await own_rig.idle()
+    key = cmaf.content_key(hub.camera_key, hub.key_number)
+    assert own_rig.segments(number, key) == [payload(0), payload(1), payload(2)]
+    assert own_rig.events() == [
+        (EVENT.SESSION_START, number, None),
+        (EVENT.SESSION_STOP, number, None),
+    ]
+
+
+async def test_own_recorder_overlapping_recordings(own_rig: OwnRig, hub: Hub) -> None:
+    """Verify a recording that cleans up late does not end the next one."""
+    await hub.provision(own_rig.controller)
+    recorder = own_rig.recorder
+    first = await own_rig.pull(0)
+    recorder.cleaned_up.clear()
+    closing = asyncio.ensure_future(first.aclose())
+    await wait_until(lambda: not recorder.clips.recording)
+    second = await own_rig.pull(5)
+    recorder.cleaned_up.set()
+    await closing
+    assert recorder.clips.recording
+    assert [fragment.data for fragment in recorder.clips.fragments] == [payload(5)]
+    await second.aclose()
+
+
+@pytest.mark.parametrize("running", [True, False])
+async def test_next_home_gets_no_footage_of_the_last(
+    own_rig: OwnRig, hub: Hub, driver: AccessoryDriver, running: bool
+) -> None:
+    """Verify the footage goes with the last pairing, also mid-recording."""
+    await hub.provision(own_rig.controller)
+    packets = await own_rig.pull(0, 1)
+    if not running:
+        await packets.aclose()
+    assert own_rig.clips.fragments
+    for client in list(driver.state.paired_clients):
+        driver.unpair(client)
+    assert own_rig.clips.fragments == ()
+    if running:
+        # The hub reads on for a moment.
+        own_rig.recorder.feeds[-1].put_nowait(2)
+        assert (await anext(packets)).data == payload(2)
+        await packets.aclose()
+    assert own_rig.clips.fragments == ()
+    _admin(driver)
+    new = Hub()
+    await new.provision(own_rig.controller)
+    # Without a start the clip begins with the newest fragment held.
+    await own_rig.command(_upload_value(os.urandom(8), 1, None))
+    await own_rig.idle()
+    assert own_rig.sink.objects == []
 
 
 async def test_upload_refuses_a_second_sensor(

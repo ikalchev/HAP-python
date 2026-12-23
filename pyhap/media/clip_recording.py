@@ -161,21 +161,52 @@ class _FragmentDater:
 
 
 class ClipRecordingProducer(RecordingProducer, Protocol):
-    """Makes the recordings of a camera that uploads its clips.
+    """A :class:`~pyhap.hds_recording.RecordingProducer` that keeps its fragments.
 
-    What ``upload`` of the camera's ``recording`` option needs as the
-    ``delegate``. :class:`ClipRecordingMediaDelegate` is one. Any other
-    records H.265 under the sample entry ``hvc1``, starts each fragment with
-    a ``prft`` box that states when it begins, and puts what it yields into
-    :attr:`clips` as well: :meth:`~pyhap.media.clip_buffer.ClipBuffer.begin`
-    with the initialization segment,
-    :meth:`~pyhap.media.clip_buffer.ClipBuffer.add` with each fragment and
-    :meth:`~pyhap.media.clip_buffer.ClipBuffer.end` after the last.
+    What the camera's ``recording`` option needs as the ``delegate`` for
+    ``upload``. :class:`ClipRecordingMediaDelegate` is one. One of your own
+    puts what it yields into :attr:`clips` too::
+
+        async def record(self, selected, audio):
+            recording = object()
+            try:
+                self._newest = recording
+                self.clips.begin(init)
+                yield RecordingPacket(init)
+                async for start, duration, fragment in ...:
+                    if self._newest is recording and self.clips.recording:
+                        self.clips.add(start, duration, fragment)
+                    yield RecordingPacket(fragment)
+                yield RecordingPacket(b"", is_last=True)
+            finally:
+                if self._newest is recording:
+                    self.clips.end()
+                ...  # clean up
+
+    * A hub ends most recordings by closing the generator. So a fragment is
+      added before it is yielded, and :meth:`ClipBuffer.end
+      <pyhap.media.clip_buffer.ClipBuffer.end>` is in a ``finally``, before
+      anything that waits.
+    * The next recording can begin while this one cleans up. From then on
+      the buffer is the next one's.
+    * The camera closes the buffer once the last pairing is gone, also
+      during a recording: nothing is added after that.
+    * About a minute after a recording has ended,
+      :meth:`ClipBuffer.expire <pyhap.media.clip_buffer.ClipBuffer.expire>`
+      drops its fragments: a hub's commands come late. :meth:`close` closes
+      the buffer.
+
+    The video is H.265 under the sample entry ``hvc1``. Each fragment starts
+    with a ``prft`` box of version 1 and flags ``0x18``: the ID of the video
+    track, ``start`` and the decode time of the fragment's ``tfdt`` box.
+    ``start`` is the 64-bit NTP time the first fragment was recorded at plus
+    the media time since. It is not the time a fragment was written: a hub
+    counts by media time.
     """
 
     @property
     def clips(self) -> ClipBuffer:
-        """The fragments of the newest recording, always the same buffer."""
+        """The fragments of the newest recording. Always the same buffer."""
 
 
 class ClipRecordingMediaDelegate(RecordingMediaDelegate):

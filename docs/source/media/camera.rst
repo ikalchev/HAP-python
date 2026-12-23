@@ -270,8 +270,11 @@ controller yourself:
 
     buffer = BufferController(camera, ClipBufferDelegate(recording.clips, on_clip))
 
-Such a camera keeps its ``video`` and ``audio`` options: only the ``upload``
-option lets a camera leave them out.
+The camera does not know these clips. Once the last pairing is gone, in
+:meth:`~pyhap.accessory.Accessory.reset_accessory_state`, close the
+``ClipBufferDelegate`` and ``recording.clips``, so that the next home gets no
+footage of the last one. Such a camera keeps its ``video`` and ``audio``
+options: only the ``upload`` option lets a camera leave them out.
 
 .. _HAP-NodeJS write-up of the protocol: https://github.com/homebridge/HAP-NodeJS/blob/latest/guides/HKSV3Protocol.md
 
