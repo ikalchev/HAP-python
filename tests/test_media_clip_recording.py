@@ -775,8 +775,8 @@ async def test_real_passthrough_makes_dated_hevc_fragments() -> None:
             assert gap == pytest.approx(before.duration, abs=0.002)
         # The recording begins with the buffer: dated about 3 s before the start,
         # and those fragments arrive at once.
-        assert read[0].wall_clock is not None
-        assert 2.0 < started - read[0].wall_clock < 4.5
+        assert read[0].ntp is not None
+        assert 2.0 < started - cmaf.unix_time(read[0].ntp) < 4.5
         assert packets[3][0] < 2.0
         assert [item.data for item in delegate.clip_buffer.fragments] == fragments
     finally:

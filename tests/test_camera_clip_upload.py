@@ -27,7 +27,7 @@ from pyhap.media.clip_recording import ClipRecordingProducer
 from pyhap.media.recording_delegate import RecordingMediaDelegate
 from pyhap.util import base64_to_bytes
 
-from .clip_media import INIT, T0, seconds
+from .clip_media import INIT, T0, seconds, unseal
 from .conftest import STREAM_SENSOR
 from .media_peer import wait_until
 from .test_camera_buffer import (
@@ -146,7 +146,7 @@ class Rig:
 
     def segments(self, session: int, key: cmaf.ContentKey) -> list[bytes]:
         return [
-            cmaf.unseal(key, body)
+            unseal(key, body)
             for path, body, _ in self.sink.objects
             if path.startswith(f"session_{session}/video/segment_")
         ]

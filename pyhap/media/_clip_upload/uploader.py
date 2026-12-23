@@ -387,7 +387,7 @@ class ClipUploader:
         )
         key = session.key
         playlist = cmaf.multivariant_playlist(
-            [rendition], key, cmaf.unix_time(session.start), self.sensor_id
+            rendition, key, cmaf.unix_time(session.start), self.sensor_id
         )
         await self._put(
             sink,

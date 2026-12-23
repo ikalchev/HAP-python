@@ -1,17 +1,12 @@
 """Packaging of the recordings a camera uploads itself (internal).
 
-A camera with the Camera Buffer Management service uploads its HomeKit Secure
-Video clips as HTTP Live Streaming (RFC 8216) over CMAF: a multivariant
-playlist, then per rendition a media playlist, an initialization segment and
-the media segments, and the media playlist again once the clip is complete.
-This module builds those objects from the fragmented MP4 a recording already
-produces. It does no I/O.
+A clip goes out as HTTP Live Streaming (RFC 8216) over CMAF: a multivariant
+playlist, a media playlist, an initialization segment and the media segments,
+and the media playlist again once the clip is complete. This module builds
+those objects from the fragmented MP4 of a recording. It does no I/O.
 
-Every media segment is sealed whole with AES-256-GCM under a content key
-derived from the Camera Key the home hub writes. The playlists name that key
-by an identifier, the key itself never leaves the camera. The multivariant
-playlist also carries the clip's start time, sealed under the same key, which
-is what places the clip in the timeline.
+The segments and the clip's start time are sealed with AES-256-GCM under a
+key derived from the Camera Key of the home hub. The playlists only name it.
 
 The layout follows the HKSV3 protocol guide of HAP-NodeJS
 (https://github.com/homebridge/HAP-NodeJS, ``guides/HKSV3Protocol.md``).
@@ -30,15 +25,12 @@ import math
 import os
 import uuid
 
-from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-CAMERA_KEY_LENGTH = 32
 CONTENT_KEY_INFO = b"HomeKit 1.0 CMAF Content"
 CONTENT_KEY_TYPE = 0x4000
-MAX_KEY_NUMBER = (1 << 48) - 1
 IV_LENGTH = 16
 TAG_LENGTH = 16
 
@@ -118,17 +110,10 @@ def content_key(camera_key: bytes, key_number: int) -> ContentKey:
     """Derive the content key from the Camera Key the hub wrote.
 
     :param camera_key: The 32-byte Camera Key.
-    :param key_number: The key number written with it.
+    :param key_number: The 48-bit key number written with it.
     """
-    if len(camera_key) != CAMERA_KEY_LENGTH:
-        raise CmafError(f"the camera key must be {CAMERA_KEY_LENGTH} bytes")
-    if not 0 <= key_number <= MAX_KEY_NUMBER:
-        raise CmafError("the key number does not fit 48 bits")
     key = HKDF(
-        algorithm=hashes.SHA256(),
-        length=CAMERA_KEY_LENGTH,
-        salt=None,
-        info=CONTENT_KEY_INFO,
+        algorithm=hashes.SHA256(), length=32, salt=None, info=CONTENT_KEY_INFO
     ).derive(camera_key)
     return ContentKey(key, key_number << 16 | CONTENT_KEY_TYPE)
 
@@ -141,16 +126,6 @@ def seal(key: ContentKey, data: bytes) -> bytes:
     """
     iv = os.urandom(IV_LENGTH)
     return iv + AESGCM(key.key).encrypt(iv, data, None)
-
-
-def unseal(key: ContentKey, sealed: bytes) -> bytes:
-    """Open what :func:`seal` sealed."""
-    if len(sealed) < IV_LENGTH + TAG_LENGTH:
-        raise CmafError("the sealed segment is too short")
-    try:
-        return AESGCM(key.key).decrypt(sealed[:IV_LENGTH], sealed[IV_LENGTH:], None)
-    except InvalidTag as err:
-        raise CmafError("the sealed segment does not open with this key") from err
 
 
 def seal_text(key: ContentKey, text: str) -> str:
@@ -171,18 +146,6 @@ def seal_text(key: ContentKey, text: str) -> str:
     return base64.b64encode(
         json.dumps(document, separators=(",", ":")).encode()
     ).decode()
-
-
-def unseal_text(key: ContentKey, value: str) -> str:
-    """Open what :func:`seal_text` sealed."""
-    try:
-        document = json.loads(base64.b64decode(value, validate=True))
-        iv = base64.b64decode(document["iv"], validate=True)
-        sealed = base64.b64decode(document["ciphertext"], validate=True)
-        sealed += base64.b64decode(document["tag"], validate=True)
-        return AESGCM(key.key).decrypt(iv, sealed, None).decode()
-    except (InvalidTag, KeyError, TypeError, ValueError) as err:
-        raise CmafError("the sealed text does not open with this key") from err
 
 
 def start_time_text(start: float) -> str:
@@ -211,7 +174,6 @@ class Rendition:
     :ivar average_bandwidth: The average bit rate in bits per second.
     :ivar width: The picture width in pixels.
     :ivar height: The picture height in pixels.
-    :ivar frame_rate: The frames per second, ``None`` leaves it out.
     """
 
     name: str
@@ -220,13 +182,10 @@ class Rendition:
     average_bandwidth: int
     width: int
     height: int
-    frame_rate: float | None = None
 
 
 def segment_name(index: int) -> str:
     """Name the media segment at ``index``, counted from 0."""
-    if index < 0:
-        raise CmafError("the segments count from 0")
     return f"segment_{FIRST_SEGMENT_NUMBER + index}.m4s"
 
 
@@ -249,21 +208,19 @@ def init_name(rendition: str) -> str:
 
 
 def multivariant_playlist(
-    renditions: Sequence[Rendition],
+    rendition: Rendition,
     key: ContentKey,
     start: float,
     sensor_id: uuid.UUID | None = None,
 ) -> str:
     """Build a clip's multivariant playlist, the first object of an upload.
 
-    :param renditions: The video levels, the preferred one first.
+    :param rendition: The clip's one video level, with the sound in it.
     :param key: The content key the clip is sealed under.
     :param start: When the clip's first picture was taken, Unix seconds.
     :param sensor_id: The sensor the clip comes from, ``None`` leaves the
         line out.
     """
-    if not renditions:
-        raise CmafError("a clip needs a rendition")
     lines = [
         "#EXTM3U",
         f"#EXT-X-VERSION:{HLS_VERSION}",
@@ -277,21 +234,15 @@ def multivariant_playlist(
             f'#EXT-X-SESSION-DATA:DATA-ID="{SENSOR_DATA_ID}",'
             f'VALUE="{str(sensor_id).upper()}"'
         )
-    lines.append("")
-    for rendition in renditions:
-        attributes = [
-            f"BANDWIDTH={rendition.bandwidth}",
-            f"AVERAGE-BANDWIDTH={rendition.average_bandwidth}",
-            f"RESOLUTION={rendition.width}x{rendition.height}",
-        ]
-        if rendition.frame_rate is not None:
-            attributes.append(f"FRAME-RATE={rendition.frame_rate:.3f}")
-        attributes.append(f'CODECS="{rendition.codecs}"')
-        lines += [
-            f"#EXT-X-STREAM-INF:{','.join(attributes)}",
-            f"{rendition.name}/{PLAYLIST_NAME}",
-            "",
-        ]
+    lines += [
+        "",
+        f"#EXT-X-STREAM-INF:BANDWIDTH={rendition.bandwidth},"
+        f"AVERAGE-BANDWIDTH={rendition.average_bandwidth},"
+        f"RESOLUTION={rendition.width}x{rendition.height},"
+        f'CODECS="{rendition.codecs}"',
+        f"{rendition.name}/{PLAYLIST_NAME}",
+        "",
+    ]
     return "\n".join(lines)
 
 
@@ -669,10 +620,6 @@ def prft_box(ntp: int, media_time: int, track_id: int = 1) -> bytes:
         ``tfdt`` of the fragment for its start.
     :param track_id: The track the media time is of, the video track.
     """
-    if not 0 <= ntp < 1 << 64 or not 0 <= media_time < 1 << 64:
-        raise CmafError("prft time out of range")
-    if not 0 <= track_id < 1 << 32:
-        raise CmafError("prft track ID out of range")
     body = (
         (1 << 24 | PRFT_FLAGS).to_bytes(4, "big")
         + track_id.to_bytes(4, "big")
@@ -687,17 +634,13 @@ class FragmentInfo:
     """What a media fragment says about its video.
 
     :ivar duration: The length of the video in seconds.
-    :ivar decode_time: The decode time of the first picture in seconds,
-        ``None`` without a ``tfdt`` box.
-    :ivar wall_clock: The Unix time the fragment's ``prft`` box states,
+    :ivar ntp: The 64-bit NTP timestamp the fragment's ``prft`` box states,
         ``None`` without one.
-    :ivar ntp: That time as the 64-bit NTP timestamp the box holds.
-    :ivar decode_ticks: The decode time in the video track's timescale.
+    :ivar decode_ticks: The decode time of the first picture in the video
+        track's timescale, ``None`` without a ``tfdt`` box.
     """
 
     duration: float
-    decode_time: float | None
-    wall_clock: float | None
     ntp: int | None = None
     decode_ticks: int | None = None
 
@@ -755,7 +698,7 @@ def parse_fragment(fragment: bytes, init: InitInfo) -> FragmentInfo:
     """
     video = init.video
     ticks = 0
-    decode_time: int | None = None
+    decode_ticks: int | None = None
     ntp: int | None = None
     seen = False
     for box in _boxes(fragment):
@@ -770,14 +713,8 @@ def parse_fragment(fragment: bytes, init: InitInfo) -> FragmentInfo:
             run, start = _fragment_ticks(fragment, traf, tfhd, video)
             ticks += run
             if not seen:
-                decode_time = start
+                decode_ticks = start
             seen = True
     if not seen or not ticks:
         raise CmafError("media fragment without video")
-    return FragmentInfo(
-        ticks / video.timescale,
-        None if decode_time is None else decode_time / video.timescale,
-        None if ntp is None else unix_time(ntp),
-        ntp,
-        decode_time,
-    )
+    return FragmentInfo(ticks / video.timescale, ntp, decode_ticks)

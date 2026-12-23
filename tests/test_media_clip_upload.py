@@ -30,7 +30,7 @@ from pyhap.media._clip_upload.uploader import (
 from pyhap.media._ingest import IngestError, PutResult
 from pyhap.media.clip_buffer import Clip, ClipBuffer
 
-from .clip_media import INIT, T0, seconds
+from .clip_media import INIT, T0, seconds, unseal, unseal_text
 from .media_peer import wait_until
 
 # The upload needs the Recording extra.
@@ -246,7 +246,7 @@ def start_time(playlist: bytes) -> str:
         playlist.decode(),
     )
     assert match is not None, playlist
-    return cmaf.unseal_text(KEY, match[1])
+    return unseal_text(KEY, match[1])
 
 
 # --- One clip ----------------------------------------------------------------
@@ -266,7 +266,7 @@ async def test_clip_is_cut_out_of_the_recording(
     bench.uploader.stop(first)
     await wait_until(lambda: ("stopped", 7) in bench.log)
     assert [
-        cmaf.unseal(KEY, bench.sink.body(f"session_7/video/{cmaf.segment_name(index)}"))
+        unseal(KEY, bench.sink.body(f"session_7/video/{cmaf.segment_name(index)}"))
         for index in range(2)
     ] == [payload(1), payload(2)]
     # The other clip goes on.
@@ -320,12 +320,10 @@ async def test_clip_is_sent_in_order(bench: Bench) -> None:
     assert sink.body(f"session_7/{PLAYLIST}") == (
         cmaf.media_playlist("video", KEY, _TARGET_DURATION, [2.0, 2.0, 2.0]).encode()
     )
-    assert cmaf.unseal(KEY, sink.body(f"session_7/{INIT_NAME}")) == (
-        cmaf.cmaf_header(INIT)
-    )
+    assert unseal(KEY, sink.body(f"session_7/{INIT_NAME}")) == (cmaf.cmaf_header(INIT))
     for index in range(3):
         sealed = sink.body(f"session_7/video/{cmaf.segment_name(index)}")
-        assert cmaf.unseal(KEY, sealed) == payload(index)
+        assert unseal(KEY, sealed) == payload(index)
     # Nothing left the camera unsealed.
     for _, body, _ in sink.objects:
         assert payload(0)[:16] not in body
@@ -492,12 +490,10 @@ async def test_long_clip_is_cut(bench: Bench) -> None:
     assert start_time(sink.body("session_101/index.m3u8")) == (
         cmaf.start_time_text(cmaf.unix_time(cut))
     )
-    assert cmaf.unseal(KEY, sink.body(f"session_101/{INIT_NAME}")) == (
+    assert unseal(KEY, sink.body(f"session_101/{INIT_NAME}")) == (
         cmaf.cmaf_header(INIT)
     )
-    assert cmaf.unseal(KEY, sink.body("session_101/video/segment_1001.m4s")) == (
-        payload(3)
-    )
+    assert unseal(KEY, sink.body("session_101/video/segment_1001.m4s")) == (payload(3))
     # The clips meet end to end, no fragment is in both or in neither.
     clip.stop(T0 + seconds(10.0))
     await bench.idle(uploader)

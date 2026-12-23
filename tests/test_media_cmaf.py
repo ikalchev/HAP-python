@@ -14,12 +14,12 @@ import json
 from types import SimpleNamespace
 import uuid
 
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import pytest
 
 from pyhap.media import _cmaf as cmaf
-from pyhap.media._cmaf import CmafError, ContentKey, Rendition
+from pyhap.media._cmaf import CmafError, Rendition
 
+from .clip_media import box, unseal, unseal_text
 from .webrtc_helpers import load_vectors
 
 MEDIA = load_vectors("cmaf_fragments.json")
@@ -62,12 +62,6 @@ def media(name: str) -> tuple[bytes, list[bytes]]:
     )
 
 
-def box(kind: bytes, *parts: bytes) -> bytes:
-    """Build an MP4 box."""
-    body = b"".join(parts)
-    return (8 + len(body)).to_bytes(4, "big") + kind + body
-
-
 def test_content_key() -> None:
     """Test the content key is derived from the Camera Key and named by its number."""
     assert KEY.key.hex() == CONTENT_KEY
@@ -94,7 +88,7 @@ def fixed_iv(monkeypatch: pytest.MonkeyPatch) -> bytes:
 def test_sealed_segment_known_answer(fixed_iv: bytes) -> None:
     """Test a segment is sealed to the bytes an independent AES-256-GCM gives."""
     sealed = bytes.fromhex(SEALED_SEGMENT)
-    assert cmaf.unseal(KEY, sealed) == SEGMENT
+    assert unseal(KEY, sealed) == SEGMENT
     assert cmaf.seal(KEY, SEGMENT) == sealed
     assert sealed[:16] == fixed_iv
 
@@ -102,18 +96,9 @@ def test_sealed_segment_known_answer(fixed_iv: bytes) -> None:
 def test_sealed_text_known_answer(fixed_iv: bytes) -> None:
     """Test a session data value is the document an independent seal gives."""
     value = base64.b64encode(SEALED_TEXT_DOCUMENT.encode()).decode()
-    assert cmaf.unseal_text(KEY, value) == START_TEXT
+    assert unseal_text(KEY, value) == START_TEXT
     assert cmaf.seal_text(KEY, START_TEXT) == value
     assert base64.b64decode(json.loads(SEALED_TEXT_DOCUMENT)["iv"]) == fixed_iv
-
-
-def test_content_key_rejects_bad_input() -> None:
-    """Test a short key and a key number past 48 bits are refused."""
-    with pytest.raises(CmafError, match="32 bytes"):
-        cmaf.content_key(CAMERA_KEY[:31], KEY_NUMBER)
-    for number in (-1, 1 << 48):
-        with pytest.raises(CmafError, match="48 bits"):
-            cmaf.content_key(CAMERA_KEY, number)
 
 
 def test_seal_layout() -> None:
@@ -121,48 +106,8 @@ def test_seal_layout() -> None:
     segment = b"moof and mdat" * 100
     sealed = cmaf.seal(KEY, segment)
     assert len(sealed) == 16 + len(segment) + 16
-    assert AESGCM(KEY.key).decrypt(sealed[:16], sealed[16:], None) == segment
-    assert cmaf.unseal(KEY, sealed) == segment
+    assert unseal(KEY, sealed) == segment
     assert cmaf.seal(KEY, segment)[:16] != sealed[:16]
-
-
-def test_unseal_rejects_tampering() -> None:
-    """Test a changed byte, another key and a stub do not open."""
-    sealed = bytearray(cmaf.seal(KEY, b"segment"))
-    sealed[20] ^= 1
-    with pytest.raises(CmafError, match="does not open"):
-        cmaf.unseal(KEY, bytes(sealed))
-    other = cmaf.content_key(bytes(32), KEY_NUMBER)
-    with pytest.raises(CmafError, match="does not open"):
-        cmaf.unseal(other, cmaf.seal(KEY, b"segment"))
-    with pytest.raises(CmafError, match="too short"):
-        cmaf.unseal(KEY, bytes(31))
-
-
-def test_seal_text() -> None:
-    """Test the sealed session data value and its field order."""
-    value = cmaf.seal_text(KEY, "2026-01-15T18:30:05.321Z")
-    document = json.loads(base64.b64decode(value))
-    assert list(document) == ["method", "iv", "ciphertext", "tag", "kid"]
-    assert document["method"] == "AES-256-GCM"
-    assert document["kid"] == "3a94c1f07be24000"
-    assert len(base64.b64decode(document["iv"])) == 16
-    assert len(base64.b64decode(document["tag"])) == 16
-    assert cmaf.unseal_text(KEY, value) == "2026-01-15T18:30:05.321Z"
-
-
-@pytest.mark.parametrize("value", ["", "bm8ganNvbg==", "e30=", "not base64!"])
-def test_unseal_text_rejects_garbage(value: str) -> None:
-    """Test a value that is not a sealed text raises CmafError."""
-    with pytest.raises(CmafError):
-        cmaf.unseal_text(KEY, value)
-
-
-def test_unseal_text_rejects_another_key() -> None:
-    """Test a text sealed under another key does not open."""
-    other = ContentKey(bytes(32), KEY.key_id)
-    with pytest.raises(CmafError):
-        cmaf.unseal_text(other, cmaf.seal_text(KEY, "text"))
 
 
 def test_start_time_text() -> None:
@@ -177,12 +122,12 @@ def test_start_time_text_needs_a_date(start: float) -> None:
     with pytest.raises(CmafError, match="no date"):
         cmaf.start_time_text(start)
     with pytest.raises(CmafError, match="no date"):
-        cmaf.multivariant_playlist([RENDITION], KEY, start)
+        cmaf.multivariant_playlist(RENDITION, KEY, start)
 
 
 def test_multivariant_playlist() -> None:
     """Test the multivariant playlist of one rendition."""
-    playlist = cmaf.multivariant_playlist([RENDITION], KEY, 1796457330.235, SENSOR)
+    playlist = cmaf.multivariant_playlist(RENDITION, KEY, 1796457330.235, SENSOR)
     lines = playlist.split("\n")
     sealed = (
         lines[4]
@@ -191,7 +136,7 @@ def test_multivariant_playlist() -> None:
         )
         .removesuffix('"')
     )
-    assert cmaf.unseal_text(KEY, sealed) == "2026-12-05T07:55:30.235Z"
+    assert unseal_text(KEY, sealed) == "2026-12-05T07:55:30.235Z"
     assert lines[:4] + lines[5:] == [
         "#EXTM3U",
         "#EXT-X-VERSION:11",
@@ -205,29 +150,7 @@ def test_multivariant_playlist() -> None:
         "high/index.m3u8",
         "",
     ]
-
-
-def test_multivariant_playlist_levels() -> None:
-    """Test several renditions, a frame rate and no sensor line."""
-    low = Rendition("low", "hvc1.1.6.L63.B0", 214000, 204000, 640, 360, 30000 / 1001)
-    playlist = cmaf.multivariant_playlist([RENDITION, low], KEY, 0)
-    assert "sensor-id" not in playlist
-    assert playlist.split("\n")[6:] == [
-        "#EXT-X-STREAM-INF:BANDWIDTH=5000000,AVERAGE-BANDWIDTH=4500000,"
-        'RESOLUTION=3840x2160,CODECS="hvc1.1.6.L150.B0,mp4a.40.2"',
-        "high/index.m3u8",
-        "",
-        "#EXT-X-STREAM-INF:BANDWIDTH=214000,AVERAGE-BANDWIDTH=204000,"
-        'RESOLUTION=640x360,FRAME-RATE=29.970,CODECS="hvc1.1.6.L63.B0"',
-        "low/index.m3u8",
-        "",
-    ]
-
-
-def test_multivariant_playlist_needs_a_rendition() -> None:
-    """Test a clip without a rendition is refused."""
-    with pytest.raises(CmafError, match="needs a rendition"):
-        cmaf.multivariant_playlist([], KEY, 0)
+    assert "sensor-id" not in cmaf.multivariant_playlist(RENDITION, KEY, 0)
 
 
 def test_media_playlist() -> None:
@@ -312,14 +235,14 @@ def test_parse_fragment_hevc_aac() -> None:
     init, fragments = media("hevc_aac")
     info = cmaf.parse_init(init)
     first, second = (cmaf.parse_fragment(fragment, info) for fragment in fragments)
-    assert (first.duration, first.decode_time) == (1.0, 0.0)
-    assert (second.duration, second.decode_time) == (1.0, 1.0)
-    assert first.wall_clock is not None
-    assert second.wall_clock is not None
-    assert 1.7e9 < first.wall_clock <= second.wall_clock < 1.9e9
+    assert (first.duration, first.decode_ticks) == (1.0, 0)
+    assert (second.duration, second.decode_ticks) == (1.0, info.video.timescale)
+    # The time ffmpeg's own prft box states.
+    assert second.ntp == int.from_bytes(fragments[1][16:24], "big")
+    assert first.ntp is not None
+    assert 1.7e9 < cmaf.unix_time(first.ntp) <= cmaf.unix_time(second.ntp) < 1.9e9
     whole = cmaf.parse_fragment(fragments[0] + fragments[1], info)
-    assert (whole.duration, whole.decode_time) == (2.0, 0.0)
-    assert whole.wall_clock == first.wall_clock
+    assert whole == cmaf.FragmentInfo(2.0, first.ntp, 0)
 
 
 def test_ntp_time_round_trip() -> None:
@@ -358,13 +281,6 @@ def test_prft_box_layout() -> None:
         "eebe430080000000" + "000000000002a300"
     )
     assert cmaf.prft_box(ntp, 0, track_id=2)[12:16] == bytes.fromhex("00000002")
-    with pytest.raises(CmafError, match="out of range"):
-        cmaf.prft_box(1 << 64, 0)
-    with pytest.raises(CmafError, match="out of range"):
-        cmaf.prft_box(ntp, -1)
-    for track_id in (-1, 1 << 32):
-        with pytest.raises(CmafError, match="track ID out of range"):
-            cmaf.prft_box(ntp, 0, track_id)
 
 
 def test_prft_box_is_read_back() -> None:
@@ -378,32 +294,17 @@ def test_prft_box_is_read_back() -> None:
     dated = cmaf.parse_fragment(
         cmaf.prft_box(ntp, plain.decode_ticks) + fragments[1], info
     )
-    assert dated.ntp == ntp
-    assert dated.wall_clock == 1796457600.75
-    assert (dated.duration, dated.decode_ticks) == (
-        plain.duration,
-        plain.decode_ticks,
-    )
-
-
-def test_parse_fragment_reads_ffmpeg_prft() -> None:
-    """Test the exact time and the decode time in ticks of ffmpeg's fragments."""
-    init, fragments = media("hevc_aac")
-    info = cmaf.parse_init(init)
-    second = cmaf.parse_fragment(fragments[1], info)
-    assert second.decode_ticks == info.video.timescale
-    assert second.ntp == int.from_bytes(fragments[1][16:24], "big")
-    assert second.wall_clock == cmaf.unix_time(second.ntp)
+    assert dated == cmaf.FragmentInfo(plain.duration, ntp, plain.decode_ticks)
 
 
 def test_parse_fragment_without_prft() -> None:
-    """Test a fragment without a prft box has no wall clock."""
+    """Test a fragment without a prft box has no time."""
     init, fragments = media("h264_opus")
     info = cmaf.parse_init(init)
     first, second = (cmaf.parse_fragment(fragment, info) for fragment in fragments)
-    assert first.wall_clock is None
-    assert first.decode_time == 0.0
-    assert second.decode_time == pytest.approx(first.duration)
+    assert first.ntp is None
+    assert first.decode_ticks == 0
+    assert second.decode_ticks == first.duration * info.video.timescale
     assert first.duration + second.duration == pytest.approx(2.0, abs=0.05)
 
 
@@ -419,7 +320,7 @@ def test_parse_fragment_default_sample_duration() -> None:
         (20).to_bytes(4, "big"),
     )
     moof = box(b"moof", box(b"traf", plain, run))
-    assert cmaf.parse_fragment(moof, info) == cmaf.FragmentInfo(1.0, None, None)
+    assert cmaf.parse_fragment(moof, info) == cmaf.FragmentInfo(1.0)
     moof = box(b"moof", box(b"traf", stated, run))
     assert cmaf.parse_fragment(moof, info).duration == 0.5
 
@@ -607,5 +508,3 @@ def test_names() -> None:
     assert cmaf.segment_name(0) == "segment_1001.m4s"
     assert cmaf.segment_name(9) == "segment_1010.m4s"
     assert cmaf.init_name("high") == "high.init"
-    with pytest.raises(CmafError, match="count from 0"):
-        cmaf.segment_name(-1)

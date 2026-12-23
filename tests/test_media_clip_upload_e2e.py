@@ -12,7 +12,7 @@ from pyhap.media._clip_upload.uploader import _TARGET_DURATION, ClipUploader
 from pyhap.media._ingest import user_agent
 from pyhap.media.clip_buffer import ClipBuffer
 
-from .clip_media import INIT, T0
+from .clip_media import INIT, T0, unseal
 from .media_peer import wait_until
 from .test_media_clip_upload import (
     CAMERA_KEY,
@@ -114,8 +114,8 @@ async def test_clips_reach_the_publishing_point(
         cmaf.PLAYLIST_CONTENT_TYPE,
     ]
     assert start_time(requests[0].body) == cmaf.start_time_text(cmaf.unix_time(T0))
-    assert cmaf.unseal(KEY, requests[2].body) == cmaf.cmaf_header(INIT)
-    assert [cmaf.unseal(KEY, request.body) for request in requests[3:6]] == [
+    assert unseal(KEY, requests[2].body) == cmaf.cmaf_header(INIT)
+    assert [unseal(KEY, request.body) for request in requests[3:6]] == [
         payload(0),
         payload(1),
         payload(2),

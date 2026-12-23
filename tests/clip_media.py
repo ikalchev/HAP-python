@@ -1,14 +1,21 @@
-"""Fragmented MP4 for the clip tests: a real init segment, built fragments."""
+"""Fragmented MP4 for the clip tests: a real init segment, built fragments.
+
+Also opens what a camera sealed, as a home hub does.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import base64
 from collections.abc import Callable
+import json
 import sys
 from typing import Any
 
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import pytest
+
+from pyhap.media._cmaf import ContentKey
 
 from .webrtc_helpers import load_vectors
 
@@ -45,6 +52,25 @@ def fragment(
     trun = box(b"trun", bytes(4), (1).to_bytes(4, "big"))
     moof = box(b"moof", box(b"mfhd", bytes(8)), box(b"traf", tfhd, tfdt, trun))
     return moof + box(b"mdat", payload)
+
+
+def unseal(key: ContentKey, sealed: bytes) -> bytes:
+    """Open a sealed segment: the IV, the ciphertext and the tag."""
+    return AESGCM(key.key).decrypt(sealed[:16], sealed[16:], None)
+
+
+def unseal_text(key: ContentKey, value: str) -> str:
+    """Open the value of an encrypted ``EXT-X-SESSION-DATA`` line."""
+    document = json.loads(base64.b64decode(value, validate=True))
+    assert list(document) == ["method", "iv", "ciphertext", "tag", "kid"]
+    assert document["method"] == "AES-256-GCM"
+    assert document["kid"] == key.hex_id
+    iv, ciphertext, tag = (
+        base64.b64decode(document[name], validate=True)
+        for name in ("iv", "ciphertext", "tag")
+    )
+    assert (len(iv), len(tag)) == (16, 16)
+    return AESGCM(key.key).decrypt(iv, ciphertext + tag, None).decode()
 
 
 def seconds(value: float) -> int:
