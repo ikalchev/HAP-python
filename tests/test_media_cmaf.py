@@ -231,18 +231,14 @@ def test_parse_init_h264_opus() -> None:
 
 
 def test_parse_fragment_hevc_aac() -> None:
-    """Test a fragment's length, decode time and wall clock."""
+    """Test a fragment's length and decode time."""
     init, fragments = media("hevc_aac")
     info = cmaf.parse_init(init)
     first, second = (cmaf.parse_fragment(fragment, info) for fragment in fragments)
     assert (first.duration, first.decode_ticks) == (1.0, 0)
     assert (second.duration, second.decode_ticks) == (1.0, info.video.timescale)
-    # The time ffmpeg's own prft box states.
-    assert second.ntp == int.from_bytes(fragments[1][16:24], "big")
-    assert first.ntp is not None
-    assert 1.7e9 < cmaf.unix_time(first.ntp) <= cmaf.unix_time(second.ntp) < 1.9e9
     whole = cmaf.parse_fragment(fragments[0] + fragments[1], info)
-    assert whole == cmaf.FragmentInfo(2.0, first.ntp, 0)
+    assert whole == cmaf.FragmentInfo(2.0, 0)
 
 
 def test_ntp_time_round_trip() -> None:
@@ -283,26 +279,18 @@ def test_prft_box_layout() -> None:
     assert cmaf.prft_box(ntp, 0, track_id=2)[12:16] == bytes.fromhex("00000002")
 
 
-def test_prft_box_is_read_back() -> None:
-    """Test parse_fragment reads the time a written prft box states."""
-    init, fragments = media("h264_opus")
-    info = cmaf.parse_init(init)
-    plain = cmaf.parse_fragment(fragments[1], info)
-    assert plain.ntp is None
-    assert plain.decode_ticks is not None
-    ntp = cmaf.ntp_time(1796457600.75)
-    dated = cmaf.parse_fragment(
-        cmaf.prft_box(ntp, plain.decode_ticks) + fragments[1], info
-    )
-    assert dated == cmaf.FragmentInfo(plain.duration, ntp, plain.decode_ticks)
+def test_prft_box_needs_a_time_of_64_bits() -> None:
+    """Test a decode time damaged media adds up to is refused with CmafError."""
+    cmaf.prft_box(0, (1 << 64) - 1)
+    with pytest.raises(CmafError, match="64 bits"):
+        cmaf.prft_box(0, 1 << 64)
 
 
-def test_parse_fragment_without_prft() -> None:
-    """Test a fragment without a prft box has no time."""
+def test_parse_fragment_h264_opus() -> None:
+    """Test the fragments of a recording follow one another."""
     init, fragments = media("h264_opus")
     info = cmaf.parse_init(init)
     first, second = (cmaf.parse_fragment(fragment, info) for fragment in fragments)
-    assert first.ntp is None
     assert first.decode_ticks == 0
     assert second.decode_ticks == first.duration * info.video.timescale
     assert first.duration + second.duration == pytest.approx(2.0, abs=0.05)
@@ -329,9 +317,9 @@ def test_fields_stay_inside_their_box() -> None:
     """Test a short box is refused, not read into the next one."""
     init, fragments = media("hevc_aac")
     info = cmaf.parse_init(init)
-    short_prft = box(b"prft", bytes(12))
+    short = box(b"moof", box(b"traf", box(b"tfhd", bytes(4)), box(b"trun", bytes(8))))
     with pytest.raises(CmafError, match="truncated"):
-        cmaf.parse_fragment(short_prft + fragments[0], info)
+        cmaf.parse_fragment(short + fragments[0], info)
     with pytest.raises(CmafError, match="no video track"):
         _ = cmaf.InitInfo(info.tracks[1:]).video
 

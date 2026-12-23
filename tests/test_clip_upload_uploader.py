@@ -650,7 +650,13 @@ async def test_failed_clip_is_closed_with_what_was_sent(
             "video", KEY, _TARGET_DURATION, [2.0, 2.0] if taken else None
         ).encode()
     )
-    assert ("stays without a closing playlist" in caplog.text) is not taken
+    # The clip has had its warning, this one is for the curious.
+    unclosed = [
+        record.levelname
+        for record in caplog.records
+        if "stays without a closing playlist" in record.getMessage()
+    ]
+    assert unclosed == ([] if taken else ["DEBUG"])
 
 
 @pytest.mark.parametrize("abort", [True, False])
@@ -784,8 +790,11 @@ async def test_failed_report_does_not_crash(
 # --- Shutdown and unpairing --------------------------------------------------
 
 
-async def test_close_ends_the_uploads(bench: Bench) -> None:
+async def test_close_ends_the_uploads(
+    bench: Bench, caplog: pytest.LogCaptureFixture
+) -> None:
     """Verify shutdown ends a started session with the fragments sent."""
+    caplog.set_level(logging.INFO)
     sink = bench.sink
     sink.gates["segment_1002"] = asyncio.Event()
     started, opening = recording_of(3).clip(T0), recording_of(3).clip(T0)
@@ -799,6 +808,7 @@ async def test_close_ends_the_uploads(bench: Bench) -> None:
     assert bench.uploader.running == 3
     await bench.uploader.close()
     assert bench.uploader.running == 0
+    assert "Clip 7 uploaded: 1 fragments, 2.0 s" in caplog.text
     # Session 8 had not started, clip 9 had no fragment yet.
     assert bench.events() == [
         ("started", 7),

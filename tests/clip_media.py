@@ -54,6 +54,12 @@ def fragment(
     return moof + box(b"mdat", payload)
 
 
+def ntp_of(dated: bytes) -> int:
+    """The time the ``prft`` box in front of a fragment states."""
+    assert dated[4:8] == b"prft"
+    return int.from_bytes(dated[16:24], "big")
+
+
 def unseal(key: ContentKey, sealed: bytes) -> bytes:
     """Open a sealed segment: the IV, the ciphertext and the tag."""
     return AESGCM(key.key).decrypt(sealed[:16], sealed[16:], None)

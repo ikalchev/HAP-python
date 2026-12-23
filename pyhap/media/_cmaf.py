@@ -78,7 +78,7 @@ _OPUS_ENTRY = b"Opus"
 
 
 class CmafError(ValueError):
-    """The media or the key cannot be packaged."""
+    """The media cannot be packaged."""
 
 
 # Encryption.
@@ -619,7 +619,10 @@ def prft_box(ntp: int, media_time: int, track_id: int = 1) -> bytes:
     :param media_time: The decode time in the track's timescale, the
         ``tfdt`` of the fragment for its start.
     :param track_id: The track the media time is of, the video track.
+    :raises CmafError: The media time does not fit the box.
     """
+    if media_time >> 64:
+        raise CmafError("the decode time does not fit into 64 bits")
     body = (
         (1 << 24 | PRFT_FLAGS).to_bytes(4, "big")
         + track_id.to_bytes(4, "big")
@@ -634,14 +637,11 @@ class FragmentInfo:
     """What a media fragment says about its video.
 
     :ivar duration: The length of the video in seconds.
-    :ivar ntp: The 64-bit NTP timestamp the fragment's ``prft`` box states,
-        ``None`` without one.
     :ivar decode_ticks: The decode time of the first picture in the video
         track's timescale, ``None`` without a ``tfdt`` box.
     """
 
     duration: float
-    ntp: int | None = None
     decode_ticks: int | None = None
 
 
@@ -691,19 +691,15 @@ def _fragment_ticks(
 def parse_fragment(fragment: bytes, init: InitInfo) -> FragmentInfo:
     """Measure a media fragment: one or more ``moof`` and ``mdat`` pairs.
 
-    :param fragment: The fragment, with a ``prft`` box in front of a
-        ``moof`` box if the recording writes one.
+    :param fragment: The fragment. Boxes in front of a ``moof`` are skipped.
     :param init: The tracks of the fragment's initialization segment.
     :raises CmafError: The fragment is malformed or holds no video.
     """
     video = init.video
     ticks = 0
     decode_ticks: int | None = None
-    ntp: int | None = None
     seen = False
     for box in _boxes(fragment):
-        if box.kind == b"prft" and ntp is None:
-            ntp = _field(fragment, box, 8, 8)
         if box.kind != b"moof":
             continue
         for traf in _children(fragment, box):
@@ -717,4 +713,4 @@ def parse_fragment(fragment: bytes, init: InitInfo) -> FragmentInfo:
             seen = True
     if not seen or not ticks:
         raise CmafError("media fragment without video")
-    return FragmentInfo(ticks / video.timescale, ntp, decode_ticks)
+    return FragmentInfo(ticks / video.timescale, decode_ticks)

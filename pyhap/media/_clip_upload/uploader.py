@@ -203,7 +203,7 @@ class ClipUploader:
         if len(self._runs) >= _MAX_UPLOADS:
             raise RuntimeError("The clip uploader takes no more clips at once")
         run = _Run(upload, self.clip_buffer.clip(upload.start))
-        task = asyncio.get_running_loop().create_task(self._upload(run, run.clip))
+        task = asyncio.get_running_loop().create_task(self._upload(run))
         self._runs[task] = run
         task.add_done_callback(self._done)
 
@@ -278,15 +278,16 @@ class ClipUploader:
 
     # --- One clip ----------------------------------------------------------------
 
-    async def _upload(self, run: _Run, clip: Clip) -> None:
+    async def _upload(self, run: _Run) -> None:
         """Send the clip, cut into sessions where it grows too long."""
+        clip = run.clip
         credentials = run.upload.credentials
         sink: _ClipSink | None = None
         try:
             sink = self._connect(credentials, self._user_agent())
             key = cmaf.content_key(credentials.camera_key, credentials.key_number)
             async with contextlib.aclosing(aiter(clip)) as fragments:
-                await self._sessions(run, clip, fragments, sink, key)
+                await self._sessions(run, fragments, sink, key)
             if not run.upload.ended:
                 # Nothing to send: the hub named fragments that are gone.
                 logger.info(
@@ -299,7 +300,7 @@ class ClipUploader:
                 and sink is not None
                 and await self._close_early(sink, run)
             ):
-                self.controller.session_stopped(run.upload)
+                self._complete(run)
             raise
         except Exception as err:  # noqa: BLE001
             self._log_failure(run, err)
@@ -318,18 +319,19 @@ class ClipUploader:
     async def _sessions(
         self,
         run: _Run,
-        clip: Clip,
         fragments: AsyncGenerator[ClipFragment, None],
         sink: _ClipSink,
         key: cmaf.ContentKey,
     ) -> None:
+        clip = run.clip
         init: cmaf.InitInfo | None = None
         async for fragment in fragments:
             session = run.session
             if session is not None and not session.takes(
                 fragment, self.max_clip_seconds
             ):
-                await self._finish(sink, run)
+                await self._put_closing_playlist(sink, session)
+                self._complete(run)
                 if not clip._before_stop(fragment, first=False):
                     # The hub stopped the clip here in the meantime.
                     return
@@ -337,17 +339,18 @@ class ClipUploader:
                 logger.info(
                     "Clip %d carries on as clip %d", session.number, run.upload.number
                 )
-            if run.session is None:
+                session = None
+            if session is None:
                 if init is None:
                     init = cmaf.parse_init(clip.init)
-                run.session = _Session(
+                session = run.session = _Session(
                     run.upload.number,
                     key,
                     fragment.start,
                     max(_TARGET_DURATION, math.ceil(fragment.duration)),
                 )
-                await self._open(sink, run, run.session, init, clip.init, fragment)
-            session = run.session
+                await self._open(sink, session, init, clip.init, fragment)
+                self.controller.session_started(run.upload)
             await self._put(
                 sink,
                 session,
@@ -361,20 +364,20 @@ class ClipUploader:
             # for, so it must not be closed as if it were.
             raise _UploadFailed("the upload fell behind the recording")
         if run.session is not None:
-            await self._finish(sink, run)
+            await self._put_closing_playlist(sink, run.session)
+            self._complete(run)
         if clip.reason not in _WHOLE:
             logger.warning("Clip %d ended early: %s", run.upload.number, clip.reason)
 
     async def _open(
         self,
         sink: _ClipSink,
-        run: _Run,
         session: _Session,
         init: cmaf.InitInfo,
         init_segment: bytes,
         first: ClipFragment,
     ) -> None:
-        """Send what a session starts with and tell the controller."""
+        """Send what a session starts with."""
         rate = math.ceil(len(first.data) * 8 / max(first.duration, 0.001))
         rendition = cmaf.Rendition(
             _RENDITION,
@@ -409,14 +412,11 @@ class ClipUploader:
             cmaf.seal(key, cmaf.cmaf_header(init_segment)),
             cmaf.INIT_CONTENT_TYPE,
         )
-        self.controller.session_started(run.upload)
 
-    async def _finish(self, sink: _ClipSink, run: _Run) -> None:
-        """Send the closing playlist of the run's session, tell the controller."""
-        session = run.session
+    def _complete(self, run: _Run) -> None:
+        """Tell the controller that the run's session is closed."""
+        session, run.session = run.session, None
         assert session is not None  # noqa: S101
-        await self._put_closing_playlist(sink, session)
-        run.session = None
         self.controller.session_stopped(run.upload)
         logger.info(
             "Clip %d uploaded: %d fragments, %.1f s",
@@ -449,7 +449,9 @@ class ClipUploader:
             async with asyncio.timeout(_CLOSE_TIMEOUT):
                 await self._put_closing_playlist(sink, session)
         except Exception as err:  # noqa: BLE001
-            logger.warning(
+            logger.log(
+                # A clip that failed has had its warning.
+                logging.DEBUG if run.cancelled is None else logging.WARNING,
                 "Clip %d stays without a closing playlist: %s",
                 session.number,
                 err if isinstance(err, _UploadFailed) else type(err).__name__,

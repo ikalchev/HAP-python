@@ -42,7 +42,7 @@ from cryptography.hazmat.primitives import serialization
 from pyhap.media import MediaError
 
 if TYPE_CHECKING:
-    from pyhap.media._clip_upload.controller import UploadCredentials
+    from .credentials import UploadCredentials
 
 logger = logging.getLogger(__name__)
 
@@ -202,8 +202,8 @@ class IngestClient:
     ) -> None:
         """Initialize the client; nothing is sent yet.
 
-        :param credentials: What the hub provisioned, checked by the buffer
-            controller. Every object goes below the path of the publishing
+        :param credentials: What the hub provisioned, checked when it was
+            written. Every object goes below the path of the publishing
             point, a query is kept.
         :param user_agent: The ``User-Agent`` of every request, see
             :func:`user_agent`.
@@ -239,7 +239,9 @@ class IngestClient:
             loaded, for example because the directory for temporary files
             cannot be used.
         """
-        url = self._url._replace(path=f"{self._url.path.rstrip('/')}/{path}").geturl()
+        url = self._url._replace(
+            path=f"{self._url.path.removesuffix('/')}/{path}"
+        ).geturl()
         headers = {"content-type": content_type, "user-agent": self._user_agent}
         attempt = 0
         delay = self._retry_delay

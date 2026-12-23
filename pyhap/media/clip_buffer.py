@@ -171,16 +171,6 @@ class Clip:
         return self._init
 
     @property
-    def stop_time(self) -> int | None:
-        """The 64-bit NTP timestamp the clip stops at, ``None`` if not known."""
-        return self._stop
-
-    @property
-    def stopped(self) -> bool:
-        """Whether the hub stopped the clip."""
-        return self._stopped
-
-    @property
     def reason(self) -> ClipEnd | None:
         """Why the clip ended, ``None`` while it runs.
 

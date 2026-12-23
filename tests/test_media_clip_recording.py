@@ -40,6 +40,7 @@ from .clip_media import (
     TIMESCALE,
     catch_timers,
     fragment,
+    ntp_of,
     seconds,
 )
 from .media_hap import GOP_FRAMES
@@ -92,7 +93,7 @@ def test_dater_counts_from_the_origin() -> None:
     for item, source, ticks in zip(dated, plain, (205, 10445, 30925), strict=True):
         assert item.data == cmaf.prft_box(item.start, ticks) + source
         read = cmaf.parse_fragment(item.data, INFO)
-        assert (read.ntp, read.decode_ticks) == (item.start, ticks)
+        assert (ntp_of(item.data), read.decode_ticks) == (item.start, ticks)
         assert read.duration == item.duration
 
 
@@ -130,9 +131,7 @@ def test_dater_without_decode_times() -> None:
     dater = _FragmentDater(INFO, lambda: ORIGIN)
     dated = [dater.date(fragment(None, 2 * TIMESCALE)) for _ in range(3)]
     assert [item.start - T0 for item in dated] == [0, seconds(2.0), seconds(4.0)]
-    assert [cmaf.parse_fragment(item.data, INFO).ntp for item in dated] == [
-        item.start for item in dated
-    ]
+    assert [ntp_of(item.data) for item in dated] == [item.start for item in dated]
     assert dated[2].data[24:32] == (4 * TIMESCALE).to_bytes(8, "big")
 
 
@@ -147,9 +146,7 @@ def test_dater_counts_across_the_end_of_the_ntp_era() -> None:
         era_end,
         era_end + 1.0,
     ]
-    assert [cmaf.parse_fragment(item.data, INFO).ntp for item in dated] == [
-        item.start for item in dated
-    ]
+    assert [ntp_of(item.data) for item in dated] == [item.start for item in dated]
 
 
 def test_dater_refuses_a_fragment_without_video() -> None:
@@ -228,14 +225,16 @@ async def test_packets_replace_boxes_in_front_of_a_fragment() -> None:
 async def test_packets_drop_a_fragment_that_cannot_be_dated(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Verify a fragment without video is left out, the recording goes on."""
+    """Verify a damaged fragment is left out, the recording goes on."""
     delegate = delegate_of()
-    reader = reader_of(INIT, fragment(0), fragment(0, track=2), fragment(TIMESCALE))
+    # The one without a decode time follows a fragment at the last one there is.
+    damaged = [fragment(0, track=2), fragment((1 << 64) - 1), fragment(None)]
+    reader = reader_of(INIT, fragment(0), *damaged, fragment(TIMESCALE))
     with caplog.at_level(logging.WARNING, logger=clip_recording.__name__):
         packets = [p async for p in delegate._packets(reader, lambda: ORIGIN)]
-    assert "cannot be dated" in caplog.text
-    assert len(packets) == 4
-    assert [item.index for item in delegate.clip_buffer.fragments] == [1, 2]
+    assert caplog.text.count("cannot be dated") == 2
+    assert len(packets) == 5
+    assert [item.index for item in delegate.clip_buffer.fragments] == [1, 2, 3]
     await delegate.close()
 
 
@@ -357,7 +356,7 @@ async def test_recording_that_is_still_read_leaves_the_next_alone() -> None:
     # The hub still gets the rest of the old recording, the buffer does not.
     old.feed_data(fragment(TIMESCALE))
     late = await anext(first)
-    assert cmaf.parse_fragment(late.data, INFO).ntp == T0 + seconds(1.0)
+    assert ntp_of(late.data) == T0 + seconds(1.0)
     assert delegate.clip_buffer.fragments == held
     # Its end is not the end of the recording that runs.
     await first.aclose()
@@ -576,16 +575,14 @@ async def test_recording_is_dated_from_its_buffer(
     assert delegate.clip_buffer.recording
     init, first, second = packets
     assert init.data == INIT
-    info = cmaf.parse_fragment(first.data, INFO)
-    assert first.data[4:8] == b"prft"
     assert mpegts.START_CODE + KEYFRAME[0] in first.data
     origin = fake_passthrough[0]
     assert origin is not None
-    assert info.ntp == cmaf.ntp_time(origin)
+    assert ntp_of(first.data) == cmaf.ntp_time(origin)
     if pool.worker is None:
         # The first picture was buffered: it arrived before the hub asked.
         assert wall_clock(origin) < asked
-    assert cmaf.parse_fragment(second.data, INFO).ntp == info.ntp + NTP_SECOND
+    assert ntp_of(second.data) == ntp_of(first.data) + NTP_SECOND
     assert [item.data for item in delegate.clip_buffer.fragments[:2]] == [
         first.data,
         second.data,
@@ -618,7 +615,7 @@ async def test_recording_without_buffer_is_dated_live(
     first = await anext(stream)
     origin = fake_passthrough[0]
     assert origin is not None
-    assert cmaf.parse_fragment(first.data, INFO).ntp == cmaf.ntp_time(origin)
+    assert ntp_of(first.data) == cmaf.ntp_time(origin)
     if pool.worker is None:
         # Its first picture arrived after the hub asked.
         assert asked < wall_clock(origin) <= time.monotonic()
@@ -767,16 +764,12 @@ async def test_real_passthrough_makes_dated_hevc_fragments() -> None:
             # One GOP of the channel, a second, whatever the hub selected.
             assert measured.duration == pytest.approx(1.0, abs=0.1)
         # The times are continuous: each fragment begins where the last ended.
-        for before, after in zip(read, read[1:], strict=False):
-            assert before.ntp is not None
-            assert after.ntp is not None
-            assert after.ntp > before.ntp
-            gap = (after.ntp - before.ntp) / NTP_SECOND
-            assert gap == pytest.approx(before.duration, abs=0.002)
+        times = [cmaf.unix_time(ntp_of(item)) for item in fragments]
+        for before, start, end in zip(read, times, times[1:], strict=False):
+            assert end - start == pytest.approx(before.duration, abs=0.002)
         # The recording begins with the buffer: dated about 3 s before the start,
         # and those fragments arrive at once.
-        assert read[0].ntp is not None
-        assert 2.0 < started - cmaf.unix_time(read[0].ntp) < 4.5
+        assert 2.0 < started - times[0] < 4.5
         assert packets[3][0] < 2.0
         assert [item.data for item in delegate.clip_buffer.fragments] == fragments
     finally:

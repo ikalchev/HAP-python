@@ -189,8 +189,7 @@ async def test_stop_after_a_fragment() -> None:
     await settle()
     clip.stop(at(6.0) + seconds(0.01))
     assert await reading == [2, 3]
-    assert (clip.reason, clip.stop_time) == ("stopped", at(6.0) + seconds(0.01))
-    assert clip.stopped
+    assert clip.reason == "stopped"
     assert clip.ended
     assert buffer.clips == ()
 
@@ -328,7 +327,7 @@ async def test_stop_after_the_clip_ended_with_its_recording(
         clip.stop(at(4.0))
         clip.stop(at(4.0))
     assert caplog.text.count("fragments up to 2.0 s after its stop time") == 1
-    assert (clip.reason, clip.stopped) == ("the recording ended", False)
+    assert clip.reason == "the recording ended"
 
 
 @pytest.mark.parametrize("grace", [0.05, 0.0])
@@ -339,7 +338,6 @@ async def test_recording_ends_without_a_stop(grace: float) -> None:
     buffer.end()
     assert await read(clip) == [1, 2]
     assert clip.reason == "the recording ended"
-    assert not clip.stopped
 
 
 @pytest.mark.parametrize("reading_first", [True, False])
@@ -356,7 +354,7 @@ async def test_stop_without_a_time(reading_first: bool) -> None:
     clip.stop(at(2.0))
     add(buffer, 2)
     assert await reading == [1, 2]
-    assert (clip.reason, clip.stop_time) == ("stopped", None)
+    assert clip.reason == "stopped"
 
 
 async def test_two_clips_in_one_recording() -> None:
