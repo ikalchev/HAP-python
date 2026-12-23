@@ -165,21 +165,27 @@ def test_certificate_without_authority(held: Credentials, hub: Hub) -> None:
     assert (held.for_upload.certificate, held.for_upload.authority) == (leaf, None)
 
 
-@pytest.mark.parametrize("known", [True, False])
 def test_certificate_of_another_authority_is_kept(
-    held: Credentials, hub: Hub, caplog: pytest.LogCaptureFixture, known: bool
+    held: Credentials, hub: Hub, caplog: pytest.LogCaptureFixture
 ) -> None:
     assert held.client_key is not None
-    authority = hub.authority
-    if not known:
-        # A type of key that cryptography does not know.
-        ec_key = bytes.fromhex("06072a8648ce3d0201")
-        assert ec_key in authority
-        authority = authority.replace(ec_key, ec_key[:-1] + b"\x7f")
     other = ec.generate_private_key(ec.SECP256R1())
     leaf = hub.issue(held.client_key.public_key(), signer=other)
-    assert held.write(CERTIFICATE, item(1, leaf) + item(2, authority))
+    assert held.write(CERTIFICATE, item(1, leaf) + item(2, hub.authority))
     assert "not issued by the authority" in caplog.text
+
+
+def test_authority_with_an_unknown_type_of_key(held: Credentials, hub: Hub) -> None:
+    """Verify it is refused: no TLS connection could be made with it."""
+    assert held.client_key is not None
+    before = held.store()
+    ec_key = bytes.fromhex("06072a8648ce3d0201")
+    assert ec_key in hub.authority
+    authority = hub.authority.replace(ec_key, ec_key[:-1] + b"\x7f")
+    leaf = hub.issue(held.client_key.public_key())
+    with pytest.raises(ValueError, match="key of an unknown type"):
+        held.write(CERTIFICATE, item(1, leaf) + item(2, authority))
+    assert held.store() == before
 
 
 # --- Renewal -----------------------------------------------------------------

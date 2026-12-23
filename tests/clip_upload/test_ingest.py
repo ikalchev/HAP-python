@@ -124,6 +124,20 @@ async def test_put_sends_object_over_http2(
     assert request.client_certificate == pki.client_certificate
 
 
+async def test_address_keeps_its_path(pki: Pki, server: IngestServer) -> None:
+    """Test one slash joins the object to the path, whatever the path is."""
+    for path in ("", "/", "/a", "/a/", "/a//"):
+        async with pki.client(f"https://localhost:{server.port}{path}") as client:
+            assert (await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)).ok
+    assert [request.path for request in server.requests] == [
+        "/s/index.m3u8",
+        "/s/index.m3u8",
+        "/a/s/index.m3u8",
+        "/a/s/index.m3u8",
+        "/a//s/index.m3u8",
+    ]
+
+
 async def test_already_held_is_ok(server: IngestServer, client: IngestClient) -> None:
     """Test 208, the answer to an object the session holds, counts as taken."""
     server.statuses["index.m3u8"] = [208]

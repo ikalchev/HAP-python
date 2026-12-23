@@ -225,7 +225,10 @@ class Credentials:
             issuer = _load_authority(authority)
             try:
                 leaf.verify_directly_issued_by(issuer)
-            except (ValueError, TypeError, InvalidSignature, UnsupportedAlgorithm):
+            except UnsupportedAlgorithm:
+                # No TLS connection could be made with it.
+                raise ValueError("the authority has a key of an unknown type") from None
+            except (ValueError, TypeError, InvalidSignature):
                 # Kept: the service decides whether it takes the chain.
                 logger.warning(
                     "The client certificate is not issued by the authority it came with"

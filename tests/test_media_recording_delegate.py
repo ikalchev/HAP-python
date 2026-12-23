@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import AsyncIterator, Callable
 import sys
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -474,6 +475,26 @@ async def test_failed_start_releases_the_channel(
     with pytest.raises(KeyError):
         await stream.__anext__()
     assert pool.counts() == {}
+
+
+async def test_cancelled_release_gives_the_channel_back(pool: SourcePool) -> None:
+    """Verify a recorder that takes its time to close does not keep the channel."""
+    closing = asyncio.Event()
+
+    async def close() -> None:
+        closing.set()
+        await asyncio.Event().wait()
+
+    delegate = RecordingMediaDelegate(Provider(pool), MEDIUM)
+    lease = Mock(release=AsyncMock())
+    delegate._recorder = Mock(recording=False, close=close)
+    delegate._lease = lease
+    releasing = asyncio.ensure_future(delegate._release())
+    await closing.wait()
+    releasing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await releasing
+    lease.release.assert_awaited_once()
 
 
 async def test_ending_recording_keeps_the_next_one(
