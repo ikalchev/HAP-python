@@ -98,7 +98,7 @@ class Rig:
     ) -> None:
         self.log: list[tuple[Any, ...]] = []
         self.sink = Sink(self.log)
-        monkeypatch.setattr(clip_upload, "_ingest_client", self._connect)
+        monkeypatch.setattr(ingest, "IngestClient", self._connect)
         self.recording = recording or recording_delegate()
         self.camera = Camera(
             options_of({"delegate": self.recording, "upload": True}), driver, "Cam"
@@ -111,9 +111,7 @@ class Rig:
         self.uploader = controller.uploader
         self.clip_buffer = self.recording.clip_buffer
 
-    def _connect(
-        self, credentials: cb.UploadCredentials, agent: str, timeout: float
-    ) -> Sink:
+    def _connect(self, credentials: cb.UploadCredentials, agent: str) -> Sink:
         self.sink.credentials, self.sink.agent = credentials, agent
         return self.sink
 

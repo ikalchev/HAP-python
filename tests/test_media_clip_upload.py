@@ -1148,64 +1148,6 @@ def test_uploader_needs_the_recording_extra(
         bench.make()
 
 
-def test_default_connection_is_an_ingest_client(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    made: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-    monkeypatch.setattr(
-        ingest, "IngestClient", lambda *args, **kwargs: made.append((args, kwargs))
-    )
-    credentials = UploadCredentials(
-        CREDENTIALS.client_key,
-        b"certificate",
-        b"authority",
-        CAMERA_KEY,
-        KEY_NUMBER,
-        CREDENTIALS.publishing_point,
-        (b"one", b"two"),
-    )
-    clip_upload._ingest_client(credentials, AGENT, ingest.DEFAULT_TIMEOUT)
-    clip_upload._ingest_client(CREDENTIALS, AGENT, ingest.DEFAULT_TIMEOUT)
-    assert made == [
-        (
-            (CREDENTIALS.publishing_point, CREDENTIALS.client_key, b"certificate"),
-            {
-                "user_agent": AGENT,
-                "timeout": ingest.DEFAULT_TIMEOUT,
-                "certificate_chain": [b"authority"],
-                "server_authorities": [b"one", b"two"],
-            },
-        ),
-        (
-            (CREDENTIALS.publishing_point, CREDENTIALS.client_key, b"certificate"),
-            {
-                "user_agent": AGENT,
-                "timeout": ingest.DEFAULT_TIMEOUT,
-                "certificate_chain": [],
-                "server_authorities": [],
-            },
-        ),
-    ]
-
-
-def test_timeout_reaches_the_ingest_client(
-    bench: Bench, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Verify an application can give the uploads more time."""
-    made: list[dict[str, Any]] = []
-    monkeypatch.setattr(ingest, "require_http2", lambda: None)
-    monkeypatch.setattr(
-        ingest, "IngestClient", lambda *args, **kwargs: made.append(kwargs)
-    )
-    controller = cast(BufferController, bench.controller)
-    for uploader in (
-        ClipUploader(controller, ClipBuffer(), user_agent=bench.agent),
-        ClipUploader(controller, ClipBuffer(), user_agent=bench.agent, timeout=90.0),
-    ):
-        uploader._connect(CREDENTIALS, AGENT)
-    assert [kwargs["timeout"] for kwargs in made] == [ingest.DEFAULT_TIMEOUT, 90.0]
-
-
 def test_closing_playlist_has_time_for_a_new_connection() -> None:
     """Verify the time to close a clip covers connecting anew.
 

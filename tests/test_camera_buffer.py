@@ -29,7 +29,6 @@ from pyhap.characteristic import Characteristic
 from pyhap.const import HAP_SERVER_STATUS
 from pyhap.encoder import AccessoryEncoder
 from pyhap.errors import HapStatusError
-from pyhap.media import _ingest as ingest
 from pyhap.media._clip_upload import controller as cb
 from pyhap.media._clip_upload.uploader import ClipUploader
 from pyhap.media.clip_buffer import ClipBuffer
@@ -461,18 +460,8 @@ def test_publishing_point_value() -> None:
         (f"https:///{TOKEN}/", False),
     ],
 )
-def test_publishing_point_is_an_address_the_upload_takes(
-    hub: Hub, url: str, taken: bool
-) -> None:
+def test_publishing_point_is_a_plain_https_address(url: str, taken: bool) -> None:
     """Verify a camera never looks provisioned with an address it cannot use."""
-    key = ec.generate_private_key(ec.SECP256R1())
-    try:
-        ingest.IngestClient(url, key, hub.issue(key.public_key()), user_agent="test")
-    except ValueError as error:
-        assert "plain https address" in str(error)
-        assert not taken
-    else:
-        assert taken
     data = item(1, url.encode())
     if taken:
         assert cb._PublishingPoint.decode(data).url == url

@@ -3,22 +3,7 @@
 A camera that uploads its own recordings sends every object of a clip, the
 playlists, the initialization segments and the media segments, with one
 ``PUT`` each to the publishing point the hub provisioned. :class:`IngestClient`
-is that connection::
-
-    client = IngestClient(
-        publishing_point,
-        client_key,
-        client_certificate,
-        certificate_chain=[issuer],
-        server_authorities=authorities,
-        user_agent=user_agent("ExampleCam/1.2.0", "Example", "Model One", "4.5.6"),
-    )
-    result = await client.put(
-        "session_7/index.m3u8", playlist, "application/vnd.apple.mpegurl"
-    )
-    if not result.ok:
-        ...
-    await client.close()
+is that connection.
 
 The client speaks HTTP/2 only and authenticates with the client certificate
 (mutual TLS). It sends to the host of the publishing point and nowhere else:
@@ -38,8 +23,6 @@ Needs the ``Recording`` extra (``httpx`` with HTTP/2).
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
-import contextlib
 from dataclasses import dataclass
 import logging
 import os
@@ -59,9 +42,7 @@ from cryptography.hazmat.primitives import serialization
 from pyhap.media import MediaError
 
 if TYPE_CHECKING:
-    from types import TracebackType
-
-    from cryptography.hazmat.primitives.asymmetric import ec
+    from pyhap.media._clip_upload.controller import UploadCredentials
 
 logger = logging.getLogger(__name__)
 
@@ -90,12 +71,6 @@ _HTTP_2 = b"HTTP/2"
 _SERVER_ERROR = 500
 
 _SOFTWARE = re.compile(r"[^A-Za-z0-9_.\-/]")
-_SEGMENT = re.compile(r"[A-Za-z0-9_.\-]+")
-_HEADER_NAME = re.compile(r"[a-z0-9!#$%&'*+.^_`|~\-]+")
-_HEADER_VALUE = re.compile(r"[\t\x20-\x7e]*")
-_FORBIDDEN_HEADERS = frozenset(
-    {"content-length", "content-type", "host", "transfer-encoding", "user-agent"}
-)
 
 
 class IngestError(MediaError):
@@ -151,15 +126,6 @@ class PutResult:
         return 200 <= self.status < 300
 
 
-class _Connection:
-    """One HTTP/2 transport and the requests on it."""
-
-    def __init__(self, transport: Any) -> None:
-        self.transport = transport
-        self.active = 0
-        self.retired = False
-
-
 def _httpx() -> Any:
     """Return the ``httpx`` module, with HTTP/2 support."""
     try:
@@ -181,19 +147,7 @@ def require_http2() -> None:
     _httpx()
 
 
-def _public_bytes(key: Any) -> bytes:
-    """Return a public key in the one encoding two equal keys share."""
-    encoded: bytes = key.public_bytes(
-        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
-    )
-    return encoded
-
-
-def _prepare(
-    client_key: ec.EllipticCurvePrivateKey,
-    certificates: Sequence[bytes],
-    server_authorities: Sequence[bytes],
-) -> ssl.SSLContext:
+def _prepare(credentials: UploadCredentials) -> ssl.SSLContext:
     """Import the HTTP client and build the TLS context.
 
     Imports modules and reads and writes files: call it off the loop.
@@ -201,21 +155,22 @@ def _prepare(
     _httpx()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
-    if server_authorities:
-        context.load_verify_locations(cadata=b"".join(server_authorities))
+    if credentials.server_authorities:
+        context.load_verify_locations(cadata=b"".join(credentials.server_authorities))
         # An authority the hub names is trusted as it is, a root or not.
         context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
     else:
         context.load_default_certs()
     chain = b"".join(
         x509.load_der_x509_certificate(der).public_bytes(serialization.Encoding.PEM)
-        for der in certificates
+        for der in (credentials.certificate, credentials.authority)
+        if der is not None
     )
     # ssl loads a client certificate from files only. The key is written
     # encrypted under a password that never leaves this call, into a
     # directory only this user can read, and removed before returning.
     password = secrets.token_bytes(32).hex().encode()
-    key = client_key.private_bytes(
+    key = credentials.client_key.private_bytes(
         serialization.Encoding.PEM,
         serialization.PrivateFormat.PKCS8,
         serialization.BestAvailableEncryption(password),
@@ -230,127 +185,46 @@ def _prepare(
 
 
 class IngestClient:
-    """Sends the objects of recorded clips to one publishing point.
+    """Sends the objects of one clip to its publishing point, one after another.
 
-    One client holds one HTTP/2 connection and may send several objects at
-    once on it. The connection is made by the first :meth:`put`. Close the
-    client with :meth:`close`, or use it as an async context manager.
+    It holds one HTTP/2 connection, made by the first :meth:`put` and made anew
+    after an exchange that did not come to its end.
     """
 
     def __init__(
         self,
-        publishing_point: str,
-        client_key: ec.EllipticCurvePrivateKey,
-        client_certificate: bytes,
-        *,
+        credentials: UploadCredentials,
         user_agent: str,
-        certificate_chain: Sequence[bytes] = (),
-        server_authorities: Sequence[bytes] = (),
+        *,
         timeout: float = DEFAULT_TIMEOUT,
-        connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
         retry_delay: float = DEFAULT_RETRY_DELAY,
         retry_time: float = DEFAULT_RETRY_TIME,
     ) -> None:
         """Initialize the client; nothing is sent yet.
 
-        :param publishing_point: The ``https`` address the hub provisioned.
-            Every object goes below its path, a query is kept on every
-            request.
-        :param client_key: The private key the client certificate was issued
-            for.
-        :param client_certificate: The client certificate, DER.
+        :param credentials: What the hub provisioned, checked by the buffer
+            controller. Every object goes below the path of the publishing
+            point, a query is kept.
         :param user_agent: The ``User-Agent`` of every request, see
             :func:`user_agent`.
-        :param certificate_chain: The certificates that issued the client
-            certificate, DER, sent along with it.
-        :param server_authorities: The certificate authorities the publishing
-            point is verified against, DER. Empty: the system's.
         :param timeout: Seconds one attempt to send an object may take, on
-            top of the time its body takes at 1 Mbit/s. Also the longest
-            wait for the publishing point while the object is sent and for
-            its answer.
-        :param connect_timeout: Seconds connecting may take.
+            top of the time its body takes at 1 Mbit/s.
         :param retry_delay: Seconds to wait before an object is sent again,
             doubled with every retry up to 8.
         :param retry_time: Seconds after its first attempt an object is
             still sent again. :data:`MIN_RETRIES` retries are made in any
             case.
-        :raises ValueError: If the publishing point is not a plain ``https``
-            address, a certificate cannot be read or the client certificate
-            is not for the client key.
         """
-        try:
-            parts = urllib.parse.urlsplit(publishing_point)
-            host, port = parts.hostname, parts.port
-        except ValueError:
-            host, port, parts = None, None, None
-        if (
-            parts is None
-            or parts.scheme != "https"
-            or not host
-            or parts.username is not None
-            or parts.password is not None
-            or parts.fragment
-        ):
-            # The address is a credential: do not put it into the message.
-            raise ValueError("the publishing point must be a plain https address")
-        self._host = host
-        authority = f"[{host}]" if ":" in host else host
-        if port is not None and port != 443:
-            authority += f":{port}"
-        path = parts.path if parts.path.endswith("/") else f"{parts.path}/"
-        self._base = f"https://{authority}{path}"
-        self._query = f"?{parts.query}" if parts.query else ""
-        self._client_key = client_key
-        self._certificates = (client_certificate, *certificate_chain)
-        self._server_authorities = tuple(server_authorities)
-        for der in (*self._certificates, *self._server_authorities):
-            x509.load_der_x509_certificate(der)
-        # By their encoding: older releases of cryptography compare keys by
-        # identity.
-        if _public_bytes(
-            x509.load_der_x509_certificate(client_certificate).public_key()
-        ) != _public_bytes(client_key.public_key()):
-            raise ValueError("the client certificate is not for the client key")
+        self._credentials = credentials
+        self._url = urllib.parse.urlsplit(credentials.publishing_point)
         self._user_agent = user_agent
         self._timeout = timeout
-        self._connect_timeout = connect_timeout
         self._retry_delay = retry_delay
         self._retry_time = retry_time
         self._context: ssl.SSLContext | None = None
-        self._connection: _Connection | None = None
-        self._attempts: set[asyncio.Task[tuple[int, str | None, bool]]] = set()
-        self._lock = asyncio.Lock()
-        self._closed = False
-        # Wakes the objects that wait to be sent again.
-        self._closing = asyncio.Event()
+        self._transport: Any = None
 
-    @property
-    def host(self) -> str:
-        """The host every request goes to."""
-        return self._host
-
-    async def __aenter__(self) -> IngestClient:
-        """Return the client."""
-        return self
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> None:
-        """Close the client."""
-        await self.close()
-
-    async def put(
-        self,
-        path: str,
-        body: bytes,
-        content_type: str,
-        *,
-        headers: Mapping[str, str] | None = None,
-    ) -> PutResult:
+    async def put(self, path: str, body: bytes, content_type: str) -> PutResult:
         """Send one object and return the publishing point's answer.
 
         The object is sent again, on a new connection, after a ``5xx``
@@ -359,51 +233,21 @@ class IngestClient:
         ``retry_time`` lasts. Any other answer is returned as it came,
         a redirect included. A failed certificate check is not retried.
 
-        A publishing point that refuses an object before it has all of it
-        can go unnoticed until the timeout: the attempts then end without a
-        status.
-
-        A call that is cancelled takes its connection along: objects that
-        are on it are finished there, the next one makes a new connection.
-
         :param path: Where the object goes below the publishing point, for
-            example ``session_7/high/segment_1001.m4s``. Segments of
-            letters, digits, ``.``, ``_`` and ``-``, separated by ``/``.
-        :param body: The object.
-        :param content_type: Its ``Content-Type``.
-        :param headers: Further request headers.
-        :raises ValueError: If the path or a header is not acceptable.
-        :raises IngestError: If the client is closed, or the client
-            certificate and its key cannot be loaded, for example because
-            the directory for temporary files cannot be used.
-        :raises ImportError: If the ``Recording`` extra is not installed.
+            example ``session_7/video/segment_1001.m4s``.
+        :raises IngestError: If the client certificate and its key cannot be
+            loaded, for example because the directory for temporary files
+            cannot be used.
         """
-        if self._closed:
-            raise IngestError("the ingest client is closed")
-        if not all(
-            _SEGMENT.fullmatch(segment) and segment.strip(".")
-            for segment in path.split("/")
-        ):
-            raise ValueError(f"not a path below the publishing point: {path!r}")
-        request_headers = {"content-type": content_type, "user-agent": self._user_agent}
-        for name, value in (headers or {}).items():
-            lowered = name.lower()
-            if lowered in _FORBIDDEN_HEADERS:
-                raise ValueError(f"the header {name} is set by the client")
-            if not _HEADER_NAME.fullmatch(lowered):
-                raise ValueError(f"not a header name: {name!r}")
-            request_headers[lowered] = value
-        for name, value in request_headers.items():
-            if not _HEADER_VALUE.fullmatch(value):
-                raise ValueError(f"the header {name} has characters it cannot carry")
-        url = f"{self._base}{path}{self._query}"
+        url = self._url._replace(path=f"{self._url.path.rstrip('/')}/{path}").geturl()
+        headers = {"content-type": content_type, "user-agent": self._user_agent}
         attempt = 0
         delay = self._retry_delay
         give_up = time.monotonic() + self._retry_time
         while True:
             attempt += 1
             started = time.monotonic()
-            status, error, final = await self._send(url, body, request_headers)
+            status, error, final = await self._attempt(url, body, headers)
             logger.debug(
                 "PUT %s (%d bytes, attempt %d): %s in %.0f ms",
                 path,
@@ -412,73 +256,31 @@ class IngestClient:
                 status or error,
                 (time.monotonic() - started) * 1000,
             )
-            if (
-                final
-                or self._closed
-                or (attempt > MIN_RETRIES and time.monotonic() + delay > give_up)
-            ):
+            if final or (attempt > MIN_RETRIES and time.monotonic() + delay > give_up):
                 return PutResult(status, attempt, error)
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._closing.wait(), delay)
+            await asyncio.sleep(delay)
             delay = min(delay * 2, MAX_RETRY_DELAY)
 
     async def close(self) -> None:
-        """Close the connection.
-
-        An object on its way ends without a status. A closed client sends
-        nothing anymore.
-        """
-        self._closed = True
-        self._closing.set()
-        # Wherever they are: connecting, or on a connection that a failed
-        # object has left behind.
-        attempts = [attempt for attempt in self._attempts if not attempt.done()]
-        for attempt in attempts:
-            attempt.cancel()
-        if attempts:
-            await asyncio.gather(*attempts, return_exceptions=True)
-        async with self._lock:
-            connection, self._connection = self._connection, None
-        if connection is not None:
-            connection.retired = True
-            await connection.transport.aclose()
-
-    async def _send(
-        self, url: str, body: bytes, headers: dict[str, str]
-    ) -> tuple[int, str | None, bool]:
-        """Send once; return the status, the error and whether that is final."""
-        # In a task of its own, which close() ends wherever it is.
-        attempt = asyncio.get_running_loop().create_task(
-            self._attempt(url, body, headers)
-        )
-        self._attempts.add(attempt)
-        attempt.add_done_callback(self._attempts.discard)
+        """Close the connection."""
+        transport, self._transport = self._transport, None
+        if transport is None:
+            return
         try:
-            return await attempt
-        except asyncio.CancelledError:
-            task = asyncio.current_task()
-            if (
-                self._closed
-                and attempt.cancelled()
-                and not (task is not None and task.cancelling())
-            ):
-                # Ended by close(), nobody cancelled the caller.
-                return 0, "Closed", True
-            raise
+            await transport.aclose()
+        except Exception:
+            logger.debug("Closing an ingest connection failed", exc_info=True)
 
     async def _attempt(
         self, url: str, body: bytes, headers: dict[str, str]
     ) -> tuple[int, str | None, bool]:
-        """Send once, on the connection of the moment."""
-        connection = await self._connect()
-        if connection is None:
-            return 0, "Closed", True
+        """Send once; return the status, the error and whether that is final."""
         httpx = _httpx()
+        transport = await self._connect()
         status, error, final = 0, None, False
         # Whether the exchange came to its end: only then is the connection
         # good for the next object.
         complete = False
-        connection.active += 1
         try:
             request = httpx.Request(
                 "PUT",
@@ -487,12 +289,12 @@ class IngestClient:
                 content=body,
                 extensions={
                     "timeout": httpx.Timeout(
-                        self._timeout, connect=self._connect_timeout
+                        self._timeout, connect=DEFAULT_CONNECT_TIMEOUT
                     ).as_dict()
                 },
             )
             async with asyncio.timeout(self._timeout + len(body) * 8 / SLOW_UPLINK):
-                response = await connection.transport.handle_async_request(request)
+                response = await transport.handle_async_request(request)
                 try:
                     if response.extensions.get("http_version") == _HTTP_2:
                         status = int(response.status_code)
@@ -528,64 +330,31 @@ class IngestClient:
                 )
             # Else the answer is there, only its body broke off.
         finally:
-            connection.active -= 1
             if not complete or not 0 < status < _SERVER_ERROR:
                 # Also after a cancellation: it leaves the stream open and
                 # may have cut off a write, the connection cannot be trusted.
-                self._retire(connection)
-            if connection.retired and not connection.active:
-                await _close(connection)
+                await self.close()
         return status, error, final or 0 < status < _SERVER_ERROR
 
-    async def _connect(self) -> _Connection | None:
-        """Return the connection for the next request, None when closed."""
-        async with self._lock:
-            if self._closed:
-                return None
-            if self._connection is None:
-                if self._context is None:
-                    try:
-                        self._context = await asyncio.to_thread(
-                            _prepare,
-                            self._client_key,
-                            self._certificates,
-                            self._server_authorities,
-                        )
-                    except (OSError, ValueError) as err:
-                        # ssl.SSLError is an OSError, as is a temporary
-                        # directory that cannot be used.
-                        raise IngestError(
-                            "the TLS credentials cannot be loaded"
-                        ) from err
-                    if self._closed:
-                        return None
-                httpx = _httpx()
-                self._connection = _Connection(
-                    httpx.AsyncHTTPTransport(
-                        verify=self._context,
-                        trust_env=False,
-                        http1=False,
-                        http2=True,
-                        limits=httpx.Limits(
-                            max_connections=1, keepalive_expiry=KEEPALIVE
-                        ),
-                    )
-                )
-            return self._connection
-
-    def _retire(self, connection: _Connection) -> None:
-        """Let the next request make a new connection."""
-        connection.retired = True
-        if self._connection is connection:
-            self._connection = None
-
-
-async def _close(connection: _Connection) -> None:
-    """Close a retired connection that no request uses anymore."""
-    try:
-        await connection.transport.aclose()
-    except Exception:
-        logger.debug("Closing an ingest connection failed", exc_info=True)
+    async def _connect(self) -> Any:
+        """Return the connection for the next request."""
+        if self._context is None:
+            try:
+                self._context = await asyncio.to_thread(_prepare, self._credentials)
+            except (OSError, ValueError) as err:
+                # ssl.SSLError is an OSError, as is a temporary directory
+                # that cannot be used.
+                raise IngestError("the TLS credentials cannot be loaded") from err
+        if self._transport is None:
+            httpx = _httpx()
+            self._transport = httpx.AsyncHTTPTransport(
+                verify=self._context,
+                trust_env=False,
+                http1=False,
+                http2=True,
+                limits=httpx.Limits(max_connections=1, keepalive_expiry=KEEPALIVE),
+            )
+        return self._transport
 
 
 def _certificate_refused(err: BaseException) -> bool:

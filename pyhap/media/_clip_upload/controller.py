@@ -271,8 +271,8 @@ def _https_url(data: bytes) -> str:
     try:
         url = data.decode()
         parts = urllib.parse.urlsplit(url)
-        # What the upload takes, see pyhap.media._ingest: an address it
-        # refuses must not look provisioned. Reading the port checks it.
+        # Nothing checks the address after this: one the upload cannot use
+        # must not look provisioned. Reading the port checks it.
         if (
             parts.scheme == "https"
             and parts.hostname

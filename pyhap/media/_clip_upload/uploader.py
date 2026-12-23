@@ -33,7 +33,6 @@ import asyncio
 from collections.abc import AsyncGenerator, Callable
 import contextlib
 from dataclasses import dataclass, field
-import functools
 import logging
 import math
 from typing import TYPE_CHECKING, Protocol
@@ -164,8 +163,6 @@ class ClipUploader:
     :param sensor_id: The sensor the clips come from, stated in their
         multivariant playlist. ``None`` leaves it out.
     :param max_clip_seconds: The longest clip, in seconds.
-    :param timeout: Seconds one attempt to send an object may take, on top
-        of the time its body takes at 1 Mbit/s.
     :raises ImportError: The ``Recording`` extra is not installed.
     """
 
@@ -177,7 +174,6 @@ class ClipUploader:
         user_agent: Callable[[], str],
         sensor_id: uuid.UUID | None = None,
         max_clip_seconds: float = _MAX_CLIP_SECONDS,
-        timeout: float = ingest.DEFAULT_TIMEOUT,
     ) -> None:
         ingest.require_http2()
         self.controller = controller
@@ -187,7 +183,7 @@ class ClipUploader:
         self._user_agent = user_agent
         # Makes the connection of a clip.
         self._connect: Callable[[UploadCredentials, str], _ClipSink] = (
-            functools.partial(_ingest_client, timeout=timeout)
+            ingest.IngestClient
         )
         self._runs: dict[asyncio.Task[None], _Run] = {}
         self._closed = False
@@ -519,23 +515,6 @@ class ClipUploader:
             self.controller.session_failed(upload)
         except Exception:
             logger.exception("Could not report the failed clip %d", upload.number)
-
-
-def _ingest_client(
-    credentials: UploadCredentials,
-    user_agent: str,
-    timeout: float,
-) -> _ClipSink:
-    """The connection to the publishing point of ``credentials``."""
-    return ingest.IngestClient(
-        credentials.publishing_point,
-        credentials.client_key,
-        credentials.certificate,
-        user_agent=user_agent,
-        timeout=timeout,
-        certificate_chain=[credentials.authority] if credentials.authority else [],
-        server_authorities=list(credentials.server_authorities),
-    )
 
 
 async def _close(sink: _ClipSink) -> None:
