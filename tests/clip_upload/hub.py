@@ -1,6 +1,7 @@
 """A home hub and a camera that uploads its clips, for the tests of both."""
 
 import asyncio
+from enum import StrEnum
 import os
 import pathlib
 from typing import Any
@@ -8,8 +9,8 @@ from unittest.mock import Mock, create_autospec, patch
 import uuid
 
 from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
 from pyhap import hksv3
@@ -17,7 +18,7 @@ from pyhap.accessory_driver import AccessoryDriver
 from pyhap.camera import Camera
 from pyhap.characteristic import Characteristic
 from pyhap.const import HAP_SERVER_STATUS
-from pyhap.media._clip_upload import controller as cb
+from pyhap.media._clip_upload import controller as cb, credentials as creds
 from pyhap.media._clip_upload.sessions import BufferUpload
 from pyhap.media._clip_upload.uploader import ClipUploader
 from pyhap.media.clip_buffer import ClipBuffer
@@ -38,6 +39,21 @@ NTP = (3_990_000_000 << 32) | 0x80000000
 item = hksv3.encode_item
 
 
+class Char(StrEnum):
+    """The characteristics of the clip upload."""
+
+    UPLOAD = "BufferUploadCommand"
+    VERDICT = "BufferActivityCommand"
+    EVENT = "BufferEventCommand"
+    SEQUENCE = "BufferEventSequenceNumber"
+    PUBLISHING_POINT = "CameraRecordingPublishingPoint"
+    KEY = "CameraKey"
+    KEY_ID = "CameraKeyID"
+    REQUEST = "CameraClientCSR"
+    CERTIFICATE = "CameraClientCertificate"
+    STATUS = "CameraClientCertificateStatus"
+
+
 def camera_options() -> dict[str, Any]:
     return {
         "video": {
@@ -48,17 +64,6 @@ def camera_options() -> dict[str, Any]:
         "address": "127.0.0.1",
         "recording": True,
     }
-
-
-NOT_EC_KEY = (
-    ed25519.Ed25519PrivateKey.generate()
-    .private_bytes(
-        serialization.Encoding.PEM,
-        serialization.PrivateFormat.PKCS8,
-        serialization.NoEncryption(),
-    )
-    .decode()
-)
 
 
 def make_driver(tmp_path: pathlib.Path) -> AccessoryDriver:
@@ -115,9 +120,24 @@ async def drain() -> None:
         await asyncio.sleep(0)
 
 
+def char_of(controller: cb.ClipUploadController, name: Char) -> Characteristic:
+    (char,) = (
+        char
+        for service in controller.camera.services
+        for char in service.characteristics
+        if char.display_name == name
+    )
+    return char
+
+
+def value_of(controller: cb.ClipUploadController, name: Char) -> Any:
+    """What a characteristic holds, which is not always what a read answers."""
+    return char_of(controller, name).value
+
+
 async def write(
     controller: cb.ClipUploadController,
-    char: Characteristic,
+    char: Char,
     data: bytes | str,
     *,
     timed: bool = False,
@@ -136,7 +156,7 @@ async def write(
         "characteristics": [
             {
                 "aid": camera.aid,
-                "iid": camera.iid_manager.get_iid(char),
+                "iid": camera.iid_manager.get_iid(char_of(controller, char)),
                 "value": value,
                 "r": response,
             }
@@ -157,12 +177,12 @@ async def write(
 
 
 async def read_rep(
-    controller: cb.ClipUploadController, char: Characteristic, client: uuid.UUID
+    controller: cb.ClipUploadController, char: Char, client: uuid.UUID
 ) -> dict[str, Any]:
     """The answer to a read of one characteristic by ``client``."""
     camera = controller.camera
     response = await camera.driver._get_characteristics_for_controller(
-        [f"{camera.aid}.{camera.iid_manager.get_iid(char)}"],
+        [f"{camera.aid}.{camera.iid_manager.get_iid(char_of(controller, char))}"],
         CLIENT,
         9.0,
         client_uuid=client,
@@ -171,7 +191,7 @@ async def read_rep(
     return dict(rep)
 
 
-async def read(controller: cb.ClipUploadController, char: Characteristic) -> Any:
+async def read(controller: cb.ClipUploadController, char: Char) -> Any:
     """Read like a hub, with an admin pairing."""
     rep = await read_rep(controller, char, admin_of(controller.camera.driver))
     assert rep.get("status", 0) == 0
@@ -180,20 +200,16 @@ async def read(controller: cb.ClipUploadController, char: Characteristic) -> Any
 
 def needs_update(controller: cb.ClipUploadController) -> bool:
     """Whether the camera asks a hub for new credentials."""
-    return bool(controller._status_char.value == NEEDS_UPDATE)
+    return bool(value_of(controller, Char.STATUS) == NEEDS_UPDATE)
 
 
-def notified(controller: cb.ClipUploadController, notify: Any) -> list[Characteristic]:
+def notified(notify: Any) -> list[str | None]:
     """The characteristics the controller notified of, in order.
 
     Not those the driver tells other connections of because a hub wrote them.
     """
-    own = (
-        controller._status_char,
-        controller._key_id_char,
-        controller._sequence_char,
-    )
-    return [call.args[0] for call in notify.call_args_list if call.args[0] in own]
+    names = [call.args[0].display_name for call in notify.call_args_list]
+    return [name for name in names if name in (Char.STATUS, Char.KEY_ID, Char.SEQUENCE)]
 
 
 class Hub:
@@ -211,9 +227,13 @@ class Hub:
     async def request(self, controller: cb.ClipUploadController) -> Any:
         """Write a nonce, check the answer, return the request's public key."""
         nonce = os.urandom(32)
-        status, answer = await write(controller, controller._csr_char, item(1, nonce))
+        status, answer = await write(controller, Char.REQUEST, item(1, nonce))
         assert status == 0
         assert answer is not None
+        return self.check_request(nonce, answer)
+
+    def check_request(self, nonce: bytes, answer: bytes) -> Any:
+        """Check the answer to a nonce, return the request's public key."""
         fields = dict(hksv3.decode_items(answer))
         request = x509.load_der_x509_csr(fields[1])
         assert request.is_signature_valid
@@ -243,13 +263,9 @@ class Hub:
         """The four writes of a provisioning."""
         public_key = await self.request(controller)
         for char, value, timed in (
-            (
-                controller._certificate_char,
-                self.certificate_value(public_key, days),
-                True,
-            ),
-            (controller._key_char, self.key_value(), True),
-            (controller._publishing_point_char, self.publishing_point_value(), False),
+            (Char.CERTIFICATE, self.certificate_value(public_key, days), True),
+            (Char.KEY, self.key_value(), True),
+            (Char.PUBLISHING_POINT, self.publishing_point_value(), False),
         ):
             status, _ = await write(
                 controller, char, value, timed=timed, response=False
@@ -257,6 +273,16 @@ class Hub:
             assert status == 0
         # The save the writes scheduled: a write does not wait for it.
         await drain()
+
+    def credentials(self, days: float = 60) -> creds.Credentials:
+        """What a camera holds after a provisioning, without the camera."""
+        held = creds.Credentials()
+        nonce = os.urandom(32)
+        public_key = self.check_request(nonce, held.answer_request(nonce, "Camera"))
+        held.write(creds.CERTIFICATE, self.certificate_value(public_key, days))
+        held.write(creds.CAMERA_KEY, self.key_value())
+        held.write(creds.PUBLISHING_POINT, self.publishing_point_value())
+        return held
 
 
 def upload_value(
@@ -281,7 +307,7 @@ def stop_value(session_id: bytes, stop: int) -> bytes:
 
 async def command_upload(controller: cb.ClipUploadController, value: bytes) -> int:
     """Write an upload command, return the Clip ID of the answer."""
-    status, answer = await write(controller, controller._upload_char, value)
+    status, answer = await write(controller, Char.UPLOAD, value)
     assert status == 0
     return clip_id(answer)
 

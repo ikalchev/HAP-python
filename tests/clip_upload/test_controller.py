@@ -6,15 +6,14 @@ import asyncio
 import io
 import json
 import logging
+import os
 import pathlib
 import threading
 import time
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import uuid
 
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ec
 import pytest
 
 from pyhap import hksv3
@@ -40,24 +39,31 @@ from .hub import (
     CLIENT,
     INVALID,
     NEEDS_UPDATE,
-    NOT_EC_KEY,
+    NTP,
+    TOKEN,
     UP_TO_DATE,
     URL,
+    Char,
     Hub,
+    activity_value,
     attach,
     build_camera,
     camera_options,
+    char_of,
     clip_id,
     command_upload,
     drain,
     item,
     make_driver,
     needs_update,
+    notified,
     pair,
     read,
     reported_upload,
     restart,
+    stop_value,
     upload_value,
+    value_of,
     write,
 )
 
@@ -72,7 +78,7 @@ def _event_command(command: int, **more: int) -> bytes:
 
 
 async def _events(controller: cb.ClipUploadController, value: bytes) -> list[bytes]:
-    status, answer = await write(controller, controller._event_char, value)
+    status, answer = await write(controller, Char.EVENT, value)
     assert status == 0
     assert answer is not None
     return [event for _, event in hksv3.decode_items(answer)]
@@ -86,11 +92,9 @@ async def test_event_queue(controller: cb.ClipUploadController) -> None:
         controller.session_failed(reported_upload(4))
         controller.session_stopped(reported_upload(4))
         controller.motion_changed(False)
-        assert [call.args[0] for call in notify.call_args_list] == (
-            [controller._sequence_char] * 5
-        )
+    assert notified(notify) == [Char.SEQUENCE] * 5
     # From the current time on, 1 in these tests.
-    assert await read(controller, controller._sequence_char) == 6
+    assert await read(controller, Char.SEQUENCE) == 6
     expected = [
         Event(2, EventType.MOTION, True),
         Event(3, EventType.SESSION_START, 4),
@@ -112,7 +116,7 @@ async def test_event_queue(controller: cb.ClipUploadController) -> None:
     controller.motion_changed(True)
     assert controller._events.events[0].number == 7
     for bad in (b"", _event_command(9), "%%%"):
-        status, _ = await write(controller, controller._event_char, bad)
+        status, _ = await write(controller, Char.EVENT, bad)
         assert status == INVALID
 
 
@@ -159,7 +163,7 @@ async def test_motion_from_another_thread_is_queued_in_the_loop(
         await wait_until(lambda: len(threads) == 2)
     assert threads == [threading.current_thread()] * 2
     assert [event.value for event in controller._events.events] == [True, False]
-    assert controller._sequence_char.value == 3
+    assert value_of(controller, Char.SEQUENCE) == 3
 
 
 async def test_motion_after_the_loop_closed_is_dropped(
@@ -197,13 +201,11 @@ async def test_no_event_without_a_pairing(
         controller.session_stopped(reported_upload(2))
         camera.set_motion_detected(True)
         controller.motion_changed(False)
-        assert controller._sequence_char not in [
-            call.args[0] for call in notify.call_args_list
-        ]
+        assert Char.SEQUENCE not in notified(notify)
     await drain()
     assert controller._credentials.store() == {}
     assert not controller._events.events
-    assert controller._sequence_char.value == 1
+    assert value_of(controller, Char.SEQUENCE) == 1
     assert not any(driver.state.accessory_states.values())
     driver.async_persist.assert_not_called()
     # The next home starts with an empty queue.
@@ -211,6 +213,144 @@ async def test_no_event_without_a_pairing(
     assert await _events(controller, _event_command(1)) == []
     controller.motion_changed(True)
     assert len(controller._events.events) == 1
+
+
+# --- Upload commands ---------------------------------------------------------
+
+
+async def test_verdict(controller: cb.ClipUploadController) -> None:
+    char = Char.VERDICT
+    status, answer = await write(controller, char, activity_value(), response=False)
+    assert (status, answer) == (0, None)
+    # Nothing reads the verdict back.
+    assert value_of(controller, char) == ""
+    for bad in (item(1, b"\x01"), b"\x01", "%%%"):
+        assert (await write(controller, char, bad))[0] == INVALID
+
+
+async def test_upload_commands(
+    controller: cb.ClipUploadController, uploader: Mock, hub: Hub
+) -> None:
+    """Verify a hub's commands reach the uploader and are answered the Clip ID."""
+    await hub.provision(controller)
+    session = os.urandom(16)
+    assert await command_upload(controller, upload_value(session, 1)) == 1
+    (upload,) = uploader.start.call_args.args
+    assert (upload.session_id, upload.number) == (session, 1)
+    assert (upload.start, upload.stop) == (NTP, None)
+    assert upload.credentials == controller._credentials.for_upload
+    assert hub.camera_key.hex() not in repr(upload)
+    assert TOKEN not in repr(upload)
+    assert await command_upload(controller, stop_value(session, NTP + 20)) == 1
+    uploader.stop.assert_called_once_with(upload)
+    assert upload.stop == NTP + 20
+    # One command can do both.
+    stop = (NTP + 9).to_bytes(8, "little")
+    both = upload_value(b"other", 2, NTP + 5, t4=stop, t5=b"\x02")
+    assert await command_upload(controller, both) == 2
+    (upload,) = uploader.stop.call_args.args
+    assert (upload.start, upload.stop) == (NTP + 5, NTP + 9)
+    # A Stop of a clip the camera does not know.
+    assert await command_upload(controller, upload_value(b"unknown", 3)) == 0
+    assert (uploader.start.call_count, uploader.stop.call_count) == (2, 2)
+    stored = controller.camera.driver.accessory_state(1)[cb._STATE_KEY]
+    assert stored["next_session"] == 3
+
+
+@pytest.mark.parametrize("end", ["stopped", "failed"])
+async def test_uploader_ends_a_clip(
+    controller: cb.ClipUploadController, uploader: Mock, hub: Hub, end: str
+) -> None:
+    """Verify what the uploader reports counts for the hub's next commands."""
+    await hub.provision(controller)
+    start = upload_value(b"session", 1)
+    assert await command_upload(controller, start) == 1
+    (first,) = uploader.start.call_args.args
+    cut = NTP + (300 << 32)
+    follow = controller.continue_upload(first, cut)
+    assert (follow.number, follow.start) == (2, cut)
+    getattr(controller, f"session_{end}")(follow)
+    # No Start joins it. The one for its session is only new after a failure.
+    assert await command_upload(controller, upload_value(b"new", 1, cut)) == 3
+    assert await command_upload(controller, start) == (4 if end == "failed" else 2)
+    assert controller._next_session == (5 if end == "failed" else 4)
+
+
+async def test_clip_outlives_a_new_publishing_point(
+    controller: cb.ClipUploadController, uploader: Mock, hub: Hub
+) -> None:
+    """A hub can provision again in the middle of an event."""
+    await hub.provision(controller)
+    session = os.urandom(8)
+    char = Char.UPLOAD
+    await write(controller, char, upload_value(session, 1))
+    moved = hub.publishing_point_value(URL.replace(TOKEN, "other"))
+    assert (await write(controller, Char.PUBLISHING_POINT, moved))[0] == 0
+    status, answer = await write(controller, char, upload_value(session, 3))
+    assert (status, clip_id(answer)) == (0, 1)
+    (upload,) = uploader.stop.call_args.args
+    assert upload.credentials.publishing_point == URL
+    # The next clip goes to the new address under the next number.
+    answer = (await write(controller, char, upload_value(os.urandom(8), 1)))[1]
+    assert clip_id(answer) == 2
+    (upload,) = uploader.start.call_args.args
+    assert upload.credentials.publishing_point == URL.replace(TOKEN, "other")
+
+
+@pytest.mark.parametrize("data", [b"", item(1, b"s"), upload_value(b"s", 9), "%%%"])
+async def test_malformed_upload_command(
+    controller: cb.ClipUploadController, uploader: Mock, hub: Hub, data: bytes | str
+) -> None:
+    await hub.provision(controller)
+    status, answer = await write(controller, Char.UPLOAD, data)
+    assert (status, answer) == (INVALID, None)
+    uploader.start.assert_not_called()
+    assert controller._take_number() == 1
+
+
+@pytest.mark.parametrize("missing", ["certificate", "camera key", "publishing point"])
+async def test_upload_is_refused_until_provisioned(
+    controller: cb.ClipUploadController,
+    uploader: Mock,
+    hub: Hub,
+    missing: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A clip is never uploaded unsealed or without its credentials."""
+    await hub.provision(controller)
+    char = {
+        "certificate": Char.CERTIFICATE,
+        "camera key": Char.KEY,
+        "publishing point": Char.PUBLISHING_POINT,
+    }[missing]
+    assert (await write(controller, char, b""))[0] == 0
+    for command in (1, 2):
+        status, answer = await write(
+            controller, Char.UPLOAD, upload_value(os.urandom(8), command)
+        )
+        assert status == HAP_SERVER_STATUS.RESOURCE_DOES_NOT_EXIST
+        assert answer is None
+    uploader.start.assert_not_called()
+    assert "the camera is not provisioned" in caplog.text
+    assert value_of(controller, Char.STATUS) == NEEDS_UPDATE
+    # No session number was used.
+    assert controller._next_session == 1
+
+
+async def test_start_the_uploader_does_not_take_is_refused(
+    controller: cb.ClipUploadController, uploader: Mock, hub: Hub
+) -> None:
+    await hub.provision(controller)
+    session = os.urandom(8)
+    char = Char.UPLOAD
+    uploader.start.side_effect = RuntimeError("no room")
+    status, answer = await write(controller, char, upload_value(session, 1))
+    assert (status, answer) == (HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE, None)
+    # The number stays used and the session is not known.
+    assert controller._next_session == 2
+    assert await command_upload(controller, upload_value(session, 3)) == 0
+    uploader.start.side_effect = None
+    assert await command_upload(controller, upload_value(session, 1)) == 2
 
 
 # --- Stored state ------------------------------------------------------------
@@ -222,8 +362,6 @@ async def test_state_survives_a_restart(
     await hub.provision(controller)
     controller.motion_changed(True)
     assert controller._take_number() == 1
-    before = controller._credentials.for_upload
-    assert before is not None
     driver: Any = controller.camera.driver
     await drain()
     assert driver.async_persist.call_count >= 1
@@ -231,26 +369,12 @@ async def test_state_survives_a_restart(
     with patch.object(Characteristic, "notify", autospec=True) as notify:
         restored = restart(tmp_path, driver)
         notify.assert_not_called()
-    after = restored._credentials.for_upload
-    assert after is not None
-    assert after.client_key.private_numbers() == before.client_key.private_numbers()
-    assert (after.certificate, after.authority) == (
-        before.certificate,
-        before.authority,
-    )
-    assert (after.camera_key, after.key_number) == (hub.camera_key, hub.key_number)
-    assert after.publishing_point == URL
-    assert after.server_authorities == before.server_authorities
+    assert restored._credentials.store() == controller._credentials.store()
+    assert restored._credentials.for_upload is not None
     assert not needs_update(restored)
     assert restored._renewal_timer is not None
-    for name in (
-        "_status_char",
-        "_key_id_char",
-        "_certificate_char",
-        "_publishing_point_char",
-    ):
-        assert getattr(restored, name).value == getattr(controller, name).value, name
-    assert restored._key_char.value == ""
+    for char in set(Char) - {Char.SEQUENCE}:
+        assert value_of(restored, char) == value_of(controller, char), char
     # The events are not kept.
     assert not restored._events.events
     await restored.close()
@@ -288,52 +412,40 @@ async def test_stored_state_is_json(
     assert loaded.accessory_states[1][cb._STATE_KEY] == stored
 
 
-@pytest.mark.parametrize(
-    ("damage", "kept"),
-    [
-        ({"client_key": "no key"}, {"camera_key", "publishing_point"}),
-        ({"client_key": 7}, {"camera_key", "publishing_point"}),
-        ({"client_key": NOT_EC_KEY}, {"camera_key", "publishing_point"}),
-        ({"certificate": "AQFj"}, {"client_key", "camera_key", "publishing_point"}),
-        ({"certificate": 7}, {"client_key", "camera_key", "publishing_point"}),
-        ({"camera_key": "AQFj"}, {"client_key", "certificate", "publishing_point"}),
-        ({"publishing_point": "%%%"}, {"client_key", "certificate", "camera_key"}),
-        ({"publishing_point": 7}, {"client_key", "certificate", "camera_key"}),
-        (
-            {"next_session": "x"},
-            {"client_key", "certificate", "camera_key", "publishing_point"},
-        ),
-        (
-            {"next_session": 1 << 70},
-            {"client_key", "certificate", "camera_key", "publishing_point"},
-        ),
-    ],
-)
+async def test_damaged_credentials_are_asked_for_again(
+    tmp_path: pathlib.Path, controller: cb.ClipUploadController, hub: Hub
+) -> None:
+    await hub.provision(controller)
+    driver = controller.camera.driver
+    driver.accessory_state(1)[cb._STATE_KEY]["certificate"] = 7
+    restored = restart(tmp_path, driver)
+    assert set(restored._credentials.store()) == {
+        "client_key",
+        "camera_key",
+        "publishing_point",
+    }
+    assert value_of(restored, Char.CERTIFICATE) == ""
+    assert needs_update(restored)
+
+
+@pytest.mark.parametrize("number", ["x", 1 << 70])
 @pytest.mark.usefixtures("time_numbers")
-async def test_damaged_state_is_asked_for_again(
+async def test_damaged_session_number(
     tmp_path: pathlib.Path,
     controller: cb.ClipUploadController,
     hub: Hub,
-    damage: dict[str, Any],
-    kept: set[str],
     caplog: pytest.LogCaptureFixture,
+    number: Any,
 ) -> None:
+    """Verify the current time stands in for the numbers that were used."""
     await hub.provision(controller)
-    controller.motion_changed(True)
     before = int(time.time())
     driver = controller.camera.driver
-    driver.accessory_state(1)[cb._STATE_KEY].update(damage)
+    driver.accessory_state(1)[cb._STATE_KEY]["next_session"] = number
     restored = restart(tmp_path, driver)
-    assert set(restored._credentials.store()) == kept
-    assert "Ignoring the stored" in caplog.text
-    complete = len(kept) == 4
-    assert needs_update(restored) is not complete
-    assert (restored._credentials.for_upload is not None) is complete
-    assert restored._status_char.value == (UP_TO_DATE if complete else NEEDS_UPDATE)
-    if "next_session" in damage:
-        # The numbers used are lost with it, the time is ahead of them.
-        assert "Ignoring the stored session number of aid 1" in caplog.text
-        assert before <= restored._take_number() <= time.time()
+    assert "Ignoring the stored session number of aid 1" in caplog.text
+    assert before <= restored._take_number() <= time.time()
+    assert not needs_update(restored)
     await restored.close()
 
 
@@ -374,23 +486,6 @@ async def test_wrong_clock_keeps_the_stored_number(
     await restored.close()
 
 
-async def test_certificate_of_a_lost_key_is_dropped(
-    tmp_path: pathlib.Path, controller: cb.ClipUploadController, hub: Hub
-) -> None:
-    await hub.provision(controller)
-    driver = controller.camera.driver
-    other = ec.generate_private_key(ec.SECP256R1())
-    driver.accessory_state(1)[cb._STATE_KEY]["client_key"] = other.private_bytes(
-        serialization.Encoding.PEM,
-        serialization.PrivateFormat.PKCS8,
-        serialization.NoEncryption(),
-    ).decode()
-    restored = restart(tmp_path, driver)
-    assert restored._credentials.written("certificate") == ""
-    assert needs_update(restored)
-    assert restored._certificate_char.value == ""
-
-
 @pytest.mark.parametrize("stored", [[], "x", {"next_session": 0}])
 async def test_unusable_stored_state(
     tmp_path: pathlib.Path, driver: AccessoryDriver, stored: Any
@@ -419,29 +514,23 @@ async def test_last_unpair_forgets_everything(
     pair(driver, clients[0])
     await hub.provision(controller)
     controller.motion_changed(True)
-    await write(controller, controller._upload_char, upload_value(b"session", 1))
+    await write(controller, Char.UPLOAD, upload_value(b"session", 1))
 
     driver.unpair(clients[0])
     assert controller._credentials.for_upload is not None
 
     with patch.object(Characteristic, "notify", autospec=True) as notify:
         driver.unpair(clients[1])
-        assert controller._sequence_char not in [
-            call.args[0] for call in notify.call_args_list
-        ]
+        assert Char.SEQUENCE not in notified(notify)
     assert controller._credentials.for_upload is None
     # The numbers count on: the ones used are the camera's, not the home's.
     assert controller._credentials.store() == {}
     assert not controller._sessions._sessions
     assert needs_update(controller)
-    assert controller._status_char.value == NEEDS_UPDATE
+    assert value_of(controller, Char.STATUS) == NEEDS_UPDATE
     assert controller._renewal_timer is None
-    for char in (
-        controller._key_id_char,
-        controller._certificate_char,
-        controller._publishing_point_char,
-    ):
-        assert char.value == ""
+    assert value_of(controller, Char.KEY_ID) == ""
+    assert value_of(controller, Char.CERTIFICATE) == ""
     assert not controller._events.events
     await drain()
     assert not any(driver.state.accessory_states.values())
@@ -468,12 +557,10 @@ async def test_pairings_removed_from_the_state_forget_everything(
     # The next home provisions the camera, nothing of the old one comes back.
     client = uuid.uuid4()
     pair(driver, client)
-    await write(controller, controller._csr_char, item(1, bytes(32)))
+    await write(controller, Char.REQUEST, item(1, bytes(32)))
     stored = driver.accessory_state(1)[cb._STATE_KEY]
     assert sorted(stored) == ["client_key", "next_session"]
-    status, _ = await write(
-        controller, controller._upload_char, upload_value(b"session2", 1)
-    )
+    status, _ = await write(controller, Char.UPLOAD, upload_value(b"session2", 1))
     assert status == HAP_SERVER_STATUS.RESOURCE_DOES_NOT_EXIST
 
 
@@ -555,7 +642,7 @@ async def test_nothing_is_saved_before_the_driver_loaded_the_state(
     restored.reset()
     with pytest.raises(HapStatusError) as refused:
         await client_write(
-            restored._csr_char, to_base64_str(item(1, bytes(32))), CLIENT
+            char_of(restored, Char.REQUEST), to_base64_str(item(1, bytes(32))), CLIENT
         )
     assert refused.value.status == HAP_SERVER_STATUS.RESOURCE_BUSY
     await drain()
@@ -610,8 +697,8 @@ async def test_camera_added_to_a_bridge_that_is_on_its_driver(
     assert camera.aid == aid
     assert driver.accessory_state(aid)[cb._STATE_KEY] == stored
     # A hub reads what is stored, whatever it reads first.
-    assert await read(restored, restored._status_char) == UP_TO_DATE
-    assert base64_to_bytes(await read(restored, restored._key_id_char)) == (
+    assert await read(restored, Char.STATUS) == UP_TO_DATE
+    assert base64_to_bytes(await read(restored, Char.KEY_ID)) == (
         b"\x01\x08" + hub.key_number.to_bytes(8, "little")
     )
     after = restored._credentials.for_upload
@@ -643,10 +730,10 @@ async def test_late_bridged_camera_loads_before_anything_else(
     driver = make_driver(tmp_path)
     camera, restored = _bridged(driver, camera_first=False)
     if first == "read":
-        assert await read(restored, restored._status_char) == UP_TO_DATE
+        assert await read(restored, Char.STATUS) == UP_TO_DATE
     elif first == "write":
         value = upload_value(b"session", 1)
-        status, answer = await write(restored, restored._upload_char, value)
+        status, answer = await write(restored, Char.UPLOAD, value)
         assert status == 0
         assert clip_id(answer) >= stored["next_session"]
     else:

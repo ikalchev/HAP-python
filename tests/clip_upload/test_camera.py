@@ -41,6 +41,7 @@ from tests.test_media_recording_delegate import MEDIUM
 from .bench import Sink, payload
 from .hub import (
     TOKEN,
+    Char,
     Hub,
     admin_of,
     clip_id,
@@ -121,9 +122,7 @@ class Rig:
             self.clip_buffer.add(T0 + seconds(2.0 * index), 2.0, payload(index))
 
     async def command(self, value: bytes) -> int:
-        status, answer = await write(
-            self.controller, self.controller._upload_char, value
-        )
+        status, answer = await write(self.controller, Char.UPLOAD, value)
         assert status == 0
         return clip_id(answer)
 
@@ -704,7 +703,7 @@ async def test_camera_uploads_again_after_a_restart(rig: Rig, hub: Hub) -> None:
     await rig.camera.stop_recording_transport()
     rig.record(0)
     status, _ = await write(
-        rig.controller, rig.controller._upload_char, upload_value(os.urandom(8), 1, T0)
+        rig.controller, Char.UPLOAD, upload_value(os.urandom(8), 1, T0)
     )
     assert status == HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE
     await rig.camera.start_recording_transport()
