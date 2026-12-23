@@ -18,7 +18,44 @@ Sections
 
 ## [Unreleased]
 
+### Added
+- Camera option `"recording": {"delegate": recording, "upload": True}`: a
+  camera uploads the HomeKit Secure Video clips a home hub commands itself
+  (HomeKit Secure Video 17.99, Developer Preview, experimental). `recording`
+  is a `ClipRecordingMediaDelegate`, which records a channel's H.265 as it
+  is, or a `ClipRecordingProducer` of your own that keeps its fragments in a
+  `ClipBuffer`. Needs the new `Recording` extra (`httpx` with HTTP/2). See
+  "Recordings of a camera that uploads its clips" in the camera documentation.
+- A camera with `multi_tier` and `webrtc` that uploads its clips needs no
+  `video` and `audio` options: without them it has no RTP stream management
+  service and produces no H.264. Choose before the camera is paired: leaving
+  the service out changes instance IDs.
+- `CharacteristicDelegate.store_reads`: turned off, the driver does not store
+  what `on_get` answers on the characteristic. For values not everybody may
+  see: the stored value is part of `AccessoryDriver.get_accessories`.
+- `State.on_unpaired`: called once the last pairing is gone.
+- `pyhap.hds_recording.fmp4_recording_segments`: the segments of a fragmented
+  MP4 a recording is made of.
+
+### Changed
+- A camera with `recording` now answers snapshot requests over the HomeKit
+  Data Stream (`ipcamera.snapshot`) with `get_snapshot`/`async_get_snapshot`.
+  Before, such a request was refused.
+- `Camera.stop()` closes the recording listener also when a stream cannot be
+  closed.
+- `Bridge.stop()` stops its accessories side by side, as `Bridge.run()` runs
+  them. One that takes its time or fails no longer keeps the others running.
+
 ### Fixed
+- Reset the accessories also when an application removes the last pairing with
+  `State.remove_paired_client`, as Home Assistant does. Only
+  `AccessoryDriver.unpair` did.
+- Do not let an older write of the state file replace a newer one, which could
+  bring back a removed pairing.
+- Do not end an HDS recording whose prebuffer is larger than 32 MiB as one
+  whose transcoder fell behind.
+- Keep what a stopped recording transcoder still writes, and its end, out of
+  the recording after it, also with a media worker.
 - Enable TCP keepalive on controller connections, so that connections whose
   close never reached the accessory are dropped after about 20 minutes instead
   of accumulating until the 90 hour idle timeout.

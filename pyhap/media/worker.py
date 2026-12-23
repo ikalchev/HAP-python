@@ -432,11 +432,14 @@ class RemoteRecorder:
         self.on_data: Callable[[bytes], None] | None = None
         self.on_ended: Callable[[str | None], None] | None = None
         self.on_closed: Callable[[str], None] | None = None
+        self.on_origin: Callable[[float], None] | None = None
         self.id = recorder_id
         self._worker = worker
         self._source = source
         self._generation = source._generation
         self._recording = False
+        # The number of the newest recording, which its events carry.
+        self._number = 0
         self._closed = False
 
     @property
@@ -472,11 +475,13 @@ class RemoteRecorder:
             raise MediaWorkerError("Recorder is closed")
         # Set first: the end of a short recording may arrive with the answer.
         self._recording = True
+        self._number += 1
         try:
             await self._worker._request(
                 "rec_start",
                 self._generation,
                 session=self.id,
+                recording=self._number,
                 command=command,
                 prebuffer=prebuffer,
             )
@@ -487,7 +492,11 @@ class RemoteRecorder:
             raise
 
     async def stop(self) -> None:
-        """End the running recording without calling ``on_ended``."""
+        """End the running recording without calling ``on_ended``.
+
+        ``on_data`` still gets what the transcoder writes as it ends, unless
+        another recording starts meanwhile.
+        """
         if not self._recording or self._closed:
             self._recording = False
             return
@@ -508,8 +517,14 @@ class RemoteRecorder:
     def _event(self, event: str, message: dict[str, Any], blob: bytes) -> None:
         if self._closed:
             return
+        if message.get("recording", self._number) != self._number:
+            # Of a recording that was stopped before this one started.
+            return
         if event == "rec_data":
             _call(self.on_data, blob)
+        elif event == "rec_origin":
+            if self._recording:
+                _call(self.on_origin, float(message["origin"]))
         elif event == "rec_ended":
             if self._recording:
                 self._recording = False

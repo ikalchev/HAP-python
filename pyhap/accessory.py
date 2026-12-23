@@ -1,5 +1,6 @@
 """Module for the Accessory classes."""
 
+import asyncio
 from collections.abc import Callable, Iterable
 import inspect
 import itertools
@@ -605,10 +606,25 @@ class Bridge(Accessory):
             self.driver.async_add_job(acc.run)
 
     async def stop(self) -> None:
-        """Calls stop() on all contained accessories."""
+        """Calls stop() on all contained accessories, side by side.
+
+        One that takes its time or fails does not keep the others running.
+        The first error is raised once all are done.
+        """
         await self.driver.async_add_job(super().stop)
-        for acc in self.accessories.values():
-            await self.driver.async_add_job(acc.stop)
+        jobs = [
+            self.driver.async_add_job(acc.stop) for acc in self.accessories.values()
+        ]
+        results = await asyncio.gather(
+            # A callback has no job to wait for.
+            *(job for job in jobs if job is not None),
+            return_exceptions=True,
+        )
+        errors = [result for result in results if isinstance(result, BaseException)]
+        for error in errors[1:]:
+            logger.error("Failed to stop an accessory", exc_info=error)
+        if errors:
+            raise errors[0]
 
 
 def get_topic(aid: int, iid: int) -> str:

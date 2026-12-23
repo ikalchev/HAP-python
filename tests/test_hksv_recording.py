@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from pyhap import camera as camera_module, hds, hksv_recording as hr, tlv
+from pyhap import camera as camera_module, hds, hds_server, hksv_recording as hr, tlv
 from pyhap.accessory import STANDALONE_AID
 from pyhap.accessory_driver import AccessoryDriver
 from pyhap.camera import Camera
@@ -510,3 +510,43 @@ async def test_sensor_event_after_restored_camera_off(recording_camera: Any) -> 
         call.args[0] for call in publish.call_args_list if call.args[1] is status_active
     ]
     assert events == [True]
+
+
+@pytest.mark.asyncio
+async def test_hds_snapshot_asks_the_snapshot_methods(recording_camera: Any) -> None:
+    """A snapshot over HDS is served like one over /resource."""
+    camera = recording_camera
+    asked = []
+
+    def get_snapshot(image_size: dict[str, Any]) -> bytes:
+        asked.append(image_size)
+        return b"sync"
+
+    async def async_get_snapshot(image_size: dict[str, Any]) -> bytes:
+        asked.append(image_size)
+        return b"async"
+
+    camera.get_snapshot = get_snapshot
+    assert await camera._hds_snapshot(640, 360) == b"sync"
+    camera.async_get_snapshot = async_get_snapshot
+    assert await camera._hds_snapshot(1280, 720) == b"async"
+    assert asked == [
+        {
+            "aid": camera.aid,
+            "resource-type": "image",
+            "image-width": width,
+            "image-height": height,
+        }
+        for width, height in ((640, 360), (1280, 720))
+    ]
+
+
+def test_hds_connection_serves_snapshots(recording_camera: Any) -> None:
+    """Every HDS connection of the camera answers snapshot streams."""
+    connection = hds_server.HDSConnection(hds_server.HDSListener())
+    with patch.object(camera_module.hds_recording, "RecordingStreamManager") as manager:
+        recording_camera._on_hds_connection(connection)
+    assert manager.call_args.args[0] is connection
+    assert (
+        manager.call_args.kwargs["snapshot_delegate"] == recording_camera._hds_snapshot
+    )

@@ -15,6 +15,13 @@ within the first fragment or two. The hub selects H.264 and AAC in an exact
 size, frame rate, profile, level and bit rate; the transcode makes exactly
 that, with an IRAP picture, and so a fragment, every selected interval.
 
+A camera that uploads its clips itself records differently: with
+:func:`passthrough_ffmpeg_args` ffmpeg only repackages the H.265 of the
+channel and encodes the sound to AAC, so a recording costs no video
+transcode and a fragment is as long as the channel's IRAP interval. The
+recorder tells when the first picture of a recording arrived (``on_origin``),
+which dates its fragments.
+
 The recorder runs where the source runs, in the media worker or in process.
 """
 
@@ -47,7 +54,8 @@ AUDIO_CLOCK_RATE = 48000
 TS_CLOCK_RATE = 90000
 # The ring drops its oldest media beyond this many bytes, whatever the time.
 MAX_BUFFER_BYTES = 64 * 1024 * 1024
-# A recording ends when ffmpeg falls this far behind its input.
+# A recording ends when ffmpeg falls this far behind its live input. The
+# buffered media it starts with does not count.
 MAX_PENDING_BYTES = 32 * 1024 * 1024
 # A timestamp this far from what the arrival times say starts a new anchor,
 # e.g. after the pull restarted with a new SSRC.
@@ -265,18 +273,8 @@ def recording_ffmpeg_args(
     interval = max(fragment_ms / 1000, MIN_FRAGMENT_SECONDS)
     profile = video.profile[0] if isinstance(video.profile, list) else video.profile
     level = video.level[0] if isinstance(video.level, list) else video.level
-    sample_rate = SAMPLE_RATES[selected.audio.sample_rate]
-    channels = selected.audio.channels
-    audio_bitrate = selected.audio.max_audio_bitrate_kbps or 64
     real_audio = audio and source_audio
-    command = [
-        *(ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "warning", "-nostats"),
-        # Media is ready at once; do not wait seconds to probe it.
-        *("-analyzeduration", "1000000", "-f", "mpegts", "-i", "pipe:0"),
-    ]
-    if not real_audio:
-        layout = "mono" if channels == 1 else "stereo"
-        command += ["-f", "lavfi", "-i", f"anullsrc=r={sample_rate}:cl={layout}"]
+    command = _input_args(selected, ffmpeg, real_audio)
     encoder = []
     if video_encoder in X264_ENCODERS:
         encoder = [
@@ -305,6 +303,64 @@ def recording_ffmpeg_args(
         *("-force_key_frames", f"expr:gte(t,n_forced*{interval:g})"),
         # Scene cuts would add IRAP pictures and split fragments.
         *("-sc_threshold", "0"),
+    ]
+    return command + _output_args(selected, real_audio)
+
+
+def passthrough_ffmpeg_args(
+    selected: hksv_recording.SelectedRecordingConfiguration,
+    *,
+    audio: bool,
+    source_audio: bool = True,
+    ffmpeg: str = "ffmpeg",
+) -> list[str]:
+    """The ffmpeg command repackaging MPEG-TS on stdin with its H.265 as is.
+
+    The video is copied, not transcoded, under the sample entry ``hvc1``:
+    with ``hev1`` a home hub ends the recording (observed with tvOS 27). So
+    the hub's selection of size, frame rate and bit rate does not apply, the
+    recording is what the channel delivers, and a fragment is as long as the
+    channel's IRAP interval, whatever fragment length the hub selected. The
+    sound is encoded to AAC as the hub selected it; ``audio`` and
+    ``source_audio`` as for :func:`recording_ffmpeg_args`.
+    """
+    real_audio = audio and source_audio
+    return [
+        *_input_args(selected, ffmpeg, real_audio),
+        *("-map", "0:v:0", "-c:v", "copy", "-tag:v", "hvc1"),
+        # The fragments are dated by media time: a camera that was away for more
+        # than ffmpeg's 10 s must leave that gap in it.
+        *("-dts_delta_threshold", "3600"),
+        *_output_args(selected, real_audio),
+    ]
+
+
+def _input_args(
+    selected: hksv_recording.SelectedRecordingConfiguration,
+    ffmpeg: str,
+    real_audio: bool,
+) -> list[str]:
+    """The inputs: MPEG-TS on stdin and, without real audio, silence."""
+    command = [
+        *(ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "warning", "-nostats"),
+        # Media is ready at once; do not wait seconds to probe it.
+        *("-analyzeduration", "1000000", "-f", "mpegts", "-i", "pipe:0"),
+    ]
+    if not real_audio:
+        layout = "mono" if selected.audio.channels == 1 else "stereo"
+        rate = SAMPLE_RATES[selected.audio.sample_rate]
+        command += ["-f", "lavfi", "-i", f"anullsrc=r={rate}:cl={layout}"]
+    return command
+
+
+def _output_args(
+    selected: hksv_recording.SelectedRecordingConfiguration, real_audio: bool
+) -> list[str]:
+    """The AAC track and the fragmented MP4 on stdout."""
+    sample_rate = SAMPLE_RATES[selected.audio.sample_rate]
+    channels = selected.audio.channels
+    audio_bitrate = selected.audio.max_audio_bitrate_kbps or 64
+    command = [
         *("-map", "0:a:0" if real_audio else "1:a:0"),
         *("-c:a", "aac", "-profile:a", "aac_low"),
         *("-ac", str(channels), "-ar", str(sample_rate), "-b:a", f"{audio_bitrate}k"),
@@ -329,6 +385,11 @@ class Recorder:
     ``on_data(chunk)`` gets ffmpeg's fragmented MP4 output and
     ``on_ended(error)`` the end of a recording, None for a normal end.
     ``on_closed(reason)`` fires when the source ends.
+
+    ``on_origin(unix_time)`` gets, once per recording and before its first
+    data, the wall clock time the recording's first picture arrived at the
+    source. For a recording that starts with buffered media that is in the
+    past.
     """
 
     def __init__(
@@ -338,6 +399,7 @@ class Recorder:
         self.on_data: Callable[[bytes], None] | None = None
         self.on_ended: Callable[[str | None], None] | None = None
         self.on_closed: Callable[[str], None] | None = None
+        self.on_origin: Callable[[float], None] | None = None
         self.audio = audio
         self.ring = PrebufferRing(prebuffer)
         self.ring.on_closed = self._source_closed
@@ -350,8 +412,9 @@ class Recorder:
         # Stops started from callbacks, kept so they are not collected.
         self._stops: set[asyncio.Task[None]] = set()
         self._truncated = False
-        self._queue: asyncio.Queue[bytes | None] | None = None
-        self._pending = 0
+        # The input of the running recording, and of the newest one.
+        self._queue: _Input | None = None
+        self._newest: _Input | None = None
         self._closed = False
         source.attach(self.ring)
 
@@ -376,18 +439,22 @@ class Recorder:
         video = _Timestamps(VIDEO_CLOCK_RATE, origin)
         audio = _Timestamps(AUDIO_CLOCK_RATE, origin)
         muxer = MpegTsMuxer(audio=self.audio)
-        queue: asyncio.Queue[bytes | None] = asyncio.Queue()
-        self._queue = queue
-        self._pending = 0
+        queue = self._queue = self._newest = _Input()
         self._truncated = False
         started = bool(items)
+        dated = False
+        live = False
 
         def mux(item: BufferedMedia) -> None:
-            nonlocal started
+            nonlocal started, dated
             if item.unit is not None:
                 if not started and not item.keyframe:
                     return
                 started = True
+                if not dated:
+                    # The first picture of the recording.
+                    dated = True
+                    self._report_origin(item.arrival)
                 data = muxer.video(
                     item.unit.nals,
                     video.pts(item.unit.timestamp, item.arrival),
@@ -399,13 +466,14 @@ class Recorder:
                 )
             else:
                 return
-            self._pending += len(data)
-            if self._pending > MAX_PENDING_BYTES:
-                self.ring.listener = None
-                self._truncated = True
-                logger.warning("Recording transcoder fell behind, ending it")
-                queue.put_nowait(None)
-                return
+            if live:
+                queue.live += len(data)
+                if queue.live > MAX_PENDING_BYTES:
+                    self.ring.listener = None
+                    self._truncated = True
+                    logger.warning("Recording transcoder fell behind, ending it")
+                    queue.put_nowait(None)
+                    return
             queue.put_nowait(data)
 
         logger.debug(
@@ -414,6 +482,8 @@ class Recorder:
         )
         for item in items:
             mux(item)
+        queue.buffered = queue.qsize()
+        live = True
         self.ring.listener = mux
         try:
             process = await asyncio.create_subprocess_exec(
@@ -440,18 +510,30 @@ class Recorder:
         self._stderr_done = loop.create_task(_log_stderr(process, self._stderr_tail))
         self._tasks = [
             loop.create_task(self._write(process, queue)),
-            loop.create_task(self._read(process)),
+            loop.create_task(self._read(process, queue)),
             self._stderr_done,
         ]
 
-    async def _write(
-        self, process: asyncio.subprocess.Process, queue: asyncio.Queue[bytes | None]
-    ) -> None:
+    def _report_origin(self, arrival: float) -> None:
+        """Tell the wall clock time of the recording's first picture."""
+        if self.on_origin is None:
+            return
+        # Arrivals are on the monotonic clock.
+        origin = time.time() - (time.monotonic() - arrival)
+        try:
+            self.on_origin(origin)
+        except Exception:
+            logger.exception("Error handling the recording origin")
+
+    async def _write(self, process: asyncio.subprocess.Process, queue: _Input) -> None:
         stdin = process.stdin
         assert stdin is not None  # noqa: S101
         try:
             while (data := await queue.get()) is not None:
-                self._pending -= len(data)
+                if queue.buffered:
+                    queue.buffered -= 1
+                else:
+                    queue.live -= len(data)
                 stdin.write(data)
                 await stdin.drain()
         except (BrokenPipeError, ConnectionResetError):
@@ -460,11 +542,13 @@ class Recorder:
             with contextlib.suppress(Exception):
                 stdin.close()
 
-    async def _read(self, process: asyncio.subprocess.Process) -> None:
+    async def _read(self, process: asyncio.subprocess.Process, queue: _Input) -> None:
         stdout = process.stdout
         assert stdout is not None  # noqa: S101
         while chunk := await stdout.read(OUTPUT_CHUNK):
-            if self.on_data is not None:
+            # What a stopped transcoder still writes is its recording's last
+            # fragment. It must not land in the recording after it.
+            if self.on_data is not None and self._newest is queue:
                 try:
                     self.on_data(chunk)
                 except Exception as err:
@@ -497,7 +581,11 @@ class Recorder:
             self.on_ended(error)
 
     async def stop(self) -> None:
-        """End the running recording; ``on_ended`` is not called."""
+        """End the running recording; ``on_ended`` is not called.
+
+        ``on_data`` still gets what the transcoder writes as it ends, unless
+        another recording starts meanwhile.
+        """
         process, self._process = self._process, None
         self.ring.listener = None
         if self._queue is not None:
@@ -520,6 +608,9 @@ class Recorder:
     async def close(self) -> None:
         """Stop recording and buffering."""
         if self._closed:
+            if self._stops:
+                # The source ended, its transcoder may not have yet.
+                await asyncio.wait(self._stops)
             return
         self._closed = True
         await self.stop()
@@ -537,6 +628,17 @@ class Recorder:
                 self.on_ended(f"media source ended: {reason}")
         if self.on_closed is not None:
             self.on_closed(reason)
+
+
+class _Input(asyncio.Queue[bytes | None]):
+    """What a transcoder has not read yet, up to a None."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        # The chunks of buffered media in it, ahead of the live media.
+        self.buffered = 0
+        # The bytes of live media in it.
+        self.live = 0
 
 
 async def _log_stderr(process: asyncio.subprocess.Process, tail: deque[str]) -> None:

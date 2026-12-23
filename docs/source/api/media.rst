@@ -58,7 +58,37 @@ HKSV recording
 .. autoclass:: pyhap.media.recording.PrebufferRing
    :members:
 
+.. autofunction:: pyhap.media.recording.recording_ffmpeg_args
+
+.. autofunction:: pyhap.media.recording.passthrough_ffmpeg_args
+
 .. autoclass:: pyhap.media.mpegts.MpegTsMuxer
+   :members:
+
+Clip recording
+==============
+
+.. automodule:: pyhap.media.clip_recording
+   :no-members:
+
+.. autoclass:: pyhap.media.clip_recording.ClipRecordingMediaDelegate
+   :members:
+   :special-members: __init__
+
+.. autoclass:: pyhap.media.clip_recording.ClipRecordingProducer
+   :members:
+   :show-inheritance:
+
+Clip buffer
+===========
+
+.. automodule:: pyhap.media.clip_buffer
+   :no-members:
+
+.. autoclass:: pyhap.media.clip_buffer.ClipBuffer
+   :members: begin, add, end, expire, close, init, recording, fragments
+
+.. autoclass:: pyhap.media.clip_buffer.ClipFragment
    :members:
 
 WebRTC

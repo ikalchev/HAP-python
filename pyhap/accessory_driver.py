@@ -458,6 +458,8 @@ class AccessoryDriver:
         self.encoder = encoder or AccessoryEncoder()
         # In-flight background state writes, drained by async_stop.
         self._persist_tasks: set[asyncio.Task[None]] = set()
+        self._persist_lock = threading.Lock()
+        self._accessory_reset = False
         # Topics ("aid.iid") with the connections subscribed to them, see
         # HAPConnectionHandle.
         self.topics: dict[str, set[HAPConnectionHandle]] = {}
@@ -483,6 +485,7 @@ class AccessoryDriver:
         self.state = State(
             address=advertised_address, mac=mac, pincode=pincode, port=port
         )
+        self.state.on_unpaired = self._reset_accessory_state
 
         self._listen_address: str | list[str] = listen_address or address
         network_tuple = (self._listen_address, self.state.port)
@@ -1074,8 +1077,13 @@ class AccessoryDriver:
 
         Must run in executor. Writes to a temporary file first and then
         atomically replaces the persist file, so a crash mid-write cannot
-        corrupt the stored state.
+        corrupt the stored state. Writes from several threads run one after
+        another, so none that was overtaken puts an older state back.
         """
+        with self._persist_lock:
+            self._write_state()
+
+    def _write_state(self) -> None:
         logger.debug("Writing of accessory state to disk")
         tmp_filename = None
         try:
@@ -1185,15 +1193,30 @@ class AccessoryDriver:
         :type client_uuid: uuid.UUID
         """
         logger.info("Unpairing client %s.", client_uuid)
+        self._accessory_reset = False
         self.state.remove_paired_client(client_uuid)
         if not self.state.paired and self.accessory is not None:
-            try:
-                self.accessory.reset_accessory_state()
-            except Exception:
-                # The removed pairing must be saved regardless.
-                logger.warning("Failed to reset the accessory state", exc_info=True)
+            if not self._accessory_reset:
+                # The state, or its hook, is one of the application's.
+                self._reset_accessory_state()
             self.accessory.setup_message()
         self.async_persist()
+
+    @callback
+    def _reset_accessory_state(self) -> None:
+        """Let the accessory forget the home whose last pairing was removed.
+
+        The state calls this, so also for an application that removes the
+        pairings from ``driver.state`` itself.
+        """
+        self._accessory_reset = True
+        if self.accessory is None:
+            return
+        try:
+            self.accessory.reset_accessory_state()
+        except Exception:
+            # The removed pairing must be saved regardless.
+            logger.warning("Failed to reset the accessory state", exc_info=True)
 
     def finish_pair(self) -> None:
         """Finishing pairing or unpairing.
@@ -2218,6 +2241,8 @@ class AccessoryDriver:
         The store only happens while the characteristic still holds the
         value the read started from: a newer value that landed meanwhile
         (a write, a direct ``set_value``) is not reverted by a stale read.
+        A delegate can keep its answers out of the characteristic, see
+        :attr:`~pyhap.delegates.CharacteristicDelegate.store_reads`.
         An answer that does not fit the characteristic's format fails with
         ``-70402``, like a getter's would.
         """
@@ -2227,7 +2252,10 @@ class AccessoryDriver:
                     value = None
                 else:
                     value = read.char.to_valid_value(value)
-                if read.char.value == read.previous_value:
+                if (
+                    read.char.delegate.store_reads
+                    and read.char.value == read.previous_value
+                ):
                     # Nothing newer landed while the read ran. A read is not
                     # a change, so storing its answer does not notify.
                     read.char.value = value
