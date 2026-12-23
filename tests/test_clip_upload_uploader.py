@@ -15,19 +15,17 @@ import uuid
 from cryptography.hazmat.primitives.asymmetric import ec
 import pytest
 
-from pyhap.media import _cmaf as cmaf, _ingest as ingest
-from pyhap.media._clip_upload import uploader as clip_upload
-from pyhap.media._clip_upload.controller import (
-    BufferController,
-    BufferUpload,
-    UploadCredentials,
-)
+from pyhap.media import _cmaf as cmaf
+from pyhap.media._clip_upload import ingest, uploader as clip_upload
+from pyhap.media._clip_upload.controller import BufferController
+from pyhap.media._clip_upload.credentials import UploadCredentials
+from pyhap.media._clip_upload.ingest import IngestError, PutResult
+from pyhap.media._clip_upload.sessions import BufferUpload
 from pyhap.media._clip_upload.uploader import (
     _MAX_UPLOADS,
     _TARGET_DURATION,
     ClipUploader,
 )
-from pyhap.media._ingest import IngestError, PutResult
 from pyhap.media.clip_buffer import Clip, ClipBuffer
 
 from .clip_media import INIT, T0, seconds, unseal, unseal_text
@@ -101,7 +99,6 @@ class Controller:
             start,
             upload.credentials,
             stop=upload.stop,
-            continues=upload,
         )
 
 

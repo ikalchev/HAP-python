@@ -7,14 +7,25 @@ from typing import cast
 import pytest
 
 from pyhap.media import _cmaf as cmaf
-from pyhap.media._clip_upload.controller import BufferController, UploadCredentials
+from pyhap.media._clip_upload.controller import BufferController
+from pyhap.media._clip_upload.credentials import UploadCredentials
+from pyhap.media._clip_upload.ingest import user_agent
 from pyhap.media._clip_upload.uploader import _TARGET_DURATION, ClipUploader
-from pyhap.media._ingest import user_agent
 from pyhap.media.clip_buffer import ClipBuffer
 
 from .clip_media import INIT, T0, unseal
 from .media_peer import wait_until
-from .test_media_clip_upload import (
+from .test_clip_upload_ingest import (
+    HANG,
+    PATH_SECRET,
+    QUERY_SECRET,
+    IngestServer,
+    Pki,
+    der,
+    pki_fixture,  # noqa: F401 - fixture
+    server_fixture,  # noqa: F401 - fixture
+)
+from .test_clip_upload_uploader import (
     CAMERA_KEY,
     KEY,
     KEY_NUMBER,
@@ -25,16 +36,6 @@ from .test_media_clip_upload import (
     start_time,
     stopped_clip,
     upload_of,
-)
-from .test_media_ingest import (
-    HANG,
-    PATH_SECRET,
-    QUERY_SECRET,
-    IngestServer,
-    Pki,
-    der,
-    pki_fixture,  # noqa: F401 - fixture
-    server_fixture,  # noqa: F401 - fixture
 )
 
 pytestmark = pytest.mark.timeout(30)

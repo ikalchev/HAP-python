@@ -868,7 +868,7 @@ class Camera(Accessory):
         :raises ImportError: The ``Recording`` extra is not installed.
         """
         # The media package is optional, the option brings it in.
-        from pyhap.media import _ingest  # noqa: PLC0415
+        from pyhap.media._clip_upload import ingest  # noqa: PLC0415
         from pyhap.media.clip_buffer import ClipBuffer  # noqa: PLC0415
 
         clip_buffer = getattr(recording, "clip_buffer", None)
@@ -882,12 +882,12 @@ class Camera(Accessory):
             raise ValueError(
                 "The upload of the recording option takes a camera with one sensor"
             )
-        _ingest.require_http2()
+        ingest.require_http2()
         return clip_buffer
 
     def _clip_upload_user_agent(self) -> str:
         """The ``User-Agent`` of the camera's clip uploads."""
-        from pyhap.media import _ingest  # noqa: PLC0415
+        from pyhap.media._clip_upload import ingest  # noqa: PLC0415
 
         info = self.get_service("AccessoryInformation")
 
@@ -899,7 +899,7 @@ class Camera(Accessory):
             except ValueError:
                 return ""
 
-        return _ingest.user_agent(
+        return ingest.user_agent(
             f"HAP-python/{__version__}",
             value("Manufacturer"),
             value("Model"),

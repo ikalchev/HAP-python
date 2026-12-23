@@ -37,15 +37,19 @@ import logging
 import math
 from typing import TYPE_CHECKING, Protocol
 
-from pyhap.media import _cmaf as cmaf, _ingest as ingest
+from pyhap.media import _cmaf as cmaf
 from pyhap.media.clip_buffer import _NTP_SECOND, ClipEnd
+
+from . import ingest
 
 if TYPE_CHECKING:
     import uuid
 
     from pyhap.media.clip_buffer import Clip, ClipBuffer, ClipFragment
 
-    from .controller import BufferController, BufferUpload, UploadCredentials
+    from .controller import BufferController
+    from .credentials import UploadCredentials
+    from .sessions import BufferUpload
 
 logger = logging.getLogger(__name__)
 

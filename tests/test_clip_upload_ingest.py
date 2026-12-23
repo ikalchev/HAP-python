@@ -1,4 +1,4 @@
-"""Tests for pyhap.media._ingest against a local HTTP/2 server with mutual TLS."""
+"""Tests for the ingest client against a local HTTP/2 server with mutual TLS."""
 
 from __future__ import annotations
 
@@ -24,9 +24,9 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 import pytest
 
-from pyhap.media import _ingest as ingest_module
-from pyhap.media._clip_upload.controller import UploadCredentials
-from pyhap.media._ingest import (
+from pyhap.media._clip_upload import ingest as ingest_module
+from pyhap.media._clip_upload.credentials import UploadCredentials
+from pyhap.media._clip_upload.ingest import (
     DEFAULT_RETRY_DELAY,
     DEFAULT_RETRY_TIME,
     DEFAULT_TIMEOUT,
@@ -440,7 +440,9 @@ async def test_retry_delay_doubles_up_to_a_bound(
         pki.client(server.url(), retry_delay=1.0, retry_time=30.0)
     ) as client:
         monkeypatch.setattr(ingest_module.asyncio, "sleep", sleep)
-        monkeypatch.setattr("pyhap.media._ingest.time.monotonic", lambda: now)
+        monkeypatch.setattr(
+            "pyhap.media._clip_upload.ingest.time.monotonic", lambda: now
+        )
         result = await client.put("s/segment_1001.m4s", b"data", "video/mp4")
         monkeypatch.undo()
     assert waits == [1.0, 2.0, 4.0, MAX_RETRY_DELAY, MAX_RETRY_DELAY]
@@ -524,7 +526,7 @@ async def test_error_httpx_does_not_wrap_is_retried(
     error: Exception,
 ) -> None:
     """Test an error of the layers below costs a retry, not the object."""
-    caplog.set_level(logging.DEBUG, logger="pyhap.media._ingest")
+    caplog.set_level(logging.DEBUG, logger="pyhap.media._clip_upload.ingest")
     handle = httpx.AsyncHTTPTransport.handle_async_request
     errors = [error]
 
@@ -896,7 +898,7 @@ async def test_credentials_that_do_not_load(
     def fail(*_: Any) -> ssl.SSLContext:
         raise ssl.SSLError("no")
 
-    monkeypatch.setattr("pyhap.media._ingest._prepare", fail)
+    monkeypatch.setattr("pyhap.media._clip_upload.ingest._prepare", fail)
     async with closing(pki.client(server.url())) as client:
         with pytest.raises(IngestError, match="credentials"):
             await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)

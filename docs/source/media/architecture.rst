@@ -239,12 +239,11 @@ The modules
        them
    * - ``pyhap.media._clip_upload``
      - The HomeKit services a hub provisions and commands, and the upload
-       of the clips, one session of at most five minutes each (internal)
+       of the clips over HTTP/2 with mutual TLS, one session of at most five
+       minutes each (internal)
    * - :mod:`pyhap.media._cmaf`
      - Clip packaging: content key, sealing, playlists, reading fragmented
        MP4, no I/O (internal)
-   * - :mod:`pyhap.media._ingest`
-     - HTTP/2 with mutual TLS to the publishing point (internal)
    * - :mod:`pyhap.media.worker`
      - ``MediaWorker``: the loop the sources run on
    * - :mod:`pyhap.media._worker`

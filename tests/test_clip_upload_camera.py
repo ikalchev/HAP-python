@@ -19,34 +19,36 @@ from pyhap.camera import SETUP_TYPES, Camera
 from pyhap.const import HAP_SERVER_STATUS, __version__
 from pyhap.hds_recording import RecordingPacket
 from pyhap.iid_manager import IIDManager
-from pyhap.media import ClipRecordingMediaDelegate, _cmaf as cmaf, _ingest as ingest
-from pyhap.media._clip_upload import controller as cb, uploader as clip_upload
+from pyhap.media import ClipRecordingMediaDelegate, _cmaf as cmaf
+from pyhap.media._clip_upload import controller as cb, ingest, uploader as clip_upload
+from pyhap.media._clip_upload.credentials import UploadCredentials
+from pyhap.media._clip_upload.events import EventType
 from pyhap.media._clip_upload.uploader import _TARGET_DURATION
 from pyhap.media.clip_buffer import Clip, ClipBuffer
 from pyhap.media.clip_recording import ClipRecordingProducer
 from pyhap.media.recording_delegate import RecordingMediaDelegate
 from pyhap.util import base64_to_bytes
 
-from .clip_media import INIT, T0, seconds, unseal
-from .conftest import STREAM_SENSOR
-from .media_peer import wait_until
-from .test_camera_buffer import (
+from .clip_hub import (
     TOKEN,
     Hub,
-    _admin,
-    _clip_id,
-    _stop_value,
-    _upload_value,
-    _write,
+    admin_of,
+    clip_id,
     driver_fixture,  # noqa: F401 - fixture
     hub_fixture,  # noqa: F401 - fixture
     short_numbers_fixture,  # noqa: F401 - fixture
+    stop_value,
+    upload_value,
+    write,
 )
+from .clip_media import INIT, T0, seconds, unseal
+from .conftest import STREAM_SENSOR
+from .media_peer import wait_until
 from .test_camera_multi_tier import (
     _setup as setup_multi_tier,
     _streaming_control as multi_tier_control,
 )
-from .test_media_clip_upload import Sink, payload
+from .test_clip_upload_uploader import Sink, payload
 from .test_media_recording import selected
 from .test_media_recording_delegate import MEDIUM
 
@@ -61,7 +63,6 @@ SERVICES = (
     "CameraKeyManagement",
     "CameraClientCertificateManagement",
 )
-EVENT = cb._BufferEventType
 
 
 def recording_delegate() -> ClipRecordingMediaDelegate:
@@ -111,7 +112,7 @@ class Rig:
         self.uploader = controller.uploader
         self.clip_buffer = self.recording.clip_buffer
 
-    def _connect(self, credentials: cb.UploadCredentials, agent: str) -> Sink:
+    def _connect(self, credentials: UploadCredentials, agent: str) -> Sink:
         self.sink.credentials, self.sink.agent = credentials, agent
         return self.sink
 
@@ -123,11 +124,11 @@ class Rig:
             self.clip_buffer.add(T0 + seconds(2.0 * index), 2.0, payload(index))
 
     async def command(self, value: bytes) -> int:
-        status, answer = await _write(
+        status, answer = await write(
             self.controller, self.controller._upload_char, value
         )
         assert status == 0
-        return _clip_id(answer)
+        return clip_id(answer)
 
     @property
     def clip(self) -> Clip:
@@ -139,10 +140,7 @@ class Rig:
         await wait_until(lambda: self.uploader.running == 0)
 
     def events(self) -> list[tuple[Any, ...]]:
-        return [
-            (event.type, event.session, event.error)
-            for event in self.controller._events
-        ]
+        return [(event.type, event.value) for event in self.controller._events.events]
 
     def segments(self, session: int, key: cmaf.ContentKey) -> list[bytes]:
         return [
@@ -312,8 +310,8 @@ async def test_own_recorder_whole_recording(own_rig: OwnRig, hub: Hub) -> None:
     own_rig.recorder.feeds[-1].put_nowait(None)
     assert [packet.is_last async for packet in packets] == [True]
     session = os.urandom(8)
-    number = await own_rig.command(_upload_value(session, 1, T0))
-    await own_rig.command(_stop_value(session, T0 + seconds(4.0)))
+    number = await own_rig.command(upload_value(session, 1, T0))
+    await own_rig.command(stop_value(session, T0 + seconds(4.0)))
     await own_rig.idle()
     key = cmaf.content_key(hub.camera_key, hub.key_number)
     assert own_rig.segments(number, key) == [payload(0), payload(1)]
@@ -323,15 +321,15 @@ async def test_own_recorder_the_hub_closes(own_rig: OwnRig, hub: Hub) -> None:
     """Verify a recording the hub ends midway gives its last fragment too."""
     await hub.provision(own_rig.controller)
     packets = await own_rig.pull(0, 1, 2)
-    number = await own_rig.command(_upload_value(os.urandom(8), 1, T0))
+    number = await own_rig.command(upload_value(os.urandom(8), 1, T0))
     await packets.aclose()
     # The hub never says where the clip stops.
     await own_rig.idle()
     key = cmaf.content_key(hub.camera_key, hub.key_number)
     assert own_rig.segments(number, key) == [payload(0), payload(1), payload(2)]
     assert own_rig.events() == [
-        (EVENT.SESSION_START, number, None),
-        (EVENT.SESSION_STOP, number, None),
+        (EventType.SESSION_START, number),
+        (EventType.SESSION_STOP, number),
     ]
 
 
@@ -372,11 +370,11 @@ async def test_next_home_gets_no_footage_of_the_last(
         assert (await anext(packets)).data == payload(2)
         await packets.aclose()
     assert own_rig.clip_buffer.fragments == ()
-    _admin(driver)
+    admin_of(driver)
     new = Hub()
     await new.provision(own_rig.controller)
     # Without a start the clip begins with the newest fragment held.
-    await own_rig.command(_upload_value(os.urandom(8), 1, None))
+    await own_rig.command(upload_value(os.urandom(8), 1, None))
     await own_rig.idle()
     assert own_rig.sink.objects == []
 
@@ -508,15 +506,15 @@ async def test_hub_commands_upload_a_clip(rig: Rig, hub: Hub) -> None:
     key = cmaf.content_key(hub.camera_key, hub.key_number)
     session = os.urandom(8)
     rig.record(0, 1, 2)
-    assert await rig.command(_upload_value(session, 1, T0 + seconds(2.0))) == 1
+    assert await rig.command(upload_value(session, 1, T0 + seconds(2.0))) == 1
     await wait_until(lambda: len(rig.sink.objects) == 4)
-    assert rig.events() == [(EVENT.SESSION_START, 1, None)]
+    assert rig.events() == [(EventType.SESSION_START, 1)]
     rig.record(3)
-    assert await rig.command(_stop_value(session, T0 + seconds(8.0))) == 1
+    assert await rig.command(stop_value(session, T0 + seconds(8.0))) == 1
     await rig.idle()
     assert rig.events() == [
-        (EVENT.SESSION_START, 1, None),
-        (EVENT.SESSION_STOP, 1, None),
+        (EventType.SESSION_START, 1),
+        (EventType.SESSION_STOP, 1),
     ]
     assert rig.sink.paths() == [
         "session_1/index.m3u8",
@@ -531,7 +529,7 @@ async def test_hub_commands_upload_a_clip(rig: Rig, hub: Hub) -> None:
     assert rig.sink.agent == f"HKSV/3.0 HAP-python/{__version__} (Vendor; Model; 1.2.3)"
     credentials = rig.sink.credentials
     assert credentials is not None
-    assert credentials == rig.controller.credentials
+    assert credentials == rig.controller._credentials.for_upload
     assert TOKEN in credentials.publishing_point
 
 
@@ -547,25 +545,25 @@ async def test_camera_cut_is_joined_by_the_hubs_cut(rig: Rig, hub: Hub) -> None:
     key = cmaf.content_key(hub.camera_key, hub.key_number)
     old, new = os.urandom(8), os.urandom(8)
     rig.record(0, 1, 2, 3, 4)
-    assert await rig.command(_upload_value(old, 1, T0)) == 1
+    assert await rig.command(upload_value(old, 1, T0)) == 1
     # Fragment 3 would end 8 s after the clip's start.
     await wait_until(lambda: len(rig.events()) == 3)
     assert rig.events() == [
-        (EVENT.SESSION_START, 1, None),
-        (EVENT.SESSION_STOP, 1, None),
-        (EVENT.SESSION_START, 2, None),
+        (EventType.SESSION_START, 1),
+        (EventType.SESSION_STOP, 1),
+        (EventType.SESSION_START, 2),
     ]
     cut = T0 + seconds(6.0)
-    assert await rig.command(_stop_value(old, cut)) == 1
-    assert await rig.command(_upload_value(new, 1, cut)) == 2
+    assert await rig.command(stop_value(old, cut)) == 1
+    assert await rig.command(upload_value(new, 1, cut)) == 2
     assert rig.uploader.running == 1
     rig.record(5)
-    assert await rig.command(_stop_value(new, T0 + seconds(12.0))) == 2
+    assert await rig.command(stop_value(new, T0 + seconds(12.0))) == 2
     await rig.idle()
-    assert rig.events()[3:] == [(EVENT.SESSION_STOP, 2, None)]
+    assert rig.events()[3:] == [(EventType.SESSION_STOP, 2)]
     assert rig.segments(1, key) == [payload(0), payload(1), payload(2)]
     assert rig.segments(2, key) == [payload(3), payload(4), payload(5)]
-    assert rig.controller._provisioned.next_session == 3
+    assert rig.controller._next_session == 3
 
 
 async def test_hub_cut_before_the_camera_notices(rig: Rig, hub: Hub) -> None:
@@ -575,16 +573,16 @@ async def test_hub_cut_before_the_camera_notices(rig: Rig, hub: Hub) -> None:
     key = cmaf.content_key(hub.camera_key, hub.key_number)
     old, new = os.urandom(8), os.urandom(8)
     rig.record(0, 1, 2)
-    assert await rig.command(_upload_value(old, 1, T0)) == 1
+    assert await rig.command(upload_value(old, 1, T0)) == 1
     cut = T0 + seconds(6.0)
-    assert await rig.command(_stop_value(old, cut)) == 1
-    assert await rig.command(_upload_value(new, 1, cut)) == 2
+    assert await rig.command(stop_value(old, cut)) == 1
+    assert await rig.command(upload_value(new, 1, cut)) == 2
     rig.record(3, 4)
-    assert await rig.command(_stop_value(new, T0 + seconds(10.0))) == 2
+    assert await rig.command(stop_value(new, T0 + seconds(10.0))) == 2
     await rig.idle()
     assert rig.segments(1, key) == [payload(0), payload(1), payload(2)]
     assert rig.segments(2, key) == [payload(3), payload(4)]
-    assert rig.controller._provisioned.next_session == 3
+    assert rig.controller._next_session == 3
 
 
 @pytest.mark.parametrize("started", [False, True])
@@ -597,29 +595,29 @@ async def test_hub_cut_while_the_camera_makes_its_own(
     key = cmaf.content_key(hub.camera_key, hub.key_number)
     old, new = os.urandom(8), os.urandom(8)
     rig.record(0, 1, 2)
-    assert await rig.command(_upload_value(old, 1, T0)) == 1
+    assert await rig.command(upload_value(old, 1, T0)) == 1
     await wait_until(lambda: len(rig.sink.objects) == 5)
     rig.sink.gates["session_1/video/index"] = gate = asyncio.Event()
     rig.record(3, 4)
     await wait_until(lambda: rig.sink.held != [])
     # The closing playlist of the camera's cut is on its way.
     cut = T0 + seconds(6.0)
-    assert await rig.command(_stop_value(old, cut)) == 1
+    assert await rig.command(stop_value(old, cut)) == 1
     if started:
-        assert await rig.command(_upload_value(new, 1, cut)) == 2
+        assert await rig.command(upload_value(new, 1, cut)) == 2
     gate.set()
     if started:
-        assert await rig.command(_stop_value(new, T0 + seconds(10.0))) == 2
+        assert await rig.command(stop_value(new, T0 + seconds(10.0))) == 2
     await rig.idle()
     assert rig.segments(1, key) == [payload(0), payload(1), payload(2)]
     assert rig.segments(2, key) == ([payload(3), payload(4)] if started else [])
     numbers = [1, 2] if started else [1]
     assert sorted(rig.events()) == sorted(
-        (event, number, None)
+        (event, number)
         for number in numbers
-        for event in (EVENT.SESSION_START, EVENT.SESSION_STOP)
+        for event in (EventType.SESSION_START, EventType.SESSION_STOP)
     )
-    assert rig.controller._provisioned.next_session == len(numbers) + 1
+    assert rig.controller._next_session == len(numbers) + 1
 
 
 async def test_late_stop_past_the_bound(rig: Rig, hub: Hub) -> None:
@@ -630,22 +628,22 @@ async def test_late_stop_past_the_bound(rig: Rig, hub: Hub) -> None:
     old = os.urandom(8)
     rig.sink.gates["session_1/video/segment_1001"] = gate = asyncio.Event()
     rig.record(0, 1, 2, 3)
-    assert await rig.command(_upload_value(old, 1, T0)) == 1
+    assert await rig.command(upload_value(old, 1, T0)) == 1
     # The Stop comes while the camera has not read up to the bound.
-    assert await rig.command(_stop_value(old, T0 + seconds(8.0))) == 1
+    assert await rig.command(stop_value(old, T0 + seconds(8.0))) == 1
     gate.set()
     await rig.idle()
     assert rig.events() == [
-        (EVENT.SESSION_START, 1, None),
-        (EVENT.SESSION_STOP, 1, None),
-        (EVENT.SESSION_START, 2, None),
-        (EVENT.SESSION_STOP, 2, None),
+        (EventType.SESSION_START, 1),
+        (EventType.SESSION_STOP, 1),
+        (EventType.SESSION_START, 2),
+        (EventType.SESSION_STOP, 2),
     ]
     assert rig.segments(1, key) == [payload(0), payload(1), payload(2)]
     assert rig.segments(2, key) == [payload(3)]
     # The Session ID answers for the clip that ended at its Stop.
-    assert await rig.command(_stop_value(old, T0 + seconds(8.0))) == 2
-    assert await rig.command(_upload_value(os.urandom(8), 1, T0 + seconds(8.0))) == 3
+    assert await rig.command(stop_value(old, T0 + seconds(8.0))) == 2
+    assert await rig.command(upload_value(os.urandom(8), 1, T0 + seconds(8.0))) == 3
 
 
 async def test_refused_object_is_reported_to_the_hub(
@@ -655,17 +653,17 @@ async def test_refused_object_is_reported_to_the_hub(
     rig.sink.refused["segment_1002"] = ingest.PutResult(403)
     rig.record(0, 1, 2)
     session = os.urandom(8)
-    assert await rig.command(_upload_value(session, 1, T0)) == 1
+    assert await rig.command(upload_value(session, 1, T0)) == 1
     await rig.idle()
     assert rig.events() == [
-        (EVENT.SESSION_START, 1, None),
-        (EVENT.SESSION_ERROR, 1, cb._UPLOAD_ERROR),
+        (EventType.SESSION_START, 1),
+        (EventType.SESSION_ERROR, 1),
     ]
     assert "Dropping clip 1" in caplog.text
     assert TOKEN not in caplog.text
     assert hub.camera_key.hex() not in caplog.text
     # The hub's Stop finds nothing left to stop.
-    assert await rig.command(_stop_value(session, T0 + seconds(6.0))) == 1
+    assert await rig.command(stop_value(session, T0 + seconds(6.0))) == 1
     assert rig.uploader.running == 0
 
 
@@ -680,7 +678,7 @@ async def test_stop_ends_the_uploads(rig: Rig, hub: Hub, stop: str) -> None:
     assert timer is not None
     rig.sink.gates["segment_1002"] = asyncio.Event()
     rig.record(0, 1, 2)
-    assert await rig.command(_upload_value(os.urandom(8), 1, T0)) == 1
+    assert await rig.command(upload_value(os.urandom(8), 1, T0)) == 1
     await wait_until(lambda: len(rig.sink.objects) == 4)
     clip = rig.clip
     await getattr(rig.camera, stop)()
@@ -691,8 +689,8 @@ async def test_stop_ends_the_uploads(rig: Rig, hub: Hub, stop: str) -> None:
     assert rig.controller._renewal_timer is None
     # The clip ends with the fragment the publishing point holds.
     assert rig.events() == [
-        (EVENT.SESSION_START, 1, None),
-        (EVENT.SESSION_STOP, 1, None),
+        (EventType.SESSION_START, 1),
+        (EventType.SESSION_STOP, 1),
     ]
     key = cmaf.content_key(hub.camera_key, hub.key_number)
     assert rig.segments(1, key) == [payload(0)]
@@ -708,19 +706,19 @@ async def test_camera_uploads_again_after_a_restart(rig: Rig, hub: Hub) -> None:
     await rig.camera.start_recording_transport()
     await rig.camera.stop_recording_transport()
     rig.record(0)
-    status, _ = await _write(
-        rig.controller, rig.controller._upload_char, _upload_value(os.urandom(8), 1, T0)
+    status, _ = await write(
+        rig.controller, rig.controller._upload_char, upload_value(os.urandom(8), 1, T0)
     )
     assert status == HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE
     await rig.camera.start_recording_transport()
     assert rig.controller._renewal_timer is not None
     session = os.urandom(8)
-    number = await rig.command(_upload_value(session, 1, T0))
-    assert await rig.command(_stop_value(session, T0 + seconds(2.0))) == number
+    number = await rig.command(upload_value(session, 1, T0))
+    assert await rig.command(stop_value(session, T0 + seconds(2.0))) == number
     await rig.idle()
     assert rig.events() == [
-        (EVENT.SESSION_START, number, None),
-        (EVENT.SESSION_STOP, number, None),
+        (EventType.SESSION_START, number),
+        (EventType.SESSION_STOP, number),
     ]
     await rig.camera.stop_recording_transport()
 
@@ -731,7 +729,7 @@ async def _stop_with_a_clip(rig: Rig) -> tuple[asyncio.Task[None], asyncio.Event
     Returns the stop and what lets the playlist through.
     """
     rig.record(0, 1, 2)
-    await rig.command(_upload_value(os.urandom(8), 1, T0))
+    await rig.command(upload_value(os.urandom(8), 1, T0))
     await wait_until(lambda: len(rig.sink.objects) == 5)
     rig.sink.gates["video/index"] = gate = asyncio.Event()
     stopping = asyncio.create_task(rig.camera.stop_recording_transport())
@@ -780,7 +778,7 @@ async def test_old_camera_leaves_the_state_of_the_new_one(rig: Rig, hub: Hub) ->
     before = state[cb._STATE_KEY]
     gate.set()
     await stopping
-    assert rig.events()[-1] == (EVENT.SESSION_STOP, 1, None)
+    assert rig.events()[-1] == (EventType.SESSION_STOP, 1)
     assert state[cb._STATE_KEY] is before
     await controller.close()
 
@@ -799,7 +797,7 @@ async def test_stop_that_is_cancelled_closes_everything(rig: Rig, hub: Hub) -> N
     # The clip still ends as far as the publishing point takes it.
     gate.set()
     await rig.idle()
-    assert rig.events()[-1] == (EVENT.SESSION_STOP, 1, None)
+    assert rig.events()[-1] == (EventType.SESSION_STOP, 1)
 
 
 async def test_stop_while_the_transport_starts_leaves_the_upload_closed(
@@ -823,7 +821,7 @@ async def test_stop_ends_the_uploads_after_a_failure(
     await hub.provision(rig.controller)
     rig.sink.gates["segment_1002"] = asyncio.Event()
     rig.record(0, 1, 2)
-    assert await rig.command(_upload_value(os.urandom(8), 1, T0)) == 1
+    assert await rig.command(upload_value(os.urandom(8), 1, T0)) == 1
     await wait_until(lambda: len(rig.sink.objects) == 4)
     clip = rig.clip
 
@@ -846,7 +844,7 @@ async def test_unpairing_drops_the_uploads(rig: Rig, hub: Hub, by: str) -> None:
     await hub.provision(rig.controller)
     rig.sink.gates["segment_1002"] = asyncio.Event()
     rig.record(0, 1, 2)
-    assert await rig.command(_upload_value(os.urandom(8), 1, T0)) == 1
+    assert await rig.command(upload_value(os.urandom(8), 1, T0)) == 1
     await wait_until(lambda: len(rig.sink.objects) == 4)
     clip = rig.clip
     # The hub's pairing is the only one: removing it unpairs the camera.
@@ -855,7 +853,7 @@ async def test_unpairing_drops_the_uploads(rig: Rig, hub: Hub, by: str) -> None:
         rig.camera.driver.unpair(client)
     else:
         rig.camera.driver.state.remove_paired_client(client)
-    assert rig.controller.credentials is None
+    assert rig.controller._credentials.for_upload is None
     assert clip.ended
     await rig.idle()
     await wait_until(lambda: rig.sink.closed == 1)
@@ -864,8 +862,8 @@ async def test_unpairing_drops_the_uploads(rig: Rig, hub: Hub, by: str) -> None:
     assert len(rig.sink.objects) == 4
     # The camera uploads again once a hub has provisioned it.
     await hub.provision(rig.controller)
-    assert await rig.command(_upload_value(os.urandom(8), 1, T0)) == 2
-    assert await rig.command(_stop_value(os.urandom(8), T0)) == 0
+    assert await rig.command(upload_value(os.urandom(8), 1, T0)) == 2
+    assert await rig.command(stop_value(os.urandom(8), T0)) == 0
     await rig.camera.stop()
 
 
