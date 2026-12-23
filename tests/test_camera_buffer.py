@@ -572,11 +572,10 @@ async def test_services_start_unprovisioned(controller: cb.BufferController) -> 
         controller._csr_char,
     ):
         assert await _read(controller, char) == ""
-    assert await _read(controller, controller._sequence_char) == 0
+    assert await _read(controller, controller._sequence_char) == 1
     assert controller.needs_update
     assert controller.credentials is None
     assert controller._provisioned.camera_key is None
-    assert controller._provisioned.event_sequence == 0
     # Nothing is stored for a camera no hub provisioned.
     assert cb._STATE_KEY not in camera.driver.accessory_state(1)
 
@@ -1233,10 +1232,8 @@ async def test_upload(
     status, answer = await _write(controller, char, _upload_value(os.urandom(8), 3))
     assert (status, _clip_id(answer)) == (0, 0)
     assert uploader.stop.call_count == 1
-    # What is stored is ahead of the numbers used.
-    assert (
-        controller.camera.driver.accessory_state(1)[cb._STATE_KEY]["next_session"] > 2
-    )
+    stored = controller.camera.driver.accessory_state(1)[cb._STATE_KEY]
+    assert stored["next_session"] == 3
 
 
 async def test_clip_outlives_a_new_publishing_point(
@@ -1700,51 +1697,38 @@ async def test_event_queue(controller: cb.BufferController) -> None:
         assert [call.args[0] for call in notify.call_args_list] == (
             [controller._sequence_char] * 5
         )
-    assert controller._provisioned.event_sequence == 5
-    assert await _read(controller, controller._sequence_char) == 5
+    # From the current time on, 1 in these tests.
+    assert await _read(controller, controller._sequence_char) == 6
     expected = [
-        cb._BufferEvent(1, types.MOTION, active=True),
-        cb._BufferEvent(2, types.SESSION_START, session=4),
-        cb._BufferEvent(3, types.SESSION_ERROR, session=4, error=1),
-        cb._BufferEvent(4, types.SESSION_STOP, session=4),
-        cb._BufferEvent(5, types.MOTION, active=False),
+        cb._BufferEvent(2, types.MOTION, active=True),
+        cb._BufferEvent(3, types.SESSION_START, session=4),
+        cb._BufferEvent(4, types.SESSION_ERROR, session=4, error=1),
+        cb._BufferEvent(5, types.SESSION_STOP, session=4),
+        cb._BufferEvent(6, types.MOTION, active=False),
     ]
-    assert controller._provisioned.events == expected
+    assert list(controller._events) == expected
     encoded = [event.encode() for event in expected]
     assert await _events(controller, _event_command(1)) == encoded
     assert await _events(controller, _event_command(1, t2=0, t3=10)) == encoded
-    assert await _events(controller, _event_command(1, t2=3, t3=2)) == encoded[2:4]
+    assert await _events(controller, _event_command(1, t2=4, t3=2)) == encoded[2:4]
     # Acknowledged events leave the queue.
-    assert await _events(controller, _event_command(2, t2=3)) == []
+    assert await _events(controller, _event_command(2, t2=4)) == []
     assert await _events(controller, _event_command(1)) == encoded[3:]
     assert await _events(controller, _event_command(2)) == []
     assert await _events(controller, _event_command(1)) == []
-    assert controller._provisioned.event_sequence == 5
+    # The numbers go on.
+    controller.motion_changed(True)
+    assert controller._events[0].sequence_number == 7
     for bad in (b"", _event_command(9), "%%%"):
         status, _ = await _write(controller, controller._event_char, bad)
         assert status == INVALID
 
 
-async def test_repeated_acknowledgement_saves_nothing(
-    controller: cb.BufferController,
-) -> None:
-    controller.session_started(_session(4))
-    controller.session_stopped(_session(4))
-    assert await _events(controller, _event_command(2, t2=1)) == []
-    held = list(controller._provisioned.events)
-    with patch.object(controller, "_save") as save:
-        assert await _events(controller, _event_command(2, t2=1)) == []
-    save.assert_not_called()
-    assert [event.sequence_number for event in held] == [2]
-    assert controller._provisioned.events == held
-
-
 async def test_event_queue_is_bounded(controller: cb.BufferController) -> None:
     for number in range(cb._MAX_EVENTS + 3):
         controller.session_started(_session(number))
-    events = controller._provisioned.events
-    assert len(events) == cb._MAX_EVENTS
-    assert events[0].sequence_number == 4
+    assert len(controller._events) == cb._MAX_EVENTS
+    assert controller._events[0].sequence_number == 5
     await _drain()
 
 
@@ -1753,7 +1737,7 @@ async def test_motion_of_the_camera_is_queued(controller: cb.BufferController) -
     camera.set_motion_detected(True)
     camera.set_motion_detected(True)
     camera.set_motion_detected(False)
-    assert [(event.type, event.active) for event in controller._provisioned.events] == [
+    assert [(event.type, event.active) for event in controller._events] == [
         (cb._BufferEventType.MOTION, True),
         (cb._BufferEventType.MOTION, False),
     ]
@@ -1780,8 +1764,8 @@ async def test_motion_from_another_thread_is_queued_in_the_loop(
         await asyncio.to_thread(controller.motion_changed, False)
         await _wait_until(lambda: len(threads) == 2)
     assert threads == [threading.current_thread()] * 2
-    assert [event.active for event in controller._provisioned.events] == [True, False]
-    assert controller._sequence_char.value == 2
+    assert [event.active for event in controller._events] == [True, False]
+    assert controller._sequence_char.value == 3
 
 
 async def test_motion_after_the_loop_closed_is_dropped(
@@ -1797,30 +1781,7 @@ async def test_motion_after_the_loop_closed_is_dropped(
     ):
         await asyncio.to_thread(controller.motion_changed, True)
     assert "the loop is closed" in caplog.text
-    assert not controller._provisioned.events
-
-
-async def test_motion_alone_writes_no_state_file(
-    controller: cb.BufferController, hub: Hub
-) -> None:
-    """Verify a motion event waits for the next save of the state."""
-    await hub.provision(controller)
-    camera = controller.camera
-    driver: Any = camera.driver
-    await _drain()
-    saved = driver.async_persist.call_count
-    for edge in range(50):
-        camera.set_motion_detected(edge % 2 == 0)
-        await _drain()
-    assert len(controller._provisioned.events) == 50
-    assert controller._sequence_char.value == 50
-    assert driver.async_persist.call_count == saved
-    # The queue is in the stored state for the next save all the same.
-    stored = driver.accessory_state(1)[cb._STATE_KEY]
-    assert (stored["event_sequence"], len(stored["events"])) == (50, 50)
-    controller.session_started(_session(1))
-    await _drain()
-    assert driver.async_persist.call_count == saved + 1
+    assert not controller._events
 
 
 async def test_no_event_without_a_pairing(
@@ -1847,15 +1808,15 @@ async def test_no_event_without_a_pairing(
         ]
     await _drain()
     assert controller._provisioned == cb._Provisioned(next_session=2)
-    assert controller._provisioned.event_sequence == 0
-    assert controller._sequence_char.value == 0
+    assert not controller._events
+    assert controller._sequence_char.value == 1
     assert not any(driver.state.accessory_states.values())
     driver.async_persist.assert_not_called()
     # The next home starts with an empty queue.
     await Hub().provision(controller)
     assert await _events(controller, _event_command(1)) == []
     controller.motion_changed(True)
-    assert controller._provisioned.event_sequence == 1
+    assert len(controller._events) == 1
 
 
 # --- Stored state ------------------------------------------------------------
@@ -1899,57 +1860,11 @@ async def test_state_survives_a_restart(
         "_key_id_char",
         "_certificate_char",
         "_publishing_point_char",
-        "_sequence_char",
     ):
         assert getattr(restored, name).value == getattr(controller, name).value, name
-    assert restored._provisioned.events == controller._provisioned.events
     assert restored._key_char.value == ""
-    await restored.close()
-
-
-async def test_session_numbers_are_reserved_ahead(
-    controller: cb.BufferController, hub: Hub
-) -> None:
-    """Verify what is stored is above a number before it is handed out."""
-    await hub.provision(controller)
-    driver: Any = controller.camera.driver
-    stored = driver.accessory_state(1)
-    await _drain()
-    saved = driver.async_persist.call_count
-    for expected in range(1, 101):
-        # The mark the last save put down, at the latest half a reserve ago.
-        mark = stored[cb._STATE_KEY]["next_session"]
-        assert controller.next_session_number() == expected < mark
-        assert stored[cb._STATE_KEY]["next_session"] - expected > (
-            cb._SESSION_RESERVE // 2
-        )
-        await _drain()
-    # A save when the mark moves, not one for each number.
-    assert (
-        0 < driver.async_persist.call_count - saved <= 100 // (cb._SESSION_RESERVE // 2)
-    )
-
-
-async def test_camera_that_stops_without_saving_skips_numbers(
-    tmp_path: pathlib.Path, controller: cb.BufferController, hub: Hub
-) -> None:
-    """Verify a number handed out is not handed out again after a crash."""
-    await hub.provision(controller)
-    driver: Any = controller.camera.driver
-    # The save the provisioning scheduled.
-    driver.persist()
-    used = [controller.next_session_number() for _ in range(3)]
-    assert used == [1, 2, 3]
-    # No save since: the state file is what a crash leaves.
-    driver.async_persist.reset_mock()
-    restored = _build(_driver(tmp_path))[1]
-    assert restored.credentials is not None
-    # The restart reserves again before the first clip.
-    await _drain()
-    driver.async_persist.assert_called_once()
-    mark = restored.camera.driver.accessory_state(1)[cb._STATE_KEY]["next_session"]
-    number = restored.next_session_number()
-    assert max(used) < number < mark
+    # The events are not kept.
+    assert not restored._events
     await restored.close()
 
 
@@ -1974,8 +1889,6 @@ async def test_stored_state_is_json(controller: cb.BufferController, hub: Hub) -
         "camera_key",
         "certificate",
         "client_key",
-        "event_sequence",
-        "events",
         "next_session",
         "publishing_point",
     ]
@@ -1997,15 +1910,11 @@ async def test_stored_state_is_json(controller: cb.BufferController, hub: Hub) -
         ({"publishing_point": "%%%"}, {"client_key", "certificate", "camera_key"}),
         ({"publishing_point": 7}, {"client_key", "certificate", "camera_key"}),
         (
-            {"events": [[1]], "next_session": "x"},
+            {"next_session": "x"},
             {"client_key", "certificate", "camera_key", "publishing_point"},
         ),
         (
             {"next_session": 1 << 70},
-            {"client_key", "certificate", "camera_key", "publishing_point"},
-        ),
-        (
-            {"event_sequence": 1 << 64},
             {"client_key", "certificate", "camera_key", "publishing_point"},
         ),
     ],
@@ -2085,19 +1994,6 @@ async def test_wrong_clock_keeps_the_stored_number(
     await restored.close()
 
 
-async def test_events_after_a_damaged_sequence_number(
-    tmp_path: pathlib.Path, controller: cb.BufferController, hub: Hub
-) -> None:
-    """Verify a sequence number no event can carry does not fail the queries."""
-    await hub.provision(controller)
-    driver = controller.camera.driver
-    driver.accessory_state(1)[cb._STATE_KEY]["event_sequence"] = 1 << 64
-    restored = _restart(tmp_path, driver)
-    restored.motion_changed(True)
-    assert len(await _events(restored, _event_command(1))) == 1
-    await restored.close()
-
-
 async def test_start_after_a_failed_clip_begins_another(
     controller: cb.BufferController, uploader: Mock, hub: Hub
 ) -> None:
@@ -2128,50 +2024,6 @@ async def test_failed_clip_leaves_the_other_clips_alone(
     assert uploader.start.call_count == 3
 
 
-async def test_damaged_stored_events_are_dropped(
-    tmp_path: pathlib.Path,
-    controller: cb.BufferController,
-    hub: Hub,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Verify a stored event that would not encode fails no query of a hub."""
-    await hub.provision(controller)
-    driver = controller.camera.driver
-    types = cb._BufferEventType
-    stored = driver.accessory_state(1)[cb._STATE_KEY]
-    stored["event_sequence"] = 9
-    stored["events"] = [
-        [1, 1, "x", None, None],
-        [2, 3, None, True, None],
-        [3, 4, 1, None, 999],
-        [4, 3, None, "yes", None],
-        [5],
-        "junk",
-        None,
-        [6, 2, 7, None, None],
-        [1 << 64, 3, None, True, None],
-        [7, 700, None, None, None],
-        [True, 3, None, True, None],
-        [8, 4, -1, None, 16],
-        [9, 4, 7, None, 16],
-    ]
-    restored = _restart(tmp_path, driver)
-    assert restored._provisioned.events == [
-        cb._BufferEvent(2, types.MOTION, active=True),
-        cb._BufferEvent(6, types.SESSION_STOP, session=7),
-        cb._BufferEvent(9, types.SESSION_ERROR, session=7, error=16),
-    ]
-    assert caplog.text.count("Ignoring a stored event of aid 1") == 10
-    assert await _events(restored, _event_command(1)) == [
-        event.encode() for event in restored._provisioned.events
-    ]
-    # The credentials and the count of events are not lost with them.
-    assert restored.credentials is not None
-    restored.session_started(_session(8))
-    assert restored._provisioned.event_sequence == 10
-    await restored.close()
-
-
 async def test_certificate_of_a_lost_key_is_dropped(
     tmp_path: pathlib.Path, controller: cb.BufferController, hub: Hub
 ) -> None:
@@ -2189,7 +2041,7 @@ async def test_certificate_of_a_lost_key_is_dropped(
     assert restored._certificate_char.value == ""
 
 
-@pytest.mark.parametrize("stored", [[], "x", {"events": 5}])
+@pytest.mark.parametrize("stored", [[], "x", {"next_session": 0}])
 async def test_unusable_stored_state(
     tmp_path: pathlib.Path, driver: AccessoryDriver, stored: Any
 ) -> None:
@@ -2205,7 +2057,7 @@ async def test_nothing_is_stored_without_a_pairing(tmp_path: pathlib.Path) -> No
     assert [controller.next_session_number() for _ in range(40)][-1] == 40
     controller.session_started(_session(1))
     assert cb._STATE_KEY not in controller.camera.driver.accessory_state(1)
-    assert not controller._provisioned.events
+    assert not controller._events
 
 
 async def test_last_unpair_forgets_everything(
@@ -2240,7 +2092,7 @@ async def test_last_unpair_forgets_everything(
         controller._publishing_point_char,
     ):
         assert char.value == ""
-    assert controller._sequence_char.value == 0
+    assert not controller._events
     await _drain()
     assert not any(driver.state.accessory_states.values())
     # The next home gets a key of its own.
@@ -2266,10 +2118,9 @@ async def test_pairings_removed_from_the_state_forget_everything(
     # The next home provisions the camera, nothing of the old one comes back.
     client = uuid.uuid4()
     _pair(driver, client)
-    controller.session_started(_session(1))
-    await _drain()
+    await _write(controller, controller._csr_char, item(1, bytes(32)))
     stored = driver.accessory_state(1)[cb._STATE_KEY]
-    assert sorted(stored) == ["event_sequence", "events", "next_session"]
+    assert sorted(stored) == ["client_key", "next_session"]
     status, _ = await _write(
         controller, controller._upload_char, _upload_value(b"session2", 1)
     )
@@ -2467,7 +2318,6 @@ async def test_camera_added_to_a_bridge_that_is_on_its_driver(
     before = controller.credentials
     assert before is not None
     assert [controller.next_session_number() for _ in range(5)] == [1, 2, 3, 4, 5]
-    controller.motion_changed(True)
     driver.persist()
     aid = camera.aid
     assert aid == 2
@@ -2480,7 +2330,6 @@ async def test_camera_added_to_a_bridge_that_is_on_its_driver(
     assert driver.accessory_state(aid)[cb._STATE_KEY] == stored
     # A hub reads what is stored, whatever it reads first.
     assert await _read(restored, restored._status_char) == UP_TO_DATE
-    assert await _read(restored, restored._sequence_char) == 1
     assert base64_to_bytes(await _read(restored, restored._key_id_char)) == (
         b"\x01\x08" + hub.key_number.to_bytes(8, "little")
     )
@@ -2490,12 +2339,11 @@ async def test_camera_added_to_a_bridge_that_is_on_its_driver(
     assert (after.camera_key, after.publishing_point) == (hub.camera_key, URL)
     assert restored._renewal_timer is not None
     # No number is used again and a save keeps what was stored.
-    assert restored.next_session_number() >= 6
-    restored.session_started(_session(6))
+    assert restored.next_session_number() == 6
     kept = driver.accessory_state(aid)[cb._STATE_KEY]
     for name in ("client_key", "certificate", "camera_key", "publishing_point"):
         assert kept[name] == stored[name], name
-    assert [event[0] for event in kept["events"]] == [1, 2]
+    assert kept["next_session"] == 7
     await restored.close()
 
 

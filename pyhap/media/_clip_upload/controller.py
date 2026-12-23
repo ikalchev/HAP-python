@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import deque
 from dataclasses import dataclass, field, replace
 import datetime as dt
 from enum import IntEnum
@@ -78,14 +79,8 @@ _CUT_TOLERANCE = 1 << 30
 # Seconds the Start of a hub's cut may come after its Stop. The HAP-NodeJS
 # write-up of the protocol saw it 12 milliseconds later.
 _JOIN_TIMEOUT = 5.0
-# The stored session number is kept this many numbers ahead of the next one
-# handed out, and saved again when half of them are used: what is on disk is
-# above every number in use, and a restart carries on from there.
-_SESSION_RESERVE = 16
 # Anything above is damage: the time in seconds stays far below it.
 _MAX_SESSION_NUMBER = (1 << 48) - 1
-# Likewise: an event's number has 64 bits, and the count goes on from here.
-_MAX_EVENT_SEQUENCE = (1 << 63) - 1
 # Characters a common name may have (X.520).
 _MAX_COMMON_NAME = 64
 # The error code of a failed session. No hub was seen to read it.
@@ -379,23 +374,6 @@ class _BufferEvent:
         return data
 
 
-def _stored_event(entry: Any) -> _BufferEvent:
-    """The event of an entry of the stored queue.
-
-    :raises Exception: For an entry that is no event or would not encode.
-    """
-    sequence, kind, session, active, error = entry
-    numbers = (sequence, kind, *(n for n in (session, error) if n is not None))
-    # A bool is an int, but no number that was stored.
-    if any(type(number) is not int for number in numbers) or (
-        active is not None and type(active) is not bool
-    ):
-        raise TypeError("Not a stored event")
-    event = _BufferEvent(sequence, kind, session, active, error)
-    event.encode()
-    return event
-
-
 def _encode_events(events: Iterable[_BufferEvent]) -> bytes:
     """The answer to a Buffer Event Command."""
     return hksv3.encode_list(1, (event.encode() for event in events))
@@ -539,7 +517,7 @@ class _PublishingPointDelegate(_CharDelegate):
 
 
 def _time_number() -> int:
-    """A session number no camera has used yet.
+    """A number no camera has used yet for a clip or an event.
 
     None uploads a clip a second, so the current time is ahead of the
     numbers used. That also holds for a camera that does not know them: its
@@ -566,16 +544,11 @@ class _Provisioned:
     publishing_point_value: str = field(default="", repr=False)
     # The session number of the next clip, from the current time on.
     next_session: int = 0
-    # The stored session number: no number from it on was handed out.
-    reserved: int = 0
-    event_sequence: int = 0
-    events: list[_BufferEvent] = field(default_factory=list)
     # The publishing point refused the certificate.
     refused: bool = False
 
     def __post_init__(self) -> None:
         self.next_session = max(self.next_session, _time_number())
-        self.reserved = max(self.reserved, self.next_session)
 
 
 def _invalid() -> HapStatusError:
@@ -597,10 +570,10 @@ class BufferController:
     Certificate Management to ``camera``, so build it before the camera is
     added to its driver or bridge. One per camera.
 
-    The client key, the certificate, the Camera Key, the publishing point,
-    the next session number and the event queue live in the accessory's
-    stored state and are gone when the last pairing is removed. The session
-    numbers still count on, see :meth:`next_session_number`.
+    The client key, the certificate, the Camera Key, the publishing point
+    and the next session number live in the accessory's stored state and are
+    gone when the last pairing is removed. The session numbers still count
+    on, see :meth:`next_session_number`.
 
     Camera Client Certificate Status reads Needs Update while any of
     certificate, Camera Key and publishing point is missing, from seven
@@ -649,6 +622,11 @@ class BufferController:
             else str(camera.display_name)[:_MAX_COMMON_NAME] or "Camera"
         )
         self._provisioned = _Provisioned()
+        # The events for a hub, in memory only: none was seen to read them.
+        # The numbers go on from the current time, so a hub that remembers
+        # one from before a restart does not miss the events since.
+        self._events: deque[_BufferEvent] = deque(maxlen=_MAX_EVENTS)
+        self._event_sequence = _time_number()
         # The clip that answers for each Session ID of the hub, the newest
         # one where the camera cut a clip and carried on.
         self._uploads: dict[bytes, BufferUpload] = {}
@@ -659,8 +637,6 @@ class BufferController:
         self._motion = False
         # The aid whose stored state is held, None while none is.
         self._loaded_aid: int | None = None
-        # The stored state as this controller loaded or saved it last.
-        self._last_stored: Any = None
         self._renewal_timer: asyncio.TimerHandle | None = None
         self._closed = False
 
@@ -765,18 +741,10 @@ class BufferController:
     def _adopt(self, aid: int | None) -> None:
         """Hold the stored state of ``aid``, nothing without one."""
         self._loaded_aid = aid
-        self._last_stored = (
-            None
-            if aid is None
-            else self.camera.driver.accessory_state(aid).get(_STATE_KEY)
-        )
         self._provisioned = self._load(aid)
         self._forget_uploads()
         self._show(notify=False)
         self._arm_renewal_check()
-        if self.credentials is not None:
-            # Reserve session numbers before a hub commands the first clip.
-            self._save()
 
     def _sync(self) -> int | None:
         """The aid whose stored state is held, loaded first if it is not.
@@ -804,6 +772,7 @@ class BufferController:
         # The next home's clips count on: the numbers are the camera's.
         self._provisioned = _Provisioned(next_session=self._provisioned.next_session)
         self._forget_uploads()
+        self._events.clear()
         self._motion = False
         self._loaded_aid = aid = self._stored_aid()
         if aid is not None:
@@ -827,10 +796,8 @@ class BufferController:
     async def close(self) -> None:
         """End the uploads and the checks of the certificate.
 
-        Nothing of them may outlive the camera: an application can have a
-        new one on the same state file by then, also while the uploads still
-        end. What changes meanwhile is saved until that camera has saved its
-        state, then that one is left alone.
+        An application can have a new camera on the same state file while the
+        uploads still end: how they end saves nothing.
         """
         self._closed = True
         if self._renewal_timer is not None:
@@ -882,11 +849,10 @@ class BufferController:
         was unpaired: the service takes numbers with gaps (observed), and a
         number used again could hit a clip that is there already.
 
-        The stored number is kept ahead of the numbers handed out and a
-        restart carries on from it, so a camera that stops without saving
-        skips numbers instead of using one again. A restart also skips to
-        the current time: a state file put back from a backup does not know
-        the numbers used since.
+        A restart carries on from the stored number, or from the current time
+        if that is higher: a camera that stopped before it saved, or whose
+        state file was put back from a backup, does not know the numbers used
+        since.
 
         :raises RuntimeError: Before the camera is on a driver that has
             loaded its state file: the numbers used are not known yet.
@@ -896,8 +862,7 @@ class BufferController:
         held = self._provisioned
         number = held.next_session
         held.next_session = number + 1
-        if held.reserved - held.next_session < _SESSION_RESERVE // 2:
-            self._save()
+        self._save()
         return number
 
     def continue_upload(self, upload: BufferUpload, start: int) -> BufferUpload:
@@ -1035,24 +1000,9 @@ class BufferController:
             number = int(stored.get("next_session", 1))
             if not 0 < number <= _MAX_SESSION_NUMBER:
                 raise ValueError("Not a session number")  # noqa: TRY301
-            held.next_session = held.reserved = max(number, held.next_session)
+            held.next_session = max(number, held.next_session)
         except Exception:  # noqa: BLE001
             logger.warning("Ignoring the stored session number of aid %s", aid)
-        try:
-            sequence = int(stored.get("event_sequence", 0))
-            if not 0 <= sequence <= _MAX_EVENT_SEQUENCE:
-                raise ValueError("Not a sequence number")  # noqa: TRY301
-            held.event_sequence = sequence
-            entries = list(stored.get("events", ()))[-_MAX_EVENTS:]
-        except Exception:  # noqa: BLE001
-            entries = []
-            logger.warning("Ignoring the stored event queue of aid %s", aid)
-        for entry in entries:
-            try:
-                held.events.append(_stored_event(entry))
-            except Exception:  # noqa: BLE001, PERF203
-                # Kept, it would fail every query of a hub.
-                logger.warning("Ignoring a stored event of aid %s", aid)
         return held
 
     def _paired(self) -> bool:
@@ -1063,31 +1013,14 @@ class BufferController:
         """
         return self.camera.driver.state.paired
 
-    def _save(self, write: bool = True) -> None:
-        """Put the state into the accessory's stored state and save it.
-
-        Without ``write`` the state file is not written for it: the change
-        is saved with whatever saves the state next.
-        """
+    def _save(self) -> None:
+        """Put the state into the accessory's stored state and save it."""
         # Never over a stored state that was not loaded.
         if (aid := self._sync()) is None or not self._paired():
             return
         state = self.camera.driver.accessory_state(aid)
-        if self._closed and state.get(_STATE_KEY) is not self._last_stored:
-            # A new camera uses it by now, the application replaced this one.
-            return
         held = self._provisioned
-        if write:
-            # The mark only moves with a save that puts it on disk.
-            held.reserved = max(held.reserved, held.next_session + _SESSION_RESERVE)
-        stored: dict[str, Any] = {
-            "next_session": held.reserved,
-            "event_sequence": held.event_sequence,
-            "events": [
-                [e.sequence_number, int(e.type), e.session, e.active, e.error]
-                for e in held.events
-            ],
-        }
+        stored: dict[str, Any] = {"next_session": held.next_session}
         if held.client_key is not None:
             stored["client_key"] = held.client_key.private_bytes(
                 serialization.Encoding.PEM,
@@ -1104,9 +1037,8 @@ class BufferController:
             )
         if held.publishing_point is not None:
             stored["publishing_point"] = held.publishing_point_value
-        state[_STATE_KEY] = self._last_stored = stored
-        if write:
-            self.camera._schedule_save("camera")
+        state[_STATE_KEY] = stored
+        self.camera._schedule_save("camera")
 
     def _show(self, notify: bool = True) -> None:
         """Put the state into the readable characteristics.
@@ -1118,7 +1050,7 @@ class BufferController:
         # Nobody subscribes to it.
         self._certificate_char.value = held.certificate_value
         for char, value in (
-            (self._sequence_char, held.event_sequence & 0xFFFFFFFF),
+            (self._sequence_char, self._event_sequence & 0xFFFFFFFF),
             (
                 self._key_id_char,
                 ""
@@ -1377,10 +1309,8 @@ class BufferController:
     def motion_changed(self, active: bool) -> None:
         """Queue a motion event if the motion state changed.
 
-        The camera calls this with what Motion Detected reads. A motion
-        event does not write the state file: it is saved with the next
-        session event or whatever else saves the state. Like every event
-        it is dropped while the camera has no pairing.
+        The camera calls this with what Motion Detected reads. Like every
+        event it is dropped while the camera has no pairing.
 
         Safe to call from any thread, like ``set_value``: from another
         thread than the one of the driver's loop the event is queued in
@@ -1431,18 +1361,13 @@ class BufferController:
         error: int | None = None,
     ) -> None:
         if self._sync() is None or not self._paired():
-            # The queue it belongs to is not loaded yet, or gone with the
-            # last pairing: the next home must not find the event.
+            # The next home must not find the event.
             return
-        held = self._provisioned
-        held.event_sequence += 1
-        held.events.append(
-            _BufferEvent(held.event_sequence, kind, session, active, error)
+        self._event_sequence += 1
+        self._events.append(
+            _BufferEvent(self._event_sequence, kind, session, active, error)
         )
-        del held.events[:-_MAX_EVENTS]
-        # A busy scene must not write the state file with every motion edge.
-        self._save(write=kind != _BufferEventType.MOTION)
-        self._sequence_char.set_value(held.event_sequence & 0xFFFFFFFF)
+        self._sequence_char.set_value(self._event_sequence & 0xFFFFFFFF)
 
     def _set_event_command(self, value: Any) -> str:
         """Answer the queued events, or drop the acknowledged ones."""
@@ -1451,19 +1376,16 @@ class BufferController:
         except ValueError:
             logger.warning("Ignoring a malformed Buffer Event Command write")
             raise _invalid() from None
-        held = self._provisioned
         answer: list[_BufferEvent] = []
         if command.command == _BufferEventCommandType.ACKNOWLEDGE:
             acknowledged = command.sequence_number
             if acknowledged is None:
-                acknowledged = held.event_sequence
-            kept = [e for e in held.events if e.sequence_number > acknowledged]
-            if len(kept) != len(held.events):
-                held.events = kept
-                self._save()
+                acknowledged = self._event_sequence
+            while self._events and self._events[0].sequence_number <= acknowledged:
+                self._events.popleft()
         elif command.command == _BufferEventCommandType.QUERY:
             first = command.sequence_number or 0
-            answer = [e for e in held.events if e.sequence_number >= first]
+            answer = [e for e in self._events if e.sequence_number >= first]
             if command.limit:
                 answer = answer[: command.limit]
         else:

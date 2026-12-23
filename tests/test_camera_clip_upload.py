@@ -141,7 +141,7 @@ class Rig:
     def events(self) -> list[tuple[Any, ...]]:
         return [
             (event.type, event.session, event.error)
-            for event in self.controller._provisioned.events
+            for event in self.controller._events
         ]
 
     def segments(self, session: int, key: cmaf.ContentKey) -> list[bytes]:
@@ -761,10 +761,7 @@ async def test_start_while_the_transport_stops_waits_for_its_end(
     await rig.camera.stop_recording_transport()
 
 
-@pytest.mark.parametrize("saved", [False, True])
-async def test_old_camera_leaves_the_state_of_the_new_one(
-    rig: Rig, hub: Hub, saved: bool
-) -> None:
+async def test_old_camera_leaves_the_state_of_the_new_one(rig: Rig, hub: Hub) -> None:
     """Verify a clip that ends late does not undo what a hub gave the new one.
 
     An application can replace a camera while the old one still stops.
@@ -778,22 +775,13 @@ async def test_old_camera_leaves_the_state_of_the_new_one(
     controller = new._clip_upload
     assert controller is not None
     assert new.aid is not None
+    await Hub().provision(controller)
     state = driver.accessory_state(new.aid)
-    new_hub = Hub()
-    if saved:
-        await new_hub.provision(controller)
     before = state[cb._STATE_KEY]
     gate.set()
     await stopping
-    # Without a new state the end of the clip is kept for the hub.
-    assert (state[cb._STATE_KEY] is before) is saved
     assert rig.events()[-1] == (EVENT.SESSION_STOP, 1, None)
-    if not saved:
-        # What the old camera saved does not keep the new one from it.
-        await new_hub.provision(controller)
-    assert (
-        state[cb._STATE_KEY]["certificate"] == controller._provisioned.certificate_value
-    )
+    assert state[cb._STATE_KEY] is before
     await controller.close()
 
 
