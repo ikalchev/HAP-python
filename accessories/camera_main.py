@@ -8,8 +8,8 @@ This is:
 import logging
 import signal
 
-from pyhap.accessory_driver import AccessoryDriver
 from pyhap import camera, util
+from pyhap.accessory_driver import AccessoryDriver
 
 logging.basicConfig(level=logging.INFO, format="[%(module)s] %(message)s")
 
@@ -54,10 +54,12 @@ options = {
             }
         ],
     },
-    "srtp": True,
-    
+    "srtp": [
+        camera.SRTP_CRYPTO_SUITES["AES_CM_128_HMAC_SHA1_80"],
+    ],
+
     # hard code the address if auto-detection does not work as desired: e.g. "192.168.1.226"
-    "address": util.get_local_address(), 
+    "address": util.get_local_address(),
 }
 
 
