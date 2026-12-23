@@ -1062,6 +1062,29 @@ async def test_recording_cannot_take_the_id_of_a_snapshot() -> None:
     await asyncio.wait([manager._task], timeout=1)
 
 
+@pytest.mark.asyncio
+async def test_cancelled_snapshot_whose_delegate_fails() -> None:
+    """Verify an error a delegate makes of its cancellation ends there."""
+    started = asyncio.Event()
+
+    async def snapshot(_width: int, _height: int) -> bytes:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise OSError("camera session closed") from None
+        return b""
+
+    connection, controller, _transport, manager = _snapshot_connection(snapshot)
+    _open_snapshot(connection, controller, 5, 2)
+    await started.wait()
+    (task,) = manager._snapshots.values()
+    _event(connection, controller, "close", {"streamId": 5, "reason": 0})
+    await _snapshots_done(manager)
+    # Nobody reads the task: an error in it would be logged as a crash.
+    assert task.cancelled() or task.exception() is None
+
+
 @pytest.mark.parametrize("how", ["close", "connection lost"])
 @pytest.mark.asyncio
 async def test_snapshot_is_cancelled(how: str) -> None:

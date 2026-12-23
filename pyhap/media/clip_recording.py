@@ -204,9 +204,9 @@ class ClipRecordingMediaDelegate(RecordingMediaDelegate):
 
     Arming, the prebuffer and the channel are those of
     :class:`~pyhap.media.recording_delegate.RecordingMediaDelegate`. The
-    channel has to deliver H.265 with IRAP pictures a few seconds apart:
-    every fragment starts at one, and a hub judges a recording fragment by
-    fragment. The sound is encoded to AAC as the hub selected it.
+    channel has to deliver H.265 without B-frames and with IRAP pictures a few
+    seconds apart: every fragment starts at one, and a hub judges a recording
+    fragment by fragment. The sound is encoded to AAC as the hub selected it.
 
     :param source_provider: Leases the camera channels.
     :param tier: Selects the recording channel.
@@ -218,7 +218,9 @@ class ClipRecordingMediaDelegate(RecordingMediaDelegate):
     :param retention: Seconds the fragments stay after a recording ended.
     :param first_video_timeout: Seconds a recording waits for its first
         fragment, see
-        :class:`~pyhap.media.recording_delegate.RecordingMediaDelegate`.
+        :class:`~pyhap.media.recording_delegate.RecordingMediaDelegate`. A
+        fragment ends where the next IRAP picture begins, so without a
+        prebuffer that takes up to twice the time between two of them.
     :ivar clip_buffer: The fragments of the newest recording.
     """
 

@@ -9,12 +9,13 @@ import os
 import shutil
 import sys
 import time
+from unittest.mock import Mock
 
 import pytest
 
 from pyhap import hksv_recording as hr
 from pyhap.hds_recording import fmp4_recording_packets
-from pyhap.media import mpegts, recording as recording_module, rtp
+from pyhap.media import _worker, mpegts, recording as recording_module, rtp
 from pyhap.media.hevc import AccessUnit
 from pyhap.media.recording import (
     PTS_START,
@@ -382,6 +383,8 @@ def test_passthrough_args_copy_the_video() -> None:
     for option in ("-vf", "-r", "-b:v", "-g", "-profile:v", "-force_key_frames"):
         assert option not in args
     assert "-write_prft" not in args
+    # A camera that was away for a while does not make the rest earlier.
+    assert "-dts_delta_threshold 3600" in joined
 
 
 @pytest.mark.parametrize(
@@ -396,7 +399,7 @@ def test_passthrough_args_silent(audio: bool, source_audio: bool) -> None:
     )
     joined = " ".join(args)
     assert "-f lavfi -i anullsrc=r=16000:cl=mono" in joined
-    assert "-c:v copy -tag:v hvc1 -map 1:a:0 -c:a aac" in joined
+    assert "-map 1:a:0 -c:a aac" in joined
     assert "-ar 16000" in joined
     assert args[-6] == "-shortest"
 
@@ -784,6 +787,21 @@ async def test_one_recording_at_a_time() -> None:
     finally:
         await recorder.close()
         source.close()
+
+
+async def test_worker_waits_for_a_recorder_that_ended() -> None:
+    """Verify the worker does not go before the transcoder of a closed source."""
+    server = _worker._Server(Mock(is_closing=lambda: True))
+    await server._op_open_source({"source": 1, "host": "127.0.0.1", "audio": False})
+    about = {"source": 1, "session": 2, "recording": 1}
+    await server._op_rec_open({**about, "prebuffer": 4.0, "audio": False})
+    await server._op_rec_start({**about, "command": CAT, "prebuffer": 4.0})
+    process = server._recorder(about)._process
+    assert process is not None
+    server._sources[1].close("gone")
+    assert not server._sessions
+    await server.close_all()
+    assert process.returncode is not None
 
 
 async def _stop(recorder: Recorder, _source: MediaSource) -> None:

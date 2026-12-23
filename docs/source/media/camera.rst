@@ -167,6 +167,11 @@ recordings from one channel:
         {..., "recording": {"delegate": recording, "upload": True}}, driver, "Camera"
     )
 
+The video is not transcoded, so a fragment ends where the channel's next
+keyframe begins. Without a prebuffer the first one can take two keyframe
+intervals: a camera whose interval is longer than half of
+``first_video_timeout`` needs a prebuffer. The channel must have no B-frames.
+
 With ``upload`` the camera adds the Camera Buffer Management, Camera Key
 Management and Camera Client Certificate Management services after its other
 services, and uploads each clip a hub commands: sealed under the Camera Key,

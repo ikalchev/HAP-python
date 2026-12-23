@@ -256,6 +256,10 @@ class Clip:
                 # Ends before the clip starts.
                 return
             self._first_seen = True
+        elif self._stopped and not self._before_stop(fragment, first=False):
+            # What follows the clip is no backlog of its reader.
+            self._end_input(ClipEnd.STOPPED)
+            return
         if cut:
             self._cut_with += 1
         else:
@@ -374,7 +378,11 @@ class Clip:
                     ):
                         self._pass(held, first=last is None)
                         yield held
-                    self._finish(ClipEnd.STOPPED if self._stopped else item.reason)
+                    # Short of its stop is not what the hub asked for.
+                    short = item.reason == ClipEnd.TIMEOUT
+                    self._finish(
+                        ClipEnd.STOPPED if self._stopped and not short else item.reason
+                    )
                     return
                 if held is not None:
                     self._pass(held, first=last is None)

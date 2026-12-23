@@ -70,6 +70,8 @@ class _Server:
         self._sessions: dict[int, WebRTCSender | MultiTierSender | Recorder] = {}
         self._sources: dict[int, MediaSource] = {}
         self._tasks: set[asyncio.Task[None]] = set()
+        # Recorders whose source ended, until their transcoder has too.
+        self._ending: set[asyncio.Task[None]] = set()
         self.stopping = asyncio.Event()
 
     def send(self, message: dict[str, Any], blob: bytes = b"") -> None:
@@ -247,6 +249,9 @@ class _Server:
         def closed(reason: str) -> None:
             self._sessions.pop(session_id, None)
             self.send({"event": "closed", "session": session_id, "reason": reason})
+            ending = asyncio.get_running_loop().create_task(recorder.close())
+            self._ending.add(ending)
+            ending.add_done_callback(self._ending.discard)
 
         recorder.on_closed = closed
         self._sessions[session_id] = recorder
@@ -310,7 +315,9 @@ class _Server:
     async def close_all(self) -> None:
         sessions, self._sessions = self._sessions, {}
         await asyncio.gather(
-            *(sender.close() for sender in sessions.values()), return_exceptions=True
+            *(sender.close() for sender in sessions.values()),
+            *self._ending,
+            return_exceptions=True,
         )
         sources, self._sources = self._sources, {}
         for source in sources.values():

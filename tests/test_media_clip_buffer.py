@@ -573,6 +573,15 @@ async def test_no_fragment_in_time() -> None:
     assert buffer.clips == ()
 
 
+async def test_no_fragment_in_time_for_the_stop() -> None:
+    """Verify a clip that ends short of its stop does not count as whole."""
+    buffer = filled(2, fragment_timeout=0.05)
+    clip = buffer.clip(at(0.0))
+    clip.stop(at(20.0))
+    assert await read(clip) == [1, 2]
+    assert clip.reason == "no fragment in time"
+
+
 async def test_clip_nobody_reads_is_bounded() -> None:
     """Verify an unread clip stops taking fragments at the byte limit."""
     buffer = filled(0, max_bytes=35)
@@ -584,6 +593,20 @@ async def test_clip_nobody_reads_is_bounded() -> None:
     assert clip.reason == "the reader fell behind"
     assert buffer.clips == ()
     assert await read(clip) == []
+
+
+async def test_stopped_clip_takes_nothing_of_what_follows() -> None:
+    """Verify a slow reader gets a whole clip while the recording runs on."""
+    buffer = filled(0, max_bytes=35)
+    clip = buffer.clip(at(0.0))
+    for index in range(3):
+        add(buffer, index)
+    clip.stop(at(6.0))
+    for index in range(3, 10):
+        add(buffer, index)
+    assert buffer.clips == ()
+    assert await read(clip) == [1, 2, 3]
+    assert clip.reason == "stopped"
 
 
 async def test_clip_cut_from_a_full_buffer_has_room() -> None:

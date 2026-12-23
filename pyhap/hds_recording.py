@@ -320,7 +320,11 @@ class RecordingStreamManager:
                 self._connection.send_event(_DATA_SEND, "data", event)
         except (Exception, asyncio.CancelledError) as err:
             if task.cancelling():
-                raise
+                if isinstance(err, asyncio.CancelledError):
+                    raise
+                # The delegate's own error on the way out, nobody waits for it.
+                logger.debug("Cancelled snapshot stream %s failed", stream_id)
+                return
             # Not cancelled itself, it is something the delegate waited for.
             if image and isinstance(err, ConnectionError):
                 # The controller is gone, there is nobody to tell. Without an

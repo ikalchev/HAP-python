@@ -328,6 +328,9 @@ def passthrough_ffmpeg_args(
     return [
         *_input_args(selected, ffmpeg, real_audio),
         *("-map", "0:v:0", "-c:v", "copy", "-tag:v", "hvc1"),
+        # The fragments are dated by media time: a camera that was away for more
+        # than ffmpeg's 10 s must leave that gap in it.
+        *("-dts_delta_threshold", "3600"),
         *_output_args(selected, real_audio),
     ]
 

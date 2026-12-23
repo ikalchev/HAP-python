@@ -307,7 +307,7 @@ async def test_worker_follows_changed_log_levels(
     worker: MediaWorker, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Verify a running worker process takes the parent's level when told to."""
-    logging.getLogger("pyhap.media").setLevel(logging.WARNING)
+    caplog.set_level(logging.WARNING, logger="pyhap.media")
     await worker.close()
     await worker.start()
     caplog.set_level(logging.DEBUG, logger="pyhap.media")
