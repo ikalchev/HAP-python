@@ -186,7 +186,7 @@ next lease opens a fresh source.
 Clips a camera uploads itself
 =============================
 
-A camera with the ``upload`` of the ``recording`` option sends the clips a
+A camera with ``upload`` in the ``recording`` option sends the clips a
 hub asks for to the hub's publishing point (see
 :ref:`media-clip-recording`). Four objects share the work:
 

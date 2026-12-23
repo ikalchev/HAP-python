@@ -15,7 +15,7 @@ recording::
     uploader = ClipUploader(buffer, user_agent=user_agent(...))
     buffer.delegate = ClipBufferDelegate(recording.clips, uploader.upload)
 
-The ``upload`` key of the camera's ``recording`` option does this wiring.
+``"upload": True`` in the camera's ``recording`` option does this wiring.
 
 Developer Preview: HomeKit Secure Video 17.99 is a preview, so this uploader
 is experimental and may change.

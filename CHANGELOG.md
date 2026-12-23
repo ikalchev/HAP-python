@@ -20,40 +20,40 @@ Sections
 
 ### Added
 - A camera with `multi_tier` and `webrtc` that uploads its clips
-  (`"recording": {"upload": ...}`) needs no `video` and `audio` options:
+  (`"recording": {..., "upload": True}`) needs no `video` and `audio` options:
   without them it has no RTP stream management service and produces no H.264.
   Observed with iOS and tvOS 27: such a camera is shown and recorded like
   one with the service. Without `upload` the options stay required. Choose
   before the camera is paired: leaving the service out changes instance IDs.
   The camera documentation has a full example, "A camera without H.264".
-- Camera option `"recording": {"upload": recording}`: a camera uploads the
-  HomeKit Secure Video clips a home hub commands itself (HomeKit Secure Video
-  17.99, Developer Preview). `recording` is a `ClipRecordingMediaDelegate`;
-  the camera records with it, adds the Camera Buffer Management, Camera Key
-  Management and Camera Client Certificate Management services after its
-  other services and sends each clip to the hub's publishing point with the
-  new `pyhap.media.clip_upload.ClipUploader`: multivariant playlist, opening
-  media playlist and sealed initialization segment at the clip's first
-  fragment, each sealed fragment as it arrives, the closing playlist at the
-  hub's Stop. A clip whose upload fails is dropped and reported as a failed
-  session, closed with what was sent if possible, and so is one whose upload falls behind its recording by more
-  than the clip buffer holds. A clip on its way when the camera is stopped
-  ends with the fragments already sent, one that had not started is reported
-  as failed. At most eight clips are uploaded at once. A clip holds at most
-  five minutes: the camera ends a longer one and carries on in a new clip
-  under a new session number
-  (`BufferController.continue_upload`, `BufferUpload.continues`), and a
-  hub's own cut joins that clip instead of starting another. Credentials
-  the publishing point refuses are reported to the controller
+- Camera option `"recording": {"delegate": recording, "upload": True}`: a
+  camera uploads the HomeKit Secure Video clips a home hub commands itself
+  (HomeKit Secure Video 17.99, Developer Preview). `recording` is a
+  `ClipRecordingMediaDelegate`, or any other `ClipRecordingProducer`: a
+  recorder that keeps its fragments in a `ClipBuffer`. The camera adds the
+  Camera Buffer Management, Camera Key Management and Camera Client Certificate
+  Management services after its other services and sends each clip to the hub's
+  publishing point with the new `pyhap.media.clip_upload.ClipUploader`:
+  multivariant playlist, opening media playlist and sealed initialization
+  segment at the clip's first fragment, each sealed fragment as it arrives, the
+  closing playlist at the hub's Stop. A clip whose upload fails is dropped and
+  reported as a failed session, closed with what was sent if possible, and so
+  is one whose upload falls behind its recording by more than the clip buffer
+  holds. A clip on its way when the camera is stopped ends with the fragments
+  already sent, one that had not started is reported as failed. At most eight
+  clips are uploaded at once. A clip holds at most five minutes: the camera
+  ends a longer one and carries on in a new clip under a new session number
+  (`BufferController.continue_upload`, `BufferUpload.continues`), and a hub's
+  own cut joins that clip instead of starting another. Credentials the
+  publishing point refuses are reported to the controller
   (`BufferController.credentials_refused`), which asks the hub for new ones.
-  Needs the
-  `Recording` extra, without it the camera raises `ImportError` when it is
-  built (`pyhap.media.ingest.require_http2`). With the option the camera
+  Needs the `Recording` extra, without it the camera raises `ImportError` when
+  it is built (`pyhap.media.ingest.require_http2`). With the option the camera
   does not warn that hubs drop the HDS recordings of a multi-tier camera.
   `Camera.stop()` ends the uploads and the recording listener also when a
   stream cannot be closed, and `Camera.stop_recording_transport()` ends the
-  uploads for an application that overrides `stop()`.
-  `Camera.clip_uploader` is the camera's uploader.
+  uploads for an application that overrides `stop()`. `Camera.clip_uploader` is
+  the camera's uploader.
 - Camera snapshots over the HomeKit Data Stream: a camera with `recording`
   answers `dataSend` streams of type `ipcamera.snapshot` from
   `get_snapshot`/`async_get_snapshot`, like the `/resource` request.

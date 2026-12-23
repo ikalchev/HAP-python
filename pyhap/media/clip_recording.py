@@ -33,8 +33,8 @@ and hands out each clip as an iterator over its fragments::
 
 Nothing here uploads a clip:
 :meth:`ClipUploader.upload <pyhap.media.clip_upload.ClipUploader.upload>`
-is an ``on_clip`` that does, and the ``upload`` of the camera's
-``recording`` option wires all of it.
+is an ``on_clip`` that does, and ``"upload": True`` beside the ``delegate``
+wires all of it, also for a :class:`ClipRecordingProducer` of your own.
 
 Observed with home hubs on tvOS 27: a hub takes H.265 over the data stream
 if the sample entry is ``hvc1``, and counts the time of a fragment from the
@@ -50,13 +50,14 @@ from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
 import logging
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from pyhap import hksv3, hksv_recording
 from pyhap.hds_recording import (
     _MAX_FRAGMENT_SIZE,
     ByteReader,
     RecordingPacket,
+    RecordingProducer,
     fmp4_recording_segments,
 )
 
@@ -79,6 +80,7 @@ __all__ = [
     "CLIP_RETENTION",
     "ClipBufferDelegate",
     "ClipRecordingMediaDelegate",
+    "ClipRecordingProducer",
     "DatedFragment",
     "FragmentDater",
 ]
@@ -160,6 +162,24 @@ class FragmentDater:
         start %= 1 << 64
         prft = cmaf.prft_box(start, ticks, self._video.track_id)
         return DatedFragment(start, info.duration, prft + fragment)
+
+
+class ClipRecordingProducer(RecordingProducer, Protocol):
+    """Makes the recordings of a camera that uploads its clips.
+
+    What ``upload`` of the camera's ``recording`` option needs as the
+    ``delegate``. :class:`ClipRecordingMediaDelegate` is one. Any other
+    records H.265 under the sample entry ``hvc1``, starts each fragment with
+    a ``prft`` box that states when it begins, and puts what it yields into
+    :attr:`clips` as well: :meth:`~pyhap.media.clip_buffer.ClipBuffer.begin`
+    with the initialization segment,
+    :meth:`~pyhap.media.clip_buffer.ClipBuffer.add` with each fragment and
+    :meth:`~pyhap.media.clip_buffer.ClipBuffer.end` after the last.
+    """
+
+    @property
+    def clips(self) -> ClipBuffer:
+        """The fragments of the newest recording, always the same buffer."""
 
 
 class ClipRecordingMediaDelegate(RecordingMediaDelegate):

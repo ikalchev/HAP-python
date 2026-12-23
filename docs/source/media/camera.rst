@@ -163,16 +163,20 @@ recordings from one channel:
     from pyhap.media.clip_recording import ClipRecordingMediaDelegate
 
     recording = ClipRecordingMediaDelegate(provider, tier, prebuffer_ms=4000)
-    camera = Camera({..., "recording": {"upload": recording}}, driver, "Camera")
+    camera = Camera(
+        {..., "recording": {"delegate": recording, "upload": True}}, driver, "Camera"
+    )
 
-``upload`` takes the place of ``delegate`` in the ``recording`` option. The
-camera records with the delegate, adds the Camera Buffer Management, Camera
-Key Management and Camera Client Certificate Management services after its
-other services, and uploads each clip a hub commands with a
+With ``upload`` the camera adds the Camera Buffer Management, Camera Key
+Management and Camera Client Certificate Management services after its other
+services, and uploads each clip a hub commands with a
 :class:`~pyhap.media.clip_upload.ClipUploader`: sealed under the Camera Key,
 to the publishing point the hub provisioned, while the hub still pulls the
 recording. This needs the ``Recording`` extra, without it the camera raises
-``ImportError`` when it is built. The camera has one sensor, and an
+``ImportError`` when it is built. A recorder of your own also works as the
+``delegate``, see
+:class:`~pyhap.media.clip_recording.ClipRecordingProducer`; one that does not
+keep its clips raises ``TypeError``. The camera has one sensor, and an
 override of ``handle_recording_stream`` has to yield the packets of the
 default: the clips are cut from what the default records. Only cameras with
 ``multi_tier`` were tried with home hubs.
@@ -248,8 +252,8 @@ can come after the recording has ended, so a clip holds its newest fragment
 back until the next one arrives or the stop is known. The hub's verdicts
 are noted on the fragments and change no clip.
 
-To do something else with the clips, give the recording as ``delegate``
-and build the controller yourself:
+To do something else with the clips, leave ``upload`` out and build the
+controller yourself:
 
 .. code-block:: python
 
@@ -468,7 +472,7 @@ A camera without H.264
 With the three delegates of the media core a camera needs no H.264 at all:
 live view runs over the multi-tier and WebRTC services, and the camera
 uploads its recordings itself (see :ref:`media-clip-recording`). Leave the
-``video`` and ``audio`` options out and give the recording as ``upload``:
+``video`` and ``audio`` options out and turn ``upload`` on:
 
 .. code-block:: python
 
@@ -496,7 +500,7 @@ uploads its recordings itself (see :ref:`media-clip-recording`). Leave the
             "global_operating_mode": [],
             "multi_tier": {"delegate": MultiTierMediaDelegate(provider)},
             "webrtc": {"delegate": WebRTCMediaDelegate(provider)},
-            "recording": {"upload": recording},
+            "recording": {"delegate": recording, "upload": True},
         },
         driver,
         "Camera",

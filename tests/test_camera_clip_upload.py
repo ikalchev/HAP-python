@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable
 import dataclasses
 import os
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock
 import uuid
@@ -16,6 +17,7 @@ from pyhap import camera_buffer as cb, hksv_recording
 from pyhap.accessory_driver import AccessoryDriver
 from pyhap.camera import SETUP_TYPES, Camera
 from pyhap.const import HAP_SERVER_STATUS, __version__
+from pyhap.hds_recording import RecordingPacket
 from pyhap.media import (
     ClipBufferDelegate,
     ClipRecordingMediaDelegate,
@@ -24,7 +26,10 @@ from pyhap.media import (
     cmaf,
     ingest,
 )
+from pyhap.media.clip_buffer import ClipBuffer
+from pyhap.media.clip_recording import ClipRecordingProducer
 from pyhap.media.clip_upload import TARGET_DURATION, UPLOAD_ERROR
+from pyhap.media.recording_delegate import RecordingMediaDelegate
 from pyhap.util import base64_to_bytes
 
 from .clip_media import INIT, T0, seconds
@@ -47,6 +52,7 @@ from .test_camera_multi_tier import (
     _streaming_control as multi_tier_control,
 )
 from .test_media_clip_upload import Sink, payload
+from .test_media_recording import selected
 from .test_media_recording_delegate import MEDIUM
 
 # The upload needs the Recording extra.
@@ -69,6 +75,11 @@ def recording_delegate() -> ClipRecordingMediaDelegate:
     return ClipRecordingMediaDelegate(cast(Any, provider), MEDIUM)
 
 
+def uploading() -> dict[str, Any]:
+    """The recording option of a camera that uploads its clips."""
+    return {"delegate": recording_delegate(), "upload": True}
+
+
 def options_of(recording: Any) -> dict[str, Any]:
     return {
         "video": {
@@ -85,13 +96,18 @@ class Rig:
     """A camera that uploads its clips to a fake publishing point."""
 
     def __init__(
-        self, driver: AccessoryDriver, monkeypatch: pytest.MonkeyPatch
+        self,
+        driver: AccessoryDriver,
+        monkeypatch: pytest.MonkeyPatch,
+        recording: ClipRecordingProducer | None = None,
     ) -> None:
         self.log: list[tuple[Any, ...]] = []
         self.sink = Sink(self.log)
         monkeypatch.setattr(clip_upload, "_ingest_client", self._connect)
-        self.recording = recording_delegate()
-        self.camera = Camera(options_of({"upload": self.recording}), driver, "Cam")
+        self.recording = recording or recording_delegate()
+        self.camera = Camera(
+            options_of({"delegate": self.recording, "upload": True}), driver, "Cam"
+        )
         self.camera.set_info_service("1.2.3", "Vendor", "Model", "0001")
         driver.add_accessory(self.camera)
         controller = self.camera.buffer_controller
@@ -166,9 +182,9 @@ async def test_upload_services_move_no_instance_id(
     """Verify the option changes no instance ID of another service."""
     plain = stream_camera(recording={"delegate": recording_delegate()})
     recording = recording_delegate()
-    uploading = stream_camera(recording={"upload": recording, "delegate": recording})
-    assert uploading.clip_uploader is not None
-    assert uploading.clip_uploader.sensor_id == STREAM_SENSOR.sensor_uuid
+    uploads = stream_camera(recording={"delegate": recording, "upload": True})
+    assert uploads.clip_uploader is not None
+    assert uploads.clip_uploader.sensor_id == STREAM_SENSOR.sensor_uuid
 
     def instance_ids(camera: Camera) -> list[tuple[str | None, int | None]]:
         return [
@@ -177,7 +193,7 @@ async def test_upload_services_move_no_instance_id(
             for item in (service, *service.characteristics)
         ]
 
-    before, after = instance_ids(plain), instance_ids(uploading)
+    before, after = instance_ids(plain), instance_ids(uploads)
     assert after[: len(before)] == before
     added = {name for name, _ in after[len(before) :]}
     assert added.issuperset(SERVICES)
@@ -193,26 +209,83 @@ async def test_camera_without_the_option_has_no_upload(
     assert all(camera.get_service(name) is None for name in SERVICES)
 
 
-@pytest.mark.parametrize(
-    ("upload", "error", "message"),
-    [
-        (object(), TypeError, "takes a ClipRecordingMediaDelegate"),
-        (True, TypeError, "takes a ClipRecordingMediaDelegate"),
-    ],
-)
-async def test_upload_refuses_another_object(
-    driver: AccessoryDriver, upload: Any, error: type[Exception], message: str
+@pytest.mark.parametrize("upload", [recording_delegate(), 1, "yes", {}])
+async def test_upload_is_a_switch(driver: AccessoryDriver, upload: Any) -> None:
+    """Verify a delegate given as upload is refused, not taken for a yes."""
+    options = options_of({"delegate": recording_delegate(), "upload": upload})
+    with pytest.raises(TypeError, match="True or False"):
+        Camera(options, driver, "Cam")
+
+
+@pytest.mark.parametrize("upload", [False, None])
+async def test_upload_turned_off(driver: AccessoryDriver, upload: Any) -> None:
+    recording = recording_delegate()
+    camera = Camera(
+        options_of({"delegate": recording, "upload": upload}), driver, "Cam"
+    )
+    assert camera._recording_media is recording
+    assert camera.buffer_controller is None
+    assert camera.clip_uploader is None
+
+
+async def test_upload_needs_a_delegate_that_keeps_its_clips(
+    driver: AccessoryDriver,
 ) -> None:
-    with pytest.raises(error, match=message):
-        Camera(options_of({"upload": upload}), driver, "Cam")
+    provider = cast(Any, SimpleNamespace(ffmpeg="ffmpeg"))
+    look_alike = SimpleNamespace(clips=[])
+    for recording in (
+        {},
+        {"delegate": None},
+        {"delegate": RecordingMediaDelegate(provider, MEDIUM)},
+        {"delegate": look_alike},
+    ):
+        with pytest.raises(TypeError, match="a delegate that keeps its clips"):
+            Camera(options_of({**recording, "upload": True}), driver, "Cam")
 
 
-async def test_upload_refuses_a_look_alike(driver: AccessoryDriver) -> None:
-    """Verify an object that only looks like the delegate is refused."""
-    real = recording_delegate()
-    look_alike = type("LookAlike", (), {"clips": real.clips, "record": real.record})()
-    with pytest.raises(TypeError, match="takes a ClipRecordingMediaDelegate"):
-        Camera(options_of({"upload": look_alike}), driver, "Cam")
+class OwnRecorder:
+    """A recorder of an application, none of the package's classes."""
+
+    prebuffer_ms = 4000
+
+    def __init__(self) -> None:
+        self.clips = ClipBuffer()
+
+    async def set_armed(self, armed: bool) -> None:
+        """Nothing to arm."""
+
+    async def record(
+        self, selected: hksv_recording.SelectedRecordingConfiguration, audio: bool
+    ) -> AsyncGenerator[RecordingPacket, None]:
+        self.clips.begin(INIT)
+        yield RecordingPacket(INIT)
+        for index in range(2):
+            self.clips.add(T0 + seconds(2.0 * index), 2.0, payload(index))
+            yield RecordingPacket(payload(index))
+        self.clips.end()
+        yield RecordingPacket(b"", is_last=True)
+
+    async def close(self) -> None:
+        self.clips.close()
+
+
+async def test_upload_takes_a_recorder_of_the_application(
+    driver: AccessoryDriver, monkeypatch: pytest.MonkeyPatch, hub: Hub
+) -> None:
+    """Verify the clips of any producer with a clip buffer are uploaded."""
+    recorder: ClipRecordingProducer = OwnRecorder()
+    rig = Rig(driver, monkeypatch, recorder)
+    assert rig.camera._recording_media is recorder
+    await hub.provision(rig.controller)
+    rig.camera._selected_recording_config = selected()
+    packets = [packet async for packet in rig.camera.handle_recording_stream(1)]
+    assert [packet.data for packet in packets] == [INIT, payload(0), payload(1), b""]
+    session = os.urandom(8)
+    number = await rig.command(_upload_value(session, 1, T0))
+    await rig.command(_stop_value(session, T0 + seconds(4.0)))
+    await rig.idle()
+    key = cmaf.content_key(hub.camera_key, hub.key_number)
+    assert rig.segments(number, key) == [payload(0), payload(1)]
 
 
 async def test_upload_refuses_a_second_sensor(
@@ -221,17 +294,9 @@ async def test_upload_refuses_a_second_sensor(
     second = dataclasses.replace(STREAM_SENSOR, sensor_uuid=uuid.uuid4())
     with pytest.raises(ValueError, match="a camera with one sensor"):
         stream_camera(
-            recording={"upload": recording_delegate()},
+            recording=uploading(),
             sensors=[STREAM_SENSOR, second],
         )
-
-
-async def test_upload_refuses_another_delegate(driver: AccessoryDriver) -> None:
-    options = options_of(
-        {"upload": recording_delegate(), "delegate": recording_delegate()}
-    )
-    with pytest.raises(ValueError, match="leave its delegate out"):
-        Camera(options, driver, "Cam")
 
 
 async def test_upload_needs_the_recording_extra(
@@ -242,7 +307,7 @@ async def test_upload_needs_the_recording_extra(
 
     monkeypatch.setattr(ingest, "_httpx", missing)
     with pytest.raises(ImportError, match="Recording extra"):
-        Camera(options_of({"upload": recording_delegate()}), driver, "Cam")
+        Camera(options_of(uploading()), driver, "Cam")
 
 
 @pytest.mark.parametrize("wiring", ["upload", "by hand", "none"])
@@ -254,8 +319,9 @@ async def test_multi_tier_warning_is_for_cameras_that_do_not_upload(
 ) -> None:
     """Verify the warning also knows a controller built on the camera by hand."""
     warning = "do not upload HDS recordings of a camera with multi-tier streams"
-    key = "upload" if wiring == "upload" else "delegate"
-    camera = stream_camera(recording={key: recording_delegate()})
+    camera = stream_camera(
+        recording={"delegate": recording_delegate(), "upload": wiring == "upload"}
+    )
     if wiring == "by hand":
         cb.BufferController(camera)
     bridged(stream_driver, camera)
@@ -274,7 +340,7 @@ async def test_multi_tier_warning_is_for_cameras_that_do_not_upload(
 async def test_uploading_camera_needs_no_rtp_service(
     stream_camera: Callable[..., Camera], options: dict[str, Any]
 ) -> None:
-    camera = stream_camera(recording={"upload": recording_delegate()}, **options)
+    camera = stream_camera(recording=uploading(), **options)
     assert camera.get_service("CameraRTPStreamManagement") is None
     assert camera.streaming_status is None
     assert len(camera._multi_tier) == len(camera._webrtc) == 1
@@ -287,9 +353,7 @@ async def test_recording_configuration_without_the_rtp_service(
     stream_camera: Callable[..., Camera],
 ) -> None:
     """Verify the camera still offers the H.264 configuration hubs select."""
-    camera = stream_camera(
-        recording={"upload": recording_delegate()}, video=None, audio=None
-    )
+    camera = stream_camera(recording=uploading(), video=None, audio=None)
     service = camera.get_service("CameraRecordingManagement")
     assert service is not None
     offered = service.get_characteristic("SupportedVideoRecordingConfiguration")
@@ -302,10 +366,8 @@ async def test_instance_ids_without_the_rtp_service(
     stream_camera: Callable[..., Camera],
 ) -> None:
     """Verify leaving the service out changes the instance IDs after it."""
-    with_rtp = stream_camera(recording={"upload": recording_delegate()})
-    without = stream_camera(
-        recording={"upload": recording_delegate()}, video=None, audio=None
-    )
+    with_rtp = stream_camera(recording=uploading())
+    without = stream_camera(recording=uploading(), video=None, audio=None)
 
     def instance_ids(camera: Camera) -> dict[str | None, int | None]:
         return {
@@ -334,15 +396,13 @@ async def test_video_without_audio_is_refused(
     stream_camera: Callable[..., Camera], audio: Any
 ) -> None:
     with pytest.raises(ValueError, match="video option needs the audio option"):
-        stream_camera(recording={"upload": recording_delegate()}, audio=audio)
+        stream_camera(recording=uploading(), audio=audio)
 
 
 async def test_multi_tier_streams_without_the_rtp_service(
     stream_camera: Callable[..., Camera], multi_tier_delegate: AsyncMock
 ) -> None:
-    camera = stream_camera(
-        recording={"upload": recording_delegate()}, video=None, audio=None
-    )
+    camera = stream_camera(recording=uploading(), video=None, audio=None)
     answer = await setup_multi_tier(camera)
     assert answer[SETUP_TYPES["STATUS"]] == b"\x00"
     assert await multi_tier_control(camera) == 0
@@ -632,7 +692,7 @@ async def test_old_camera_leaves_the_state_of_the_new_one(
     await hub.provision(rig.controller)
     stopping, gate = await _stop_with_a_clip(rig)
     driver = rig.camera.driver
-    new = Camera(options_of({"upload": recording_delegate()}), driver, "Cam")
+    new = Camera(options_of(uploading()), driver, "Cam")
     new.aid = rig.camera.aid
     driver.accessory = new
     controller = new.buffer_controller

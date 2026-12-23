@@ -130,6 +130,9 @@ Clip recording
    :members:
    :special-members: __init__
 
+.. autoclass:: pyhap.media.clip_recording.ClipRecordingProducer
+   :members:
+
 .. autoclass:: pyhap.media.clip_recording.ClipBufferDelegate
    :members:
 

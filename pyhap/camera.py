@@ -673,18 +673,19 @@ class Camera(Accessory):
               delegate, override :meth:`handle_recording_stream`. Observed
               with iOS and tvOS 27: hubs do not upload the HDS recordings of
               a camera that also has ``multi_tier``, they never appear in the
-              Home app. For such a camera give ``upload`` instead of
-              ``delegate``, a
+              Home app. Such a camera uploads the clips a hub commands
+              itself: set ``upload`` to ``True`` and give a ``delegate``
+              that keeps the fragments it records, a
+              :class:`pyhap.media.clip_recording.ClipRecordingProducer` such
+              as
               :class:`pyhap.media.clip_recording.ClipRecordingMediaDelegate`
               (Developer Preview of HomeKit Secure Video 17.99,
-              experimental): it makes the recordings, and the camera uploads
-              the clips a hub commands itself, see
-              :mod:`pyhap.media.clip_upload`. This adds the Camera Buffer
-              Management, Camera Key Management and Camera Client
-              Certificate Management services after every other service and
-              needs the ``Recording`` extra, without it the camera raises
-              ``ImportError``. Anything but such a delegate raises
-              ``TypeError``, another ``delegate`` beside it ``ValueError``.
+              experimental), see :mod:`pyhap.media.clip_upload`. This adds
+              the Camera Buffer Management, Camera Key Management and Camera
+              Client Certificate Management services after every other
+              service and needs the ``Recording`` extra, without it the
+              camera raises ``ImportError``. An ``upload`` that is no bool,
+              or one without such a delegate, raises ``TypeError``.
               A camera with ``multi_tier`` that uploads its clips needs no
               ``video`` and ``audio``: without them it has no RTP stream
               management service and produces no H.264, so controllers that
@@ -784,15 +785,11 @@ class Camera(Accessory):
         recording_media = (
             recording.get("delegate") if isinstance(recording, dict) else None
         )
-        clip_upload = recording.get("upload") if isinstance(recording, dict) else None
-        if clip_upload is not None:
-            if recording_media is not None and recording_media is not clip_upload:
-                raise ValueError(
-                    "The upload of the recording option makes the recordings, "
-                    "leave its delegate out"
-                )
-            self._check_clip_upload(clip_upload, options)
-            recording_media = clip_upload
+        uploads = recording.get("upload") if isinstance(recording, dict) else None
+        if uploads is not None and not isinstance(uploads, bool):
+            raise TypeError("The upload of the recording option is True or False")
+        if uploads:
+            self._check_clip_upload(recording_media, options)
         self._recording_media: hds_recording.RecordingProducer | None = recording_media
         # Set with the upload of the recording option.
         self._clip_uploader: ClipUploader | None = None
@@ -830,7 +827,7 @@ class Camera(Accessory):
         self._buffer: BufferController | None = None
         self._stream_status_scheduled = False
         if options.get("multi_tier") is not None or options.get("webrtc") is not None:
-            self._setup_stream_controllers(options, uploads=clip_upload is not None)
+            self._setup_stream_controllers(options, uploads=bool(uploads))
         if options.get("video"):
             self._setup_stream_management(options)
         # Classic HomeKit Secure Video recording (HDS + fragmented MP4).
@@ -846,30 +843,29 @@ class Camera(Accessory):
         if options.get("global_operating_mode") is not None:
             self._setup_global_operating_mode(options["global_operating_mode"])
         # After every other service, for the same reason.
-        if clip_upload is not None:
-            self._setup_clip_upload(clip_upload)
+        if uploads:
+            self._setup_clip_upload(recording_media)
         self._restore_hksv3_state()
 
     def _check_clip_upload(self, recording: Any, options: dict[str, Any]) -> None:
         """Refuse an upload of the ``recording`` option that cannot work.
 
-        :raises TypeError: It is not a
-            :class:`~pyhap.media.clip_recording.ClipRecordingMediaDelegate`.
+        :raises TypeError: ``recording``, the delegate of the option, is no
+            :class:`~pyhap.media.clip_recording.ClipRecordingProducer`.
         :raises ValueError: The camera cannot upload what it records.
         :raises ImportError: The ``Recording`` extra is not installed.
         """
         # The media package is optional, the option brings it in.
         from pyhap.media import ingest  # noqa: PLC0415
-        from pyhap.media.clip_recording import (  # noqa: PLC0415
-            ClipRecordingMediaDelegate,
-        )
+        from pyhap.media.clip_buffer import ClipBuffer  # noqa: PLC0415
 
-        if not isinstance(recording, ClipRecordingMediaDelegate):
+        if not isinstance(getattr(recording, "clips", None), ClipBuffer):
             raise TypeError(
-                "The upload of the recording option takes a ClipRecordingMediaDelegate"
+                "The upload of the recording option needs a delegate that keeps "
+                "its clips, such as ClipRecordingMediaDelegate"
             )
         if len(options.get("sensors") or ()) > 1:
-            # A clip names its sensor, and the delegate records one channel.
+            # A clip names its sensor, and the clips come from one channel.
             raise ValueError(
                 "The upload of the recording option takes a camera with one sensor"
             )
@@ -878,7 +874,7 @@ class Camera(Accessory):
     def _setup_clip_upload(self, recording: Any) -> None:
         """Add the clip upload services and wire the upload of the clips.
 
-        ``recording`` is the upload of the ``recording`` option. A
+        ``recording`` is the delegate of the ``recording`` option. A
         :class:`~pyhap.camera_buffer.BufferController` takes what the hub
         provisions, a
         :class:`~pyhap.media.clip_recording.ClipBufferDelegate` cuts the
@@ -1481,10 +1477,10 @@ class Camera(Accessory):
 
         Override to yield :class:`pyhap.hds_recording.RecordingPacket` objects,
         the first being the MP4 initialization segment. The default records
-        with the ``delegate`` or the ``upload`` of the ``recording`` option,
-        without one it yields nothing (no recording). A camera with
-        ``upload`` cuts its clips from what the default records: an override
-        has to yield the default's packets, or the clips stay empty.
+        with the ``delegate`` of the ``recording`` option, without one it
+        yields nothing (no recording). A camera with ``upload`` cuts its
+        clips from what the default records: an override has to yield the
+        default's packets, or the clips stay empty.
         """
         delegate = self._recording_media
         selected = self._selected_recording_config
