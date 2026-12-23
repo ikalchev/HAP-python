@@ -82,9 +82,11 @@ class Controller:
         self.log.append(("started", upload.number))
 
     def session_stopped(self, upload: BufferUpload) -> None:
+        upload.ended = True
         self.log.append(("stopped", upload.number))
 
     def session_failed(self, upload: BufferUpload) -> None:
+        upload.ended = upload.failed = True
         self.log.append(("failed", upload.number))
 
     def credentials_refused(self, credentials: UploadCredentials) -> None:
@@ -937,7 +939,7 @@ async def test_close_reports_a_refused_closing_playlist(
     sink.refused[PLAYLIST] = PutResult(503, 4)
     await bench.uploader.close()
     assert bench.events() == [("started", 7), ("failed", 7)]
-    assert "Clip 7 could not be closed on shutdown" in caplog.text
+    assert "Clip 7 stays without a closing playlist" in caplog.text
     assert "answered 503" in caplog.text
     assert sink.closed == 1
 
@@ -953,7 +955,7 @@ async def test_close_does_not_wait_for_a_stuck_closing_playlist(
     sink.gates[PLAYLIST] = asyncio.Event()
     await asyncio.wait_for(bench.uploader.close(), 2)
     assert bench.events() == [("started", 7), ("failed", 7)]
-    assert "Clip 7 could not be closed on shutdown: TimeoutError" in caplog.text
+    assert "Clip 7 stays without a closing playlist: TimeoutError" in caplog.text
     assert sink.closed == 1
 
 

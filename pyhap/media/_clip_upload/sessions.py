@@ -57,7 +57,8 @@ class BufferUpload:
     stop: int | None = None
     # A Stop can come without a time.
     stopped: bool = False
-    # Its upload is over. After a failed one a Start begins another clip.
+    # Its upload is over, as the uploader told the controller. After a failed
+    # one a Start begins another clip.
     ended: bool = field(default=False, repr=False)
     failed: bool = field(default=False, repr=False)
 

@@ -114,8 +114,6 @@ class _Session:
     start: int
     target: int
     durations: list[float] = field(default_factory=list)
-    started: bool = False
-    done: bool = False
 
     @property
     def folder(self) -> str:
@@ -136,8 +134,6 @@ class _Run:
     upload: BufferUpload
     clip: Clip
     session: _Session | None = None
-    # Whether the controller knows how the session of ``upload`` ended.
-    settled: bool = False
     # Why the uploader cancelled the task, kept from when it did.
     cancelled: str | None = None
 
@@ -270,10 +266,9 @@ class ClipUploader:
         if runs:
             await asyncio.gather(*runs, return_exceptions=True)
         for run in runs.values():
-            if run.cancelled == _CLOSING and not run.settled:
-                # The hub has the number of a session that never started, or
-                # of a clip whose task never ran.
-                run.settled = True
+            if run.cancelled == _CLOSING:
+                # Its session never started or could not be closed. The hub
+                # has the number also of a clip whose task never ran.
                 self._report_failed(run.upload)
 
     def _done(self, task: asyncio.Task[None]) -> None:
@@ -292,24 +287,27 @@ class ClipUploader:
             key = cmaf.content_key(credentials.camera_key, credentials.key_number)
             async with contextlib.aclosing(aiter(clip)) as fragments:
                 await self._sessions(run, clip, fragments, sink, key)
-            if not run.settled:
+            if not run.upload.ended:
                 # Nothing to send: the hub named fragments that are gone.
                 logger.info(
                     "Clip %d has no fragment: %s", run.upload.number, clip.reason
                 )
-                run.settled = True
                 self._report_failed(run.upload)
         except asyncio.CancelledError:
-            if run.cancelled == _CLOSING and sink is not None:
-                await self._end_early(sink, run)
+            if (
+                run.cancelled == _CLOSING
+                and sink is not None
+                and await self._close_early(sink, run)
+            ):
+                self.controller.session_stopped(run.upload)
             raise
         except Exception as err:  # noqa: BLE001
             self._log_failure(run, err)
             refused = isinstance(err, _UploadFailed) and err.status == _UNAUTHORIZED
             # A closing playlist under refused credentials is refused as well.
             if sink is not None and not refused:
-                await self._close_failed(sink, run)
-            self._failed(run)
+                await self._close_early(sink, run)
+            self._report_failed(run.upload)
             if refused:
                 self.controller.credentials_refused(credentials)
         finally:
@@ -336,7 +334,6 @@ class ClipUploader:
                     # The hub stopped the clip here in the meantime.
                     return
                 run.upload = self.controller.continue_upload(run.upload, fragment.start)
-                run.settled = False
                 logger.info(
                     "Clip %d carries on as clip %d", session.number, run.upload.number
                 )
@@ -412,7 +409,6 @@ class ClipUploader:
             cmaf.seal(key, cmaf.cmaf_header(init_segment)),
             cmaf.INIT_CONTENT_TYPE,
         )
-        session.started = True
         self.controller.session_started(run.upload)
 
     async def _finish(self, sink: _ClipSink, run: _Run) -> None:
@@ -420,9 +416,7 @@ class ClipUploader:
         session = run.session
         assert session is not None  # noqa: S101
         await self._put_closing_playlist(sink, session)
-        session.done = True
         run.session = None
-        run.settled = True
         self.controller.session_stopped(run.upload)
         logger.info(
             "Clip %d uploaded: %d fragments, %.1f s",
@@ -443,41 +437,25 @@ class ClipUploader:
             cmaf.PLAYLIST_CONTENT_TYPE,
         )
 
-    async def _close_failed(self, sink: _ClipSink, run: _Run) -> None:
-        """Close the failed session with the fragments the publishing point holds."""
+    async def _close_early(self, sink: _ClipSink, run: _Run) -> bool:
+        """Close the run's session with the fragments the publishing point holds.
+
+        :return: Whether that worked. A session without a fragment stays open.
+        """
         session = run.session
         if session is None or not session.durations:
-            return
+            return False
         try:
             async with asyncio.timeout(_CLOSE_TIMEOUT):
                 await self._put_closing_playlist(sink, session)
         except Exception as err:  # noqa: BLE001
-            logger.debug(
+            logger.warning(
                 "Clip %d stays without a closing playlist: %s",
                 session.number,
-                type(err).__name__,
+                err if isinstance(err, _UploadFailed) else type(err).__name__,
             )
-
-    async def _end_early(self, sink: _ClipSink, run: _Run) -> None:
-        """End the run's session with the fragments sent, as the uploader closes."""
-        session = run.session
-        if session is None or not session.started or session.done:
-            return
-        if session.durations:
-            try:
-                async with asyncio.timeout(_CLOSE_TIMEOUT):
-                    await self._finish(sink, run)
-            except Exception as err:  # noqa: BLE001
-                logger.warning(
-                    "Clip %d could not be closed on shutdown: %s",
-                    session.number,
-                    err if isinstance(err, _UploadFailed) else type(err).__name__,
-                )
-            else:
-                return
-        session.done = True
-        run.settled = True
-        self._report_failed(run.upload)
+            return False
+        return True
 
     async def _put(
         self,
@@ -504,15 +482,10 @@ class ClipUploader:
             exc_info=not isinstance(err, _UploadFailed),
         )
 
-    def _failed(self, run: _Run) -> None:
-        """Report the session of a dropped clip as failed."""
-        if run.session is not None:
-            run.session.done = True
-        if not run.settled:
-            self._report_failed(run.upload)
-        run.settled = True
-
     def _report_failed(self, upload: BufferUpload) -> None:
+        """Tell the controller, unless the session of ``upload`` is over."""
+        if upload.ended:
+            return
         try:
             self.controller.session_failed(upload)
         except Exception:
