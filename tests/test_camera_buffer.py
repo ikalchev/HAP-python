@@ -1062,7 +1062,7 @@ async def test_publishing_point_is_for_admins_only(
     await check(controller)
     restored = _restart(tmp_path, controller.camera.driver)
     await check(restored)
-    restored.close()
+    restored._close()
     assert "Get accessories response" in caplog.text
     assert secret not in caplog.text
 
@@ -1138,8 +1138,8 @@ async def test_needs_update_is_raised_in_time(
         patch.object(cb, "_RENEWAL_WINDOW", dt.timedelta(days=9)),
         patch.object(Characteristic, "notify", autospec=True) as notify,
     ):
-        controller.check_certificate()
-        controller.check_certificate()
+        controller._check_status()
+        controller._check_status()
         assert [call.args[0] for call in notify.call_args_list] == [
             controller._status_char
         ]
@@ -1218,7 +1218,7 @@ async def test_stop_ends_the_renewal_check(
     assert timer is not None
     await controller.camera.stop()
     assert timer.cancelled()
-    controller.check_certificate()
+    controller._check_status()
     assert controller._renewal_timer is None
 
 
@@ -1233,10 +1233,10 @@ async def test_restart_checks_the_certificate_again(
     driver.add_accessory(camera)
     await hub.provision(controller)
     await camera.stop_recording_transport()
-    assert controller.closed
+    assert controller._closed
     assert controller._renewal_timer is None
     await camera.start_recording_transport()
-    assert not controller.closed
+    assert not controller._closed
     assert controller._renewal_timer is not None
     await camera.stop()
 
@@ -1559,9 +1559,9 @@ async def test_stop_at_the_cut_waits_for_the_start(
     elif end == "ended":
         controller.session_stopped(follow.number)
     elif end == "reset":
-        controller.reset()
+        controller._reset()
     else:
-        controller.close()
+        controller._close()
     await asyncio.wait([waiting])
     assert waiting.cancelled() is (end in ("reset", "closed"))
     await _wait_until(lambda: not controller._waiting)
@@ -1640,7 +1640,7 @@ async def test_ended_clip_is_not_joined(
     elif end == "failed":
         controller.session_failed(follow.number, 1)
     else:
-        controller.reset()
+        controller._reset()
         await hub.provision(controller)
     number = await _command(controller, _upload_value(os.urandom(8), 1, CUT))
     assert number == 3
@@ -1943,7 +1943,7 @@ async def test_start_that_fails_after_a_reset_leaves_the_new_clip(
     value = _upload_value(os.urandom(8), 1)
     late = asyncio.ensure_future(_write(controller, char, value))
     await old.running.wait()
-    controller.reset()
+    controller._reset()
     # The next home uses the same Session ID while the old hook still runs.
     await hub.provision(controller)
     new = GatedStart(delegate)
@@ -1991,12 +1991,12 @@ async def _events(controller: cb.BufferController, value: bytes) -> list[bytes]:
 async def test_event_queue(controller: cb.BufferController) -> None:
     types = cb._BufferEventType
     with patch.object(Characteristic, "notify", autospec=True) as notify:
-        controller.motion_changed(True)
-        controller.motion_changed(True)
+        controller._motion_changed(True)
+        controller._motion_changed(True)
         controller.session_started(4)
         controller.session_failed(4, 16)
         controller.session_stopped(4)
-        controller.motion_changed(False)
+        controller._motion_changed(False)
         assert [call.args[0] for call in notify.call_args_list] == (
             [controller._sequence_char] * 5
         )
@@ -2079,7 +2079,7 @@ async def test_motion_from_another_thread_is_queued_in_the_loop(
     with patch.object(controller, "_push_event", side_effect=note):
         await asyncio.to_thread(camera.set_motion_detected, True)
         await _wait_until(lambda: len(threads) == 1)
-        await asyncio.to_thread(controller.motion_changed, False)
+        await asyncio.to_thread(controller._motion_changed, False)
         await _wait_until(lambda: len(threads) == 2)
     assert threads == [threading.current_thread()] * 2
     assert [event.active for event in controller._provisioned.events] == [True, False]
@@ -2097,7 +2097,7 @@ async def test_motion_after_the_loop_closed_is_dropped(
         patch.object(controller.camera.driver, "loop", closed),
         patch.object(closed, "is_running", return_value=True),
     ):
-        await asyncio.to_thread(controller.motion_changed, True)
+        await asyncio.to_thread(controller._motion_changed, True)
     assert "the loop is closed" in caplog.text
     assert not controller._provisioned.events
 
@@ -2143,7 +2143,7 @@ async def test_no_event_without_a_pairing(
         controller.session_started(2)
         controller.session_stopped(2)
         camera.set_motion_detected(True)
-        controller.motion_changed(False)
+        controller._motion_changed(False)
         assert controller._sequence_char not in [
             call.args[0] for call in notify.call_args_list
         ]
@@ -2156,7 +2156,7 @@ async def test_no_event_without_a_pairing(
     # The next home starts with an empty queue.
     await Hub().provision(controller)
     assert await _events(controller, _event_command(1)) == []
-    controller.motion_changed(True)
+    controller._motion_changed(True)
     assert controller.event_sequence_number == 1
 
 
@@ -2173,7 +2173,7 @@ async def test_state_survives_a_restart(
     tmp_path: pathlib.Path, controller: cb.BufferController, hub: Hub
 ) -> None:
     await hub.provision(controller)
-    controller.motion_changed(True)
+    controller._motion_changed(True)
     assert controller.next_session_number() == 1
     before = controller.credentials
     assert before is not None
@@ -2206,7 +2206,7 @@ async def test_state_survives_a_restart(
         assert getattr(restored, name).value == getattr(controller, name).value, name
     assert restored._provisioned.events == controller._provisioned.events
     assert restored._key_char.value == ""
-    restored.close()
+    restored._close()
 
 
 async def test_session_numbers_are_reserved_ahead(
@@ -2252,7 +2252,7 @@ async def test_camera_that_stops_without_saving_skips_numbers(
     mark = restored.camera.driver.accessory_state(1)[cb._STATE_KEY]["next_session"]
     number = restored.next_session_number()
     assert max(used) < number < mark
-    restored.close()
+    restored._close()
 
 
 async def test_state_is_restored_for_a_camera_built_with_its_aid(
@@ -2322,7 +2322,7 @@ async def test_damaged_state_is_asked_for_again(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     await hub.provision(controller)
-    controller.motion_changed(True)
+    controller._motion_changed(True)
     before = int(time.time())
     driver = controller.camera.driver
     driver.accessory_state(1)[cb._STATE_KEY].update(damage)
@@ -2347,7 +2347,7 @@ async def test_damaged_state_is_asked_for_again(
         # The numbers used are lost with it, the time is ahead of them.
         assert "Ignoring the stored session number of aid 1" in caplog.text
         assert before <= restored.next_session_number() <= time.time()
-    restored.close()
+    restored._close()
 
 
 @pytest.mark.usefixtures("time_numbers")
@@ -2363,14 +2363,14 @@ async def test_restored_backup_skips_the_numbers_used_since(
     with patch("pyhap.camera_buffer.time.time", return_value=clock):
         first = _restart(tmp_path, driver)
         used = [first.next_session_number() for _ in range(100)]
-        first.close()
+        first._close()
     assert used[0] == clock
     pathlib.Path(driver.persist_file).write_bytes(backup)
     # A clip takes longer than a second.
     with patch("pyhap.camera_buffer.time.time", return_value=clock + 200):
         restored = _build(_driver(tmp_path))[1]
         assert restored.next_session_number() > used[-1]
-    restored.close()
+    restored._close()
 
 
 @pytest.mark.parametrize("clock", [0, 5])
@@ -2384,7 +2384,7 @@ async def test_wrong_clock_keeps_the_stored_number(
     with patch("pyhap.camera_buffer.time.time", return_value=clock):
         restored = _restart(tmp_path, controller.camera.driver)
     assert restored.next_session_number() > used[-1]
-    restored.close()
+    restored._close()
 
 
 async def test_events_after_a_damaged_sequence_number(
@@ -2395,9 +2395,9 @@ async def test_events_after_a_damaged_sequence_number(
     driver = controller.camera.driver
     driver.accessory_state(1)[cb._STATE_KEY]["event_sequence"] = 1 << 64
     restored = _restart(tmp_path, driver)
-    restored.motion_changed(True)
+    restored._motion_changed(True)
     assert len(await _events(restored, _event_command(1))) == 1
-    restored.close()
+    restored._close()
 
 
 async def test_start_after_a_failed_clip_begins_another(
@@ -2473,7 +2473,7 @@ async def test_damaged_stored_events_are_dropped(
     assert restored.credentials is not None
     restored.session_started(8)
     assert restored.event_sequence_number == 10
-    restored.close()
+    restored._close()
 
 
 async def test_certificate_of_a_lost_key_is_dropped(
@@ -2520,7 +2520,7 @@ async def test_last_unpair_forgets_everything(
     clients = [uuid.uuid4(), ADMIN]
     _pair(driver, clients[0])
     await hub.provision(controller)
-    controller.motion_changed(True)
+    controller._motion_changed(True)
     await _write(controller, controller._upload_char, _upload_value(b"session", 1))
 
     driver.unpair(clients[0])
@@ -2587,7 +2587,7 @@ async def test_session_numbers_begin_at_the_current_time(
     """Verify a camera that was unpaired or lost its state uses no number again."""
     clock = 1_800_000_000
     with patch("pyhap.camera_buffer.time.time", return_value=clock):
-        controller.reset()
+        controller._reset()
         await hub.provision(controller)
         used = [controller.next_session_number() for _ in range(3)]
         assert used == [clock, clock + 1, clock + 2]
@@ -2597,7 +2597,7 @@ async def test_session_numbers_begin_at_the_current_time(
     with patch("pyhap.camera_buffer.time.time", return_value=clock + 60):
         lost = _build(_driver(tmp_path))[1]
         assert lost.next_session_number() == clock + 60
-    lost.close()
+    lost._close()
 
 
 # --- Secrets -----------------------------------------------------------------
@@ -2645,10 +2645,10 @@ async def test_secrets_stay_out_of_logs_and_messages(
         (controller._upload_char, _upload_value(b"session", 1)),
     ):
         assert (await _write(controller, char, value))[0] != 0
-    controller.motion_changed(True)
+    controller._motion_changed(True)
     await _drain()
     restored = _restart(tmp_path, controller.camera.driver)
-    restored.close()
+    restored._close()
     shown = "\n".join(
         [
             caplog.text,
@@ -2687,7 +2687,7 @@ async def test_camera_before_its_driver_loaded_the_state(
     assert not restored.needs_update
     assert restored.credentials is not None
     assert restored.next_session_number() >= stored > 2
-    restored.close()
+    restored._close()
 
 
 @pytest.mark.parametrize("bridged", [False, True])
@@ -2724,7 +2724,7 @@ async def test_nothing_is_saved_before_the_driver_loaded_the_state(
         restored = cb.BufferController(camera)
     camera.set_motion_detected(True)
     restored.session_failed(1, 16)
-    restored.reset()
+    restored._reset()
     with pytest.raises(HapStatusError) as refused:
         await client_write(
             restored._csr_char, to_base64_str(item(1, bytes(32))), CLIENT
@@ -2740,7 +2740,7 @@ async def test_nothing_is_saved_before_the_driver_loaded_the_state(
     assert driver.state.paired
     assert restored.credentials is not None
     assert not restored.needs_update
-    restored.close()
+    restored._close()
 
 
 def _bridged(
@@ -2771,12 +2771,12 @@ async def test_camera_added_to_a_bridge_that_is_on_its_driver(
     before = controller.credentials
     assert before is not None
     assert [controller.next_session_number() for _ in range(5)] == [1, 2, 3, 4, 5]
-    controller.motion_changed(True)
+    controller._motion_changed(True)
     driver.persist()
     aid = camera.aid
     assert aid == 2
     stored = dict(driver.accessory_state(aid)[cb._STATE_KEY])
-    controller.close()
+    controller._close()
 
     driver = _driver(tmp_path)
     camera, restored = _bridged(driver, camera_first=False)
@@ -2800,7 +2800,7 @@ async def test_camera_added_to_a_bridge_that_is_on_its_driver(
     for name in ("client_key", "certificate", "camera_key", "publishing_point"):
         assert kept[name] == stored[name], name
     assert [event[0] for event in kept["events"]] == [1, 2]
-    restored.close()
+    restored._close()
 
 
 @pytest.mark.parametrize("first", ["property", "write", "event", "number"])
@@ -2813,7 +2813,7 @@ async def test_late_bridged_camera_loads_before_anything_else(
     assert controller.next_session_number() == 1
     driver.persist()
     stored = dict(driver.accessory_state(2)[cb._STATE_KEY])
-    controller.close()
+    controller._close()
 
     driver = _driver(tmp_path)
     camera, restored = _bridged(driver, camera_first=False)
@@ -2832,7 +2832,7 @@ async def test_late_bridged_camera_loads_before_anything_else(
     kept = driver.accessory_state(2)[cb._STATE_KEY]
     assert kept["client_key"] == stored["client_key"]
     assert kept["next_session"] >= stored["next_session"]
-    restored.close()
+    restored._close()
 
 
 def test_event_of_an_unknown_type_has_no_body() -> None:

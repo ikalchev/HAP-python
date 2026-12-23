@@ -785,7 +785,7 @@ async def test_start_while_the_transport_stops_waits_for_its_end(
     await stopping
     await starting
     assert rig.camera.recording_transport_port is not None
-    assert not rig.controller.closed
+    assert not rig.controller._closed
     assert rig.camera._recording_media_running
     await rig.camera.stop_recording_transport()
 
@@ -823,7 +823,7 @@ async def test_old_camera_leaves_the_state_of_the_new_one(
     assert (
         state[cb._STATE_KEY]["certificate"] == controller._provisioned.certificate_value
     )
-    controller.close()
+    controller._close()
 
 
 async def test_stop_that_is_cancelled_closes_everything(rig: Rig, hub: Hub) -> None:
@@ -835,7 +835,7 @@ async def test_stop_that_is_cancelled_closes_everything(rig: Rig, hub: Hub) -> N
         await stopping
     assert rig.camera.recording_transport_port is None
     assert not rig.camera._recording_media_running
-    assert rig.controller.closed
+    assert rig.controller._closed
     assert rig.controller._renewal_timer is None
     # The clip still ends as far as the publishing point takes it.
     gate.set()
@@ -852,7 +852,7 @@ async def test_stop_while_the_transport_starts_leaves_the_upload_closed(
     await asyncio.sleep(0)
     await rig.camera.stop_recording_transport()
     await starting
-    assert rig.controller.closed
+    assert rig.controller._closed
     assert rig.controller._renewal_timer is None
     assert rig.camera.recording_transport_port is None
 

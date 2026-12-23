@@ -907,7 +907,7 @@ class Camera(Accessory):
         """
         if self._buffer is not None:
             # First: it can have that new one while the uploads still end.
-            self._buffer.close()
+            self._buffer._close()
         try:
             if self._clip_uploader is not None:
                 await self._clip_uploader.close()
@@ -917,9 +917,9 @@ class Camera(Accessory):
 
     def _open_clip_upload(self) -> None:
         """Take clips again after :meth:`_close_clip_upload`."""
-        if self._buffer is None or not self._buffer.closed:
+        if self._buffer is None or not self._buffer._closed:
             return
-        self._buffer.open()
+        self._buffer._open()
         if self._clip_uploader is not None:
             self._setup_clip_upload(self._recording_media)
 
@@ -1795,7 +1795,7 @@ class Camera(Accessory):
         self._restore_recording_state()
         self._restore_hksv3_state()
         if self._buffer is not None:
-            self._buffer.restore()
+            self._buffer._restore()
 
     def _restore_recording_state(self) -> None:
         # Private so construction does not run a subclass override early.
@@ -1881,7 +1881,7 @@ class Camera(Accessory):
             # The next home must not get the footage of this one.
             self._clip_delegate.clip_buffer.close()
         if self._buffer is not None:
-            self._buffer.reset()
+            self._buffer._reset()
         for handler, value in handlers:
             handler(value)
         self._update_stream_status()
@@ -1919,7 +1919,7 @@ class Camera(Accessory):
         if self._motion_detected_char is not None:
             self._motion_detected_char.set_value(detected)
         if self._buffer is not None:
-            self._buffer.motion_changed(detected)
+            self._buffer._motion_changed(detected)
 
     def _recording_open_gate(
         self, manager: hds_recording.RecordingStreamManager

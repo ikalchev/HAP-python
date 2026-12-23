@@ -768,13 +768,9 @@ class BufferController:
         self._renewal_timer: asyncio.TimerHandle | None = None
         self._closed = False
 
-        buffer = self.buffer_service = camera.add_preload_service(
-            "CameraBufferManagement"
-        )
-        keys = self.key_service = camera.add_preload_service("CameraKeyManagement")
-        certificates = self.certificate_service = camera.add_preload_service(
-            "CameraClientCertificateManagement"
-        )
+        buffer = camera.add_preload_service("CameraBufferManagement")
+        keys = camera.add_preload_service("CameraKeyManagement")
+        certificates = camera.add_preload_service("CameraClientCertificateManagement")
         self._upload_char = buffer.get_characteristic("BufferUploadCommand")
         self._activity_char = buffer.get_characteristic("BufferActivityCommand")
         self._event_char = buffer.get_characteristic("BufferEventCommand")
@@ -822,7 +818,7 @@ class BufferController:
         ):
             char.override_properties({PROP_ADMIN_ONLY_ACCESS: [ADMIN_ONLY_WRITE]})
         camera._buffer = self
-        self.restore()
+        self._restore()
 
     # --- State ---------------------------------------------------------------
 
@@ -877,7 +873,7 @@ class BufferController:
         self._sync()
         return self._provisioned.event_sequence
 
-    def restore(self) -> None:
+    def _restore(self) -> None:
         """Load what the stored state holds, without notifying.
 
         The camera calls this when its driver loaded the state file.
@@ -914,7 +910,7 @@ class BufferController:
             self._adopt(aid)
         return aid
 
-    def reset(self) -> None:
+    def _reset(self) -> None:
         """Forget everything the hub provisioned, without notifying.
 
         The camera calls this when its last pairing is removed.
@@ -941,17 +937,12 @@ class BufferController:
         for task in self._waiting:
             task.cancel()
 
-    @property
-    def closed(self) -> bool:
-        """Whether :meth:`close` was called, and :meth:`open` not since."""
-        return self._closed
-
-    def open(self) -> None:
+    def _open(self) -> None:
         """Check the certificate again. The camera calls this when it restarts."""
         self._closed = False
-        self.check_certificate()
+        self._check_status()
 
-    def close(self) -> None:
+    def _close(self) -> None:
         """Stop checking the certificate. The camera calls this when it stops.
 
         What still changes is saved until another camera with the same aid
@@ -963,7 +954,7 @@ class BufferController:
             self._renewal_timer.cancel()
             self._renewal_timer = None
 
-    def check_certificate(self) -> None:
+    def _check_status(self) -> None:
         """Raise or clear Needs Update, telling the hub if it changed.
 
         Runs by itself when the certificate enters its last seven days.
@@ -996,7 +987,7 @@ class BufferController:
                 "The publishing point refused the camera's credentials, "
                 "asking the hub for new ones"
             )
-            self.check_certificate()
+            self._check_status()
 
     def next_session_number(self) -> int:
         """Take the next session number.
@@ -1270,7 +1261,7 @@ class BufferController:
         # In steps: the loop's clock stands still while the host sleeps.
         delay = min(max(due.total_seconds(), 0.0) + 1.0, _RENEWAL_CHECK_INTERVAL)
         self._renewal_timer = self.camera.driver.loop.call_later(
-            delay, self.check_certificate
+            delay, self._check_status
         )
 
     # --- Writes --------------------------------------------------------------
@@ -1308,7 +1299,7 @@ class BufferController:
                 held.certificate = held.not_valid_after = None
                 held.certificate_value = ""
                 self._save()
-            self.check_certificate()
+            self._check_status()
             return
         if held.certificate is not None and value == held.certificate_value:
             # A hub writes what the camera holds again and again.
@@ -1326,7 +1317,7 @@ class BufferController:
         held.not_valid_after = not_valid_after
         held.refused = False
         self._save()
-        self.check_certificate()
+        self._check_status()
 
     async def _set_camera_key(self, value: Any) -> None:
         """Keep the Camera Key. An empty value clears it."""
@@ -1349,7 +1340,7 @@ class BufferController:
                 return
             held.camera_key = key
             self._save()
-        self.check_certificate()
+        self._check_status()
 
     async def _set_publishing_point(self, value: Any) -> None:
         """Keep the publishing point. An empty value clears it."""
@@ -1362,7 +1353,7 @@ class BufferController:
                 held.publishing_point = None
                 held.publishing_point_value = ""
                 self._save()
-            self.check_certificate()
+            self._check_status()
             return
         if held.publishing_point is not None and value == held.publishing_point_value:
             return
@@ -1378,7 +1369,7 @@ class BufferController:
         held.publishing_point_value = value
         held.refused = False
         self._save()
-        self.check_certificate()
+        self._check_status()
 
     async def _set_activity(self, value: Any) -> None:
         """Hand the hub's verdict to the delegate."""
@@ -1545,7 +1536,7 @@ class BufferController:
 
     # --- Events --------------------------------------------------------------
 
-    def motion_changed(self, active: bool) -> None:
+    def _motion_changed(self, active: bool) -> None:
         """Queue a motion event if the motion state changed.
 
         The camera calls this with what Motion Detected reads. A motion
@@ -1565,7 +1556,7 @@ class BufferController:
             in_loop = not loop.is_running()
         if not in_loop:
             try:
-                loop.call_soon_threadsafe(self.motion_changed, active)
+                loop.call_soon_threadsafe(self._motion_changed, active)
             except RuntimeError:
                 logger.debug("Dropping a motion event, the loop is closed")
             return
