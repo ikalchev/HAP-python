@@ -200,8 +200,8 @@ async def test_packets_carry_prft_and_fill_the_buffer() -> None:
         (True, False),
         (False, True),
     ]
-    assert packets[0].data == INIT == delegate.clips.init
-    held = delegate.clips.fragments
+    assert packets[0].data == INIT == delegate.clip_buffer.init
+    held = delegate.clip_buffer.fragments
     assert [item.data for item in held] == [p.data for p in packets[1:4]]
     assert [item.start for item in held] == [T0 + seconds(index) for index in range(3)]
     for packet in packets[1:4]:
@@ -209,7 +209,7 @@ async def test_packets_carry_prft_and_fill_the_buffer() -> None:
         assert kinds == [b"prft", b"moof"]
         assert packet.data.endswith(b"mdat")
     # The recording has ended; its fragments stay for late commands.
-    assert not delegate.clips.recording
+    assert not delegate.clip_buffer.recording
     await delegate.close()
 
 
@@ -225,7 +225,7 @@ async def test_packets_after_the_end_of_the_ntp_era() -> None:
         (True, False),
         (False, True),
     ]
-    assert [cmaf.unix_time(item.start) for item in delegate.clips.fragments] == [
+    assert [cmaf.unix_time(item.start) for item in delegate.clip_buffer.fragments] == [
         origin,
         origin + 1.0,
     ]
@@ -252,7 +252,7 @@ async def test_packets_drop_a_fragment_that_cannot_be_dated(
         packets = [p async for p in delegate._packets(reader, lambda: ORIGIN)]
     assert "cannot be dated" in caplog.text
     assert len(packets) == 4
-    assert [item.index for item in delegate.clips.fragments] == [1, 2]
+    assert [item.index for item in delegate.clip_buffer.fragments] == [1, 2]
     await delegate.close()
 
 
@@ -260,13 +260,13 @@ async def test_no_packets_without_an_init_segment() -> None:
     """Verify an output that ends early begins no recording in the buffer."""
     delegate = delegate_of()
     assert [p async for p in delegate._packets(reader_of(), lambda: None)] == []
-    assert delegate.clips.init is None
+    assert delegate.clip_buffer.init is None
     with pytest.raises(CmafError):
         async for _packet in delegate._packets(
             reader_of(INIT[:28] + b"\x00\x00\x00\x08moov"), lambda: None
         ):
             pass
-    assert delegate.clips.init is None
+    assert delegate.clip_buffer.init is None
 
 
 async def test_fragments_expire_after_the_retention(
@@ -278,18 +278,18 @@ async def test_fragments_expire_after_the_retention(
     origin: Callable[[], float | None] = lambda: ORIGIN  # noqa: E731
     assert len([p async for p in delegate._packets(reader_of(INIT), origin)]) == 2
     assert [timer.delay for timer in timers] == [30.0]
-    assert delegate.clips.init == INIT
+    assert delegate.clip_buffer.init == INIT
     # The next recording begins and ends before the first is due to expire.
     second = reader_of(INIT, fragment(0))
     assert len([p async for p in delegate._packets(second, origin)]) == 3
-    assert not delegate.clips.recording
+    assert not delegate.clip_buffer.recording
     assert [timer.delay for timer in timers] == [30.0, 30.0]
     # The time of the first recording is up: the second one stays.
     timers[0].fire()
-    assert len(delegate.clips.fragments) == 1
+    assert len(delegate.clip_buffer.fragments) == 1
     # Its own time drops it.
     assert timers[1].fire()
-    assert (delegate.clips.init, delegate.clips.fragments) == (None, ())
+    assert (delegate.clip_buffer.init, delegate.clip_buffer.fragments) == (None, ())
 
 
 async def test_running_recording_does_not_expire(
@@ -304,11 +304,11 @@ async def test_running_recording_does_not_expire(
     await anext(stream)
     await anext(stream)
     assert timers == []
-    delegate.clips.expire()
-    assert len(delegate.clips.fragments) == 1
+    delegate.clip_buffer.expire()
+    assert len(delegate.clip_buffer.fragments) == 1
     await stream.aclose()
     assert [timer.delay for timer in timers] == [clip_recording._CLIP_RETENTION]
-    assert len(delegate.clips.fragments) == 1
+    assert len(delegate.clip_buffer.fragments) == 1
     # Closing the delegate leaves no timer behind.
     await delegate.close()
     assert timers[0].cancelled
@@ -317,8 +317,8 @@ async def test_running_recording_does_not_expire(
 async def test_close_ends_the_clips() -> None:
     """Verify closing the delegate ends its clips and drops the fragments."""
     buffer = ClipBuffer()
-    delegate = delegate_of(clips=buffer)
-    assert delegate.clips is buffer
+    delegate = delegate_of(clip_buffer=buffer)
+    assert delegate.clip_buffer is buffer
     live = asyncio.StreamReader()
     live.feed_data(INIT + fragment(0))
     stream = delegate._packets(live, lambda: ORIGIN)
@@ -346,11 +346,11 @@ async def test_buffer_closed_by_the_application_leaves_the_recording(
     stream = delegate._packets(live, lambda: ORIGIN)
     await anext(stream)
     await anext(stream)
-    delegate.clips.close()
+    delegate.clip_buffer.close()
     live.feed_data(fragment(TIMESCALE))
     live.feed_eof()
     assert [p.is_last async for p in stream] == [False, True]
-    assert delegate.clips.fragments == ()
+    assert delegate.clip_buffer.fragments == ()
     # Nothing is held, so nothing has to expire.
     assert timers == []
     await delegate.close()
@@ -369,22 +369,22 @@ async def test_recording_that_is_still_read_leaves_the_next_alone() -> None:
     second = delegate._packets(new, lambda: ORIGIN + 100.0)
     await anext(second)
     await anext(second)
-    held = delegate.clips.fragments
+    held = delegate.clip_buffer.fragments
     assert [item.start for item in held] == [T0 + seconds(100.0)]
     # The hub still gets the rest of the old recording, the buffer does not.
     old.feed_data(fragment(TIMESCALE))
     late = await anext(first)
     assert cmaf.parse_fragment(late.data, INFO).ntp == T0 + seconds(1.0)
-    assert delegate.clips.fragments == held
+    assert delegate.clip_buffer.fragments == held
     # Its end is not the end of the recording that runs.
     await first.aclose()
-    assert delegate.clips.recording
+    assert delegate.clip_buffer.recording
     assert delegate._expiry is None
     new.feed_data(fragment(TIMESCALE))
     await anext(second)
-    assert len(delegate.clips.fragments) == 2
+    assert len(delegate.clip_buffer.fragments) == 2
     await second.aclose()
-    assert not delegate.clips.recording
+    assert not delegate.clip_buffer.recording
     await delegate.close()
 
 
@@ -466,7 +466,7 @@ async def test_fragment_larger_than_a_transcoded_recording_holds() -> None:
         0,
     ]
     assert packets[-1].is_last
-    assert len(delegate.clips.fragments) == 3
+    assert len(delegate.clip_buffer.fragments) == 3
     await delegate.close()
     # A transcoded recording is paced by its encoder and keeps its limit.
     classic = RecordingMediaDelegate(cast(Any, BurstProvider(output)), MEDIUM)
@@ -517,11 +517,11 @@ async def test_recording_without_a_fragment_in_time_ends_its_clip() -> None:
     assert delegate.first_video_timeout == 0.2
     stream = delegate.record(selected(), audio=False)
     assert (await anext(stream)).data == INIT
-    assert delegate.clips.recording
+    assert delegate.clip_buffer.recording
     with pytest.raises(RecordingError, match=r"No video to record within 0\.2 s"):
         await anext(stream)
     assert not delegate.recording
-    assert not delegate.clips.recording
+    assert not delegate.clip_buffer.recording
     assert delegate._expiry is not None
     await delegate.close()
 
@@ -590,7 +590,7 @@ async def test_recording_is_dated_from_its_buffer(
         if len(packets) == 3:
             break
     assert delegate.recording
-    assert delegate.clips.recording
+    assert delegate.clip_buffer.recording
     init, first, second = packets
     assert init.data == INIT
     info = cmaf.parse_fragment(first.data, INFO)
@@ -603,14 +603,14 @@ async def test_recording_is_dated_from_its_buffer(
         # The first picture was buffered: it arrived before the hub asked.
         assert wall_clock(origin) < asked
     assert cmaf.parse_fragment(second.data, INFO).ntp == info.ntp + NTP_SECOND
-    assert [item.data for item in delegate.clips.fragments[:2]] == [
+    assert [item.data for item in delegate.clip_buffer.fragments[:2]] == [
         first.data,
         second.data,
     ]
     await stream.aclose()
     assert not delegate.recording
-    assert not delegate.clips.recording
-    assert delegate.clips.fragments
+    assert not delegate.clip_buffer.recording
+    assert delegate.clip_buffer.fragments
     # The next recording is told its origin anew.
     again = delegate.record(selected(), audio=True)
     await anext(again)
@@ -619,7 +619,7 @@ async def test_recording_is_dated_from_its_buffer(
     assert len(fake_passthrough) == 2
     assert fake_passthrough[1] is not None
     await delegate.close()
-    assert delegate.clips.init is None
+    assert delegate.clip_buffer.init is None
 
 
 async def test_recording_without_buffer_is_dated_live(
@@ -653,13 +653,13 @@ async def test_disarm_ends_the_recording_in_the_buffer(
     stream = delegate.record(selected(), audio=True)
     await anext(stream)
     await anext(stream)
-    clip = delegate.clips.clip(None)
+    clip = delegate.clip_buffer.clip(None)
     await delegate.disarm()
     with pytest.raises(RecordingError, match="released"):
         async for _packet in stream:
             pass
-    assert not delegate.clips.recording
-    delegate.clips.stop_grace = 0.0
+    assert not delegate.clip_buffer.recording
+    delegate.clip_buffer.stop_grace = 0.0
     assert await fragments_of(clip)
     assert clip.reason == "the recording ended"
     await delegate.close()
@@ -688,7 +688,7 @@ async def test_commands_cut_a_clip() -> None:
     assert [item[0] for item in handed] == [started]
     clip = handed[0][1]
     assert clip.init == INIT
-    assert delegate.running == (clip,)
+    assert delegate.clips == (clip,)
     reading = asyncio.ensure_future(fragments_of(clip))
     buffer.add(T0 + seconds(4.0), 2.0, b"\x02")
     buffer.end()
@@ -697,7 +697,7 @@ async def test_commands_cut_a_clip() -> None:
     await commands.handle_upload_stop(started)
     assert await reading == [b"\x01", b"\x02"]
     assert clip.reason == "stopped"
-    assert delegate.running == ()
+    assert delegate.clips == ()
     # A stop for a clip that ended changes nothing.
     await commands.handle_upload_stop(started)
 
@@ -753,7 +753,7 @@ async def test_clips_run_side_by_side() -> None:
     first, second = upload(b"a" * 8), upload(b"b" * 8, 8, T0 + seconds(2.0))
     await delegate.handle_upload_start(first)
     await delegate.handle_upload_start(second)
-    assert set(delegate.running) == set(handed.values())
+    assert set(delegate.clips) == set(handed.values())
     first.stop = T0 + seconds(2.0)
     await delegate.handle_upload_stop(first)
     assert handed[b"a" * 8].stopped
@@ -761,7 +761,7 @@ async def test_clips_run_side_by_side() -> None:
     assert await fragments_of(handed[b"a" * 8]) == [b"\x00"]
     delegate.close()
     assert handed[b"b" * 8].reason == "closed"
-    assert delegate.running == ()
+    assert delegate.clips == ()
 
 
 async def test_refused_clip_is_closed() -> None:
@@ -777,7 +777,7 @@ async def test_refused_clip_is_closed() -> None:
     with pytest.raises(RuntimeError, match="no uploader"):
         await delegate.handle_upload_start(upload())
     assert handed[0].reason == "closed"
-    assert delegate.running == ()
+    assert delegate.clips == ()
     assert buffer.clips == ()
 
 
@@ -789,13 +789,13 @@ async def test_clip_nobody_takes_does_not_stay(
     buffer = recording_of(3)
     delegate = ClipBufferDelegate(buffer, lambda _upload, _clip: None)
     await delegate.handle_upload_start(upload())
-    (clip,) = delegate.running
+    (clip,) = delegate.clips
     buffer.end()
     buffer.expire()
-    assert delegate.running == (clip,)
+    assert delegate.clips == (clip,)
     assert timers[0].fire()
     assert clip.reason == "the reader fell behind"
-    assert delegate.running == ()
+    assert delegate.clips == ()
 
 
 async def test_clip_without_a_recording_is_handed_out_empty() -> None:
@@ -806,7 +806,7 @@ async def test_clip_without_a_recording_is_handed_out_empty() -> None:
     )
     await delegate.handle_upload_start(upload())
     assert handed[0].reason == "no recording"
-    assert delegate.running == ()
+    assert delegate.clips == ()
 
 
 async def test_late_start_for_the_recording_before_is_handed_out_empty() -> None:
@@ -821,7 +821,7 @@ async def test_late_start_for_the_recording_before_is_handed_out_empty() -> None
     buffer.add(T0 + seconds(13.0), 2.0, b"next")
     assert handed[0].reason == "its recording is gone"
     assert await fragments_of(handed[0]) == []
-    assert delegate.running == ()
+    assert delegate.clips == ()
 
 
 async def test_verdicts_reach_the_fragments(caplog: pytest.LogCaptureFixture) -> None:
@@ -829,7 +829,7 @@ async def test_verdicts_reach_the_fragments(caplog: pytest.LogCaptureFixture) ->
     buffer = recording_of(2)
     delegate = ClipBufferDelegate(buffer, lambda *_clip: None)
     await delegate.handle_upload_start(upload())
-    (clip,) = delegate.running
+    (clip,) = delegate.clips
     with caplog.at_level(logging.DEBUG, logger=clip_recording.__name__):
         await delegate.handle_activity(
             BufferActivity(T0, 2000, BufferActivityType.SHOULD_RECORD)
@@ -978,7 +978,7 @@ async def test_real_passthrough_makes_dated_hevc_fragments() -> None:
         assert read[0].wall_clock is not None
         assert 2.0 < started - read[0].wall_clock < 4.5
         assert packets[3][0] < 2.0
-        assert [item.data for item in delegate.clips.fragments] == fragments
+        assert [item.data for item in delegate.clip_buffer.fragments] == fragments
     finally:
         await delegate.close()
         await pool.close()

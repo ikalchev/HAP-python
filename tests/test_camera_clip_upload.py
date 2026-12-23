@@ -118,7 +118,7 @@ class Rig:
         uploader = self.camera.clip_uploader
         assert uploader is not None
         self.uploader = uploader
-        self.clips = self.recording.clips
+        self.clip_buffer = self.recording.clip_buffer
 
     def _connect(
         self, credentials: cb.UploadCredentials, agent: str, timeout: float
@@ -128,10 +128,10 @@ class Rig:
 
     def record(self, *indexes: int) -> None:
         """Add 2 s fragments to the recording."""
-        if self.clips.init is None:
-            self.clips.begin(INIT)
+        if self.clip_buffer.init is None:
+            self.clip_buffer.begin(INIT)
         for index in indexes:
-            self.clips.add(T0 + seconds(2.0 * index), 2.0, payload(index))
+            self.clip_buffer.add(T0 + seconds(2.0 * index), 2.0, payload(index))
 
     async def command(self, value: bytes) -> int:
         status, answer = await _write(
@@ -171,7 +171,7 @@ def test_upload_builds_the_controller_and_the_uploader(rig: Rig) -> None:
     assert camera._recording_media is rig.recording
     delegate = controller.delegate
     assert isinstance(delegate, ClipBufferDelegate)
-    assert delegate.clips is rig.recording.clips
+    assert delegate.clip_buffer is rig.recording.clip_buffer
     assert isinstance(rig.uploader, ClipUploader)
     assert delegate.on_clip == rig.uploader.upload
     assert rig.uploader.controller is controller
@@ -236,7 +236,7 @@ async def test_upload_needs_a_delegate_that_keeps_its_clips(
     driver: AccessoryDriver,
 ) -> None:
     provider = cast(Any, SimpleNamespace(ffmpeg="ffmpeg"))
-    look_alike = SimpleNamespace(clips=[])
+    look_alike = SimpleNamespace(clip_buffer=[])
     for recording in (
         {},
         {"delegate": None},
@@ -253,7 +253,7 @@ class OwnRecorder:
     prebuffer_ms = 4000
 
     def __init__(self) -> None:
-        self.clips = ClipBuffer(stop_grace=0.05)
+        self.clip_buffer = ClipBuffer(stop_grace=0.05)
         # The fragments of each recording, None ends it.
         self.feeds: list[asyncio.Queue[int | None]] = []
         # What a recording waits for as it cleans up.
@@ -272,20 +272,20 @@ class OwnRecorder:
         recording = object()
         try:
             self._newest = recording
-            self.clips.begin(INIT)
+            self.clip_buffer.begin(INIT)
             yield RecordingPacket(INIT)
             while (index := await feed.get()) is not None:
-                if self._newest is recording and self.clips.recording:
-                    self.clips.add(T0 + seconds(2.0 * index), 2.0, payload(index))
+                if self._newest is recording and self.clip_buffer.recording:
+                    self.clip_buffer.add(T0 + seconds(2.0 * index), 2.0, payload(index))
                 yield RecordingPacket(payload(index))
             yield RecordingPacket(b"", is_last=True)
         finally:
             if self._newest is recording:
-                self.clips.end()
+                self.clip_buffer.end()
             await self.cleaned_up.wait()
 
     async def close(self) -> None:
-        self.clips.close()
+        self.clip_buffer.close()
 
 
 class OwnRig(Rig):
@@ -354,12 +354,14 @@ async def test_own_recorder_overlapping_recordings(own_rig: OwnRig, hub: Hub) ->
     first = await own_rig.pull(0)
     recorder.cleaned_up.clear()
     closing = asyncio.ensure_future(first.aclose())
-    await wait_until(lambda: not recorder.clips.recording)
+    await wait_until(lambda: not recorder.clip_buffer.recording)
     second = await own_rig.pull(5)
     recorder.cleaned_up.set()
     await closing
-    assert recorder.clips.recording
-    assert [fragment.data for fragment in recorder.clips.fragments] == [payload(5)]
+    assert recorder.clip_buffer.recording
+    assert [fragment.data for fragment in recorder.clip_buffer.fragments] == [
+        payload(5)
+    ]
     await second.aclose()
 
 
@@ -372,16 +374,16 @@ async def test_next_home_gets_no_footage_of_the_last(
     packets = await own_rig.pull(0, 1)
     if not running:
         await packets.aclose()
-    assert own_rig.clips.fragments
+    assert own_rig.clip_buffer.fragments
     for client in list(driver.state.paired_clients):
         driver.unpair(client)
-    assert own_rig.clips.fragments == ()
+    assert own_rig.clip_buffer.fragments == ()
     if running:
         # The hub reads on for a moment.
         own_rig.recorder.feeds[-1].put_nowait(2)
         assert (await anext(packets)).data == payload(2)
         await packets.aclose()
-    assert own_rig.clips.fragments == ()
+    assert own_rig.clip_buffer.fragments == ()
     _admin(driver)
     new = Hub()
     await new.provision(own_rig.controller)
@@ -578,7 +580,7 @@ async def test_camera_cut_is_joined_by_the_hubs_cut(rig: Rig, hub: Hub) -> None:
     assert await rig.command(_stop_value(old, cut)) == 1
     assert await rig.command(_upload_value(new, 1, cut)) == 2
     delegate = cast(ClipBufferDelegate, rig.controller.delegate)
-    assert len(delegate.running) == 1
+    assert len(delegate.clips) == 1
     rig.record(5)
     assert await rig.command(_stop_value(new, T0 + seconds(12.0))) == 2
     await rig.idle()
@@ -586,7 +588,7 @@ async def test_camera_cut_is_joined_by_the_hubs_cut(rig: Rig, hub: Hub) -> None:
     assert rig.segments(1, key) == [payload(0), payload(1), payload(2)]
     assert rig.segments(2, key) == [payload(3), payload(4), payload(5)]
     assert rig.controller._provisioned.next_session == 3
-    assert delegate.running == ()
+    assert delegate.clips == ()
 
 
 async def test_hub_cut_before_the_camera_notices(rig: Rig, hub: Hub) -> None:
@@ -704,7 +706,7 @@ async def test_stop_ends_the_uploads(rig: Rig, hub: Hub, stop: str) -> None:
     assert await rig.command(_upload_value(os.urandom(8), 1, T0)) == 1
     await wait_until(lambda: len(rig.sink.objects) == 4)
     delegate = cast(ClipBufferDelegate, rig.controller.delegate)
-    (clip,) = delegate.running
+    (clip,) = delegate.clips
     await getattr(rig.camera, stop)()
     assert rig.uploader.running == 0
     assert clip.ended
@@ -721,7 +723,7 @@ async def test_stop_ends_the_uploads(rig: Rig, hub: Hub, stop: str) -> None:
     assert rig.sink.body("session_1/video/index.m3u8") == (
         cmaf.media_playlist("video", key, _TARGET_DURATION, [2.0]).encode()
     )
-    assert rig.clips.init is None
+    assert rig.clip_buffer.init is None
 
 
 async def test_camera_uploads_again_after_a_restart(rig: Rig, hub: Hub) -> None:
@@ -865,7 +867,7 @@ async def test_stop_ends_the_uploads_after_a_failure(
     assert await rig.command(_upload_value(os.urandom(8), 1, T0)) == 1
     await wait_until(lambda: len(rig.sink.objects) == 4)
     delegate = cast(ClipBufferDelegate, rig.controller.delegate)
-    (clip,) = delegate.running
+    (clip,) = delegate.clips
 
     async def fail(session_info: dict[str, Any]) -> None:
         raise OSError("close")
@@ -889,7 +891,7 @@ async def test_unpairing_drops_the_uploads(rig: Rig, hub: Hub, by: str) -> None:
     assert await rig.command(_upload_value(os.urandom(8), 1, T0)) == 1
     await wait_until(lambda: len(rig.sink.objects) == 4)
     delegate = cast(ClipBufferDelegate, rig.controller.delegate)
-    (clip,) = delegate.running
+    (clip,) = delegate.clips
     # The hub's pairing is the only one: removing it unpairs the camera.
     (client,) = rig.camera.driver.state.paired_clients
     if by == "driver":

@@ -241,7 +241,7 @@ It differs from the H.264 recording above:
   the past. A hub counts the same way, from the time of the first fragment
   (observed with tvOS 27), so its commands name the fragments exactly.
 * The fragments also go into a :class:`~pyhap.media.clip_buffer.ClipBuffer`,
-  :attr:`~pyhap.media.clip_recording.ClipRecordingMediaDelegate.clips`, and
+  :attr:`~pyhap.media.clip_recording.ClipRecordingMediaDelegate.clip_buffer`, and
   stay there for a minute after the recording ended.
 
 :class:`~pyhap.media.clip_recording.ClipBufferDelegate` takes the hub's
@@ -268,12 +268,13 @@ controller yourself:
         # start a task: clip.init, then "async for fragment in clip"
         ...
 
-    buffer = BufferController(camera, ClipBufferDelegate(recording.clips, on_clip))
+    delegate = ClipBufferDelegate(recording.clip_buffer, on_clip)
+    controller = BufferController(camera, delegate)
 
 The camera does not know these clips. Once the last pairing is gone, in
 :meth:`~pyhap.accessory.Accessory.reset_accessory_state`, close the
-``ClipBufferDelegate`` and ``recording.clips``, so that the next home gets no
-footage of the last one. Such a camera keeps its ``video`` and ``audio``
+``ClipBufferDelegate`` and ``recording.clip_buffer``, so that the next home
+gets no footage of the last one. Such a camera keeps its ``video`` and ``audio``
 options: only the ``upload`` option lets a camera leave them out.
 
 .. _HAP-NodeJS write-up of the protocol: https://github.com/homebridge/HAP-NodeJS/blob/latest/guides/HKSV3Protocol.md

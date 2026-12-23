@@ -29,7 +29,8 @@ and hands out each clip as an iterator over its fragments::
     def on_clip(upload: BufferUpload, clip: Clip) -> None:
         ...  # start a task that reads the clip
 
-    buffer = BufferController(camera, ClipBufferDelegate(recording.clips, on_clip))
+    delegate = ClipBufferDelegate(recording.clip_buffer, on_clip)
+    controller = BufferController(camera, delegate)
 
 Nothing here uploads a clip. ``"upload": True`` beside the ``delegate`` does,
 with a :class:`~pyhap.media.clip_upload.ClipUploader` as the ``on_clip``, and
@@ -165,22 +166,22 @@ class ClipRecordingProducer(RecordingProducer, Protocol):
 
     What the camera's ``recording`` option needs as the ``delegate`` for
     ``upload``. :class:`ClipRecordingMediaDelegate` is one. One of your own
-    puts what it yields into :attr:`clips` too::
+    puts what it yields into :attr:`clip_buffer` too::
 
         async def record(self, selected, audio):
             recording = object()
             try:
                 self._newest = recording
-                self.clips.begin(init)
+                self.clip_buffer.begin(init)
                 yield RecordingPacket(init)
                 async for start, duration, fragment in ...:
-                    if self._newest is recording and self.clips.recording:
-                        self.clips.add(start, duration, fragment)
+                    if self._newest is recording and self.clip_buffer.recording:
+                        self.clip_buffer.add(start, duration, fragment)
                     yield RecordingPacket(fragment)
                 yield RecordingPacket(b"", is_last=True)
             finally:
                 if self._newest is recording:
-                    self.clips.end()
+                    self.clip_buffer.end()
                 ...  # clean up
 
     * A hub ends most recordings by closing the generator. So a fragment is
@@ -205,7 +206,7 @@ class ClipRecordingProducer(RecordingProducer, Protocol):
     """
 
     @property
-    def clips(self) -> ClipBuffer:
+    def clip_buffer(self) -> ClipBuffer:
         """The fragments of the newest recording. Always the same buffer."""
 
 
@@ -223,13 +224,13 @@ class ClipRecordingMediaDelegate(RecordingMediaDelegate):
     :param prebuffer_ms: Milliseconds of media a recording starts before the
         hub asked, 0 to pull the channel for a recording only.
     :param ffmpeg: The ffmpeg binary, by default the provider's.
-    :param clips: The buffer to keep the fragments in, by default a new
+    :param clip_buffer: The buffer to keep the fragments in, by default a new
         :class:`~pyhap.media.clip_buffer.ClipBuffer`.
     :param retention: Seconds the fragments stay after a recording ended.
     :param first_video_timeout: Seconds a recording waits for its first
         fragment, see
         :class:`~pyhap.media.recording_delegate.RecordingMediaDelegate`.
-    :ivar clips: The fragments of the newest recording.
+    :ivar clip_buffer: The fragments of the newest recording.
     """
 
     def __init__(
@@ -239,7 +240,7 @@ class ClipRecordingMediaDelegate(RecordingMediaDelegate):
         *,
         prebuffer_ms: int = DEFAULT_PREBUFFER_MS,
         ffmpeg: str | None = None,
-        clips: ClipBuffer | None = None,
+        clip_buffer: ClipBuffer | None = None,
         retention: float = _CLIP_RETENTION,
         first_video_timeout: float = DEFAULT_FIRST_VIDEO_TIMEOUT,
     ) -> None:
@@ -254,7 +255,7 @@ class ClipRecordingMediaDelegate(RecordingMediaDelegate):
             ffmpeg=ffmpeg,
             first_video_timeout=first_video_timeout,
         )
-        self.clips = clips if clips is not None else ClipBuffer()
+        self.clip_buffer = clip_buffer if clip_buffer is not None else ClipBuffer()
         self.retention = retention
         self._expiry: asyncio.TimerHandle | None = None
         # Stands for the recording whose fragments the buffer takes.
@@ -265,7 +266,7 @@ class ClipRecordingMediaDelegate(RecordingMediaDelegate):
         await super().close()
         self._cancel_expiry()
         self._current = None
-        self.clips.close()
+        self.clip_buffer.close()
 
     def _command(
         self,
@@ -297,7 +298,7 @@ class ClipRecordingMediaDelegate(RecordingMediaDelegate):
                     dater = _FragmentDater(cmaf.parse_init(segment), origin)
                     self._cancel_expiry()
                     self._current = recording
-                    self.clips.begin(segment)
+                    self.clip_buffer.begin(segment)
                     yield RecordingPacket(segment)
                     continue
                 try:
@@ -305,18 +306,20 @@ class ClipRecordingMediaDelegate(RecordingMediaDelegate):
                 except cmaf.CmafError as err:
                     logger.warning("Dropping a fragment that cannot be dated: %s", err)
                     continue
-                if self._current is recording and self.clips.recording:
-                    self.clips.add(fragment.start, fragment.duration, fragment.data)
+                if self._current is recording and self.clip_buffer.recording:
+                    self.clip_buffer.add(
+                        fragment.start, fragment.duration, fragment.data
+                    )
                 yield RecordingPacket(fragment.data)
             if dater is not None:
                 yield RecordingPacket(b"", is_last=True)
         finally:
             if self._current is recording:
                 self._current = None
-                if self.clips.recording:
-                    self.clips.end()
+                if self.clip_buffer.recording:
+                    self.clip_buffer.end()
                     self._expiry = asyncio.get_running_loop().call_later(
-                        self.retention, self.clips.expire
+                        self.retention, self.clip_buffer.expire
                     )
 
     def _cancel_expiry(self) -> None:
@@ -340,27 +343,27 @@ class ClipBufferDelegate:
     closed. A clip nobody reads is dropped, see
     :class:`~pyhap.media.clip_buffer.Clip`.
 
-    :param clips: The fragments of the camera's recordings, e.g.
-        :attr:`ClipRecordingMediaDelegate.clips`.
+    :param clip_buffer: The fragments of the camera's recordings, e.g.
+        :attr:`ClipRecordingMediaDelegate.clip_buffer`.
     :param on_clip: Called in the event loop for each clip.
     """
 
     def __init__(
-        self, clips: ClipBuffer, on_clip: Callable[[BufferUpload, Clip], None]
+        self, clip_buffer: ClipBuffer, on_clip: Callable[[BufferUpload, Clip], None]
     ) -> None:
-        self.clips = clips
+        self.clip_buffer = clip_buffer
         self.on_clip = on_clip
         self._running: dict[bytes, Clip] = {}
 
     @property
-    def running(self) -> tuple[Clip, ...]:
+    def clips(self) -> tuple[Clip, ...]:
         """The clips handed out that have not ended."""
         self._prune()
         return tuple(self._running.values())
 
     async def handle_activity(self, activity: BufferActivity) -> None:
         """Note the hub's verdict on the fragment it is about."""
-        fragment = self.clips.judge(activity.start, int(activity.activity))
+        fragment = self.clip_buffer.judge(activity.start, int(activity.activity))
         if fragment is None:
             logger.debug("Verdict on a fragment that is not held")
             return
@@ -373,7 +376,7 @@ class ClipBufferDelegate:
     async def handle_upload_start(self, upload: BufferUpload) -> None:
         """Cut the clip and hand it to ``on_clip``."""
         self._prune()
-        clip = self.clips.clip(upload.start)
+        clip = self.clip_buffer.clip(upload.start)
         if upload.stopped:
             # Started and stopped in one command.
             clip.stop(upload.stop)

@@ -860,7 +860,7 @@ class Camera(Accessory):
         from pyhap.media import _ingest  # noqa: PLC0415
         from pyhap.media.clip_buffer import ClipBuffer  # noqa: PLC0415
 
-        if not isinstance(getattr(recording, "clips", None), ClipBuffer):
+        if not isinstance(getattr(recording, "clip_buffer", None), ClipBuffer):
             raise TypeError(
                 "The upload of the recording option needs a delegate that keeps "
                 "its clips, such as ClipRecordingMediaDelegate"
@@ -894,7 +894,7 @@ class Camera(Accessory):
             user_agent=self._clip_upload_user_agent,
             sensor_id=self._sensors[0].sensor_uuid if self._sensors else None,
         )
-        delegate = ClipBufferDelegate(recording.clips, uploader.upload)
+        delegate = ClipBufferDelegate(recording.clip_buffer, uploader.upload)
         controller.delegate = delegate
         self._clip_uploader = uploader
         self._clip_delegate = delegate
@@ -1879,7 +1879,7 @@ class Camera(Accessory):
         if self._clip_delegate is not None:
             self._clip_delegate.close()
             # The next home must not get the footage of this one.
-            self._clip_delegate.clips.close()
+            self._clip_delegate.clip_buffer.close()
         if self._buffer is not None:
             self._buffer.reset()
         for handler, value in handlers:
