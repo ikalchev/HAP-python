@@ -33,7 +33,7 @@ from pyhap.media._clip_upload.ingest import (
     PutResult,
     user_agent,
 )
-from pyhap.media._clip_upload.uploader import _TARGET_DURATION, ClipUploader
+from pyhap.media._clip_upload.uploader import ClipUploader
 from pyhap.media.clip_buffer import ClipBuffer
 from tests.clip_media import INIT, T0, unseal
 from tests.media_peer import wait_until
@@ -43,6 +43,7 @@ from .bench import (
     CAMERA_KEY,
     KEY,
     Controller,
+    media_playlist,
     payload,
     recording_of,
     start_clip,
@@ -682,17 +683,12 @@ async def test_clips_reach_the_publishing_point(
     uploader = uploader_of(controller)
     credentials = pki.credentials(server.url())
     buffer = recording_of(3)
-    start_clip(uploader, upload_of(7, credentials), stopped_clip(buffer, 3))
+    start_clip(uploader, upload_of(7, credentials), stopped_clip(buffer))
     await wait_until(lambda: uploader.running == 0)
     start_clip(uploader, upload_of(8, credentials), stopped_clip(buffer, 1))
     await wait_until(lambda: uploader.running == 0)
     await uploader.close()
-    assert controller.log == [
-        ("started", 7),
-        ("stopped", 7),
-        ("started", 8),
-        ("stopped", 8),
-    ]
+    assert controller.log == ["started 7", "stopped 7", "started 8", "stopped 8"]
     assert server.connections == 2
     base = f"/v1/{PATH_SECRET}/"
     assert [request.path for request in server.requests] == [
@@ -732,9 +728,7 @@ async def test_clips_reach_the_publishing_point(
         payload(1),
         payload(2),
     ]
-    assert requests[6].body == (
-        cmaf.media_playlist("video", KEY, _TARGET_DURATION, [2.0, 2.0, 2.0]).encode()
-    )
+    assert requests[6].body == media_playlist(2.0, 2.0, 2.0)
     for secret in (PATH_SECRET, QUERY_SECRET, CAMERA_KEY.hex(), KEY.key.hex()):
         assert secret not in caplog.text
 
@@ -746,20 +740,18 @@ async def test_refused_segment_fails_the_clip(
     server.statuses["segment_1002"] = [403]
     controller = Controller([])
     uploader = uploader_of(controller)
-    clip = stopped_clip(recording_of(3), 3)
+    clip = stopped_clip(recording_of(3))
     start_clip(uploader, upload_of(7, pki.credentials(server.url())), clip)
     await wait_until(lambda: uploader.running == 0)
     await uploader.close()
-    assert controller.log == [("started", 7), ("failed", 7)]
+    assert controller.log == ["started 7", "failed 7"]
     refused, last = server.requests[-2:]
     assert refused.path.startswith(
         f"/v1/{PATH_SECRET}/session_7/video/segment_1002.m4s"
     )
     # The clip ends with the segment before it.
     assert last.path.startswith(f"/v1/{PATH_SECRET}/session_7/video/index.m3u8")
-    assert (
-        last.body == cmaf.media_playlist("video", KEY, _TARGET_DURATION, [2.0]).encode()
-    )
+    assert last.body == media_playlist(2.0)
     assert clip.ended
     assert "video/segment_1002.m4s (2032 bytes) was answered 403" in caplog.text
     assert PATH_SECRET not in caplog.text
@@ -780,14 +772,12 @@ async def test_close_while_a_segment_is_on_its_way(
     )
     assert server.connections == 1
     await uploader.close()
-    assert controller.log == [("started", 7), ("stopped", 7)]
+    assert controller.log == ["started 7", "stopped 7"]
     assert clip.ended
     # The segment that got no answer is not part of the clip.
     last = server.requests[-1]
     assert last.path.startswith(f"/v1/{PATH_SECRET}/session_7/video/index.m3u8")
-    assert (
-        last.body == cmaf.media_playlist("video", KEY, _TARGET_DURATION, [2.0]).encode()
-    )
+    assert last.body == media_playlist(2.0)
     # Its connection was not used again.
     assert server.connections == 2
     await wait_until(lambda: all(t.is_closing() for t in server.transports))

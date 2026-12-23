@@ -38,7 +38,7 @@ from tests.test_camera_multi_tier import (
 from tests.test_media_recording import selected
 from tests.test_media_recording_delegate import MEDIUM
 
-from .bench import Sink, payload
+from .bench import Log, Sink, payload
 from .hub import (
     TOKEN,
     Char,
@@ -95,7 +95,7 @@ class Rig:
         monkeypatch: pytest.MonkeyPatch,
         recording: ClipRecordingProducer | None = None,
     ) -> None:
-        self.log: list[tuple[Any, ...]] = []
+        self.log: Log = []
         self.sink = Sink(self.log)
         monkeypatch.setattr(ingest, "IngestClient", self._connect)
         self.recording = recording or recording_delegate()
