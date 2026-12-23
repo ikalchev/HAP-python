@@ -380,11 +380,25 @@ class ClipUploadController:
         ):
             char.set_value(value, should_notify=notify)
         self._cancel_renewal_check()
-        if due and not self._closed:
+        if not due or self._closed:
+            return
+        loop = self.camera.driver.loop
+        if self._in_loop():
             # In steps: the loop's clock stands still while the host sleeps.
-            self._renewal_timer = self.camera.driver.loop.call_later(
+            self._renewal_timer = loop.call_later(
                 min(due + 1.0, _RENEWAL_CHECK_INTERVAL), self._show
             )
+        else:
+            # An application may load the state in an executor.
+            loop.call_soon_threadsafe(self._show, notify)
+
+    def _in_loop(self) -> bool:
+        """Whether this is the driver's loop, or that does not run yet."""
+        loop = self.camera.driver.loop
+        try:
+            return asyncio.get_running_loop() is loop
+        except RuntimeError:
+            return not loop.is_running()
 
     def _cancel_renewal_check(self) -> None:
         if self._renewal_timer is not None:
@@ -516,15 +530,11 @@ class ClipUploadController:
         thread than the one of the driver's loop the event is queued in
         the loop.
         """
-        loop = self.camera.driver.loop
-        try:
-            in_loop = asyncio.get_running_loop() is loop
-        except RuntimeError:
-            # Nothing runs beside the caller before the loop does.
-            in_loop = not loop.is_running()
-        if not in_loop:
+        if not self._in_loop():
             try:
-                loop.call_soon_threadsafe(self.motion_changed, active)
+                self.camera.driver.loop.call_soon_threadsafe(
+                    self.motion_changed, active
+                )
             except RuntimeError:
                 logger.debug("Dropping a motion event, the loop is closed")
             return

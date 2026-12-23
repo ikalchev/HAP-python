@@ -380,6 +380,32 @@ async def test_state_survives_a_restart(
     await restored.close()
 
 
+async def test_certificate_is_checked_in_the_loop(
+    tmp_path: pathlib.Path, controller: cb.ClipUploadController, hub: Hub
+) -> None:
+    """Verify a camera restored in an executor sets its timer in the loop.
+
+    A loop that sleeps does not notice a timer another thread sets.
+    """
+    await hub.provision(controller)
+    restored = restart(tmp_path, controller.camera.driver)
+    restored._cancel_renewal_check()
+    loop = asyncio.get_running_loop()
+    threads: list[threading.Thread] = []
+    call_later = loop.call_later
+
+    def note(*args: Any) -> asyncio.TimerHandle:
+        threads.append(threading.current_thread())
+        return call_later(*args)
+
+    with patch.object(loop, "call_later", side_effect=note):
+        await asyncio.to_thread(restored.restore)
+        await drain()
+    assert threads == [threading.current_thread()]
+    assert restored._renewal_timer is not None
+    await restored.close()
+
+
 async def test_state_is_restored_for_a_camera_built_with_its_aid(
     driver: AccessoryDriver, controller: cb.ClipUploadController, hub: Hub
 ) -> None:

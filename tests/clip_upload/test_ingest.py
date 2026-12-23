@@ -8,11 +8,13 @@ import ipaddress
 import logging
 import os
 from pathlib import Path
+import socket
 import ssl
 import stat
 import sys
 import tempfile
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
@@ -122,6 +124,26 @@ async def test_put_sends_object_over_http2(
     assert request.headers["user-agent"] == AGENT
     assert request.headers["content-length"] == str(len(body))
     assert request.client_certificate == pki.client_certificate
+
+
+async def test_large_object_is_sent_in_pieces(pki: Pki, server: IngestServer) -> None:
+    """Test a segment is handed on in pieces.
+
+    httpcore copies what is left of a piece with every frame it sends.
+    """
+    sizes: list[int] = []
+
+    async def handle(request: Any) -> Any:
+        sizes.extend([len(piece) async for piece in request.stream])
+        return httpx.Response(
+            201, stream=httpx.ByteStream(b""), extensions={"http_version": b"HTTP/2"}
+        )
+
+    async with pki.client(server.url()) as client:
+        connection = await client._connect()
+        connection.handle_async_request = handle
+        assert (await client.put("s/a.m4s", bytes(150_000), "video/mp4")).ok
+    assert sizes == [65536, 65536, 150_000 - 2 * 65536]
 
 
 async def test_address_keeps_its_path(pki: Pki, server: IngestServer) -> None:
@@ -533,7 +555,7 @@ async def test_wrong_host_in_certificate(pki: Pki) -> None:
     async with serve(context) as server, pki.client(server.url()) as client:
         result = await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)
         assert (result.status, result.ok, result.attempts) == (0, False, 1)
-        assert result.error
+        assert result.error == "ConnectError (SSLCertVerificationError)"
         assert not server.requests
 
 
@@ -547,13 +569,28 @@ async def test_unknown_server_authority(pki: Pki, server: IngestServer) -> None:
     assert not server.requests
 
 
-def test_certificate_check_ends_in_a_loop_of_errors() -> None:
+async def test_error_names_its_cause(pki: Pki, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test a host without an address can be told from other failures."""
+    monkeypatch.setattr(
+        asyncio.get_running_loop(),
+        "getaddrinfo",
+        AsyncMock(side_effect=socket.gaierror(-2, "ingest.invalid is unknown")),
+    )
+    async with pki.client(f"https://ingest.invalid/{PATH_SECRET}") as client:
+        result = await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)
+    assert result.error == "ConnectError (gaierror)"
+
+
+def test_causes_end_in_a_loop_of_errors() -> None:
     """Test errors that name each other as their cause do not hang a retry."""
-    first, second = OSError("first"), OSError("second")
+    first, second = OSError("first"), ConnectionResetError("second")
     first.__context__, second.__context__ = second, first
-    assert not ingest_module._certificate_refused(first)
+    assert ingest_module._describe(first) == ("OSError (ConnectionResetError)", False)
     second.__cause__ = ssl.SSLCertVerificationError()
-    assert ingest_module._certificate_refused(first)
+    assert ingest_module._describe(first) == (
+        "OSError (SSLCertVerificationError)",
+        True,
+    )
 
 
 async def test_client_certificate_is_required(pki: Pki, server: IngestServer) -> None:

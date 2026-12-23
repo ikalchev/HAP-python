@@ -104,6 +104,11 @@ class _UploadFailed(Exception):
         self.status = status
 
 
+def _is_refused(err: Exception) -> bool:
+    """Whether the publishing point refused the credentials."""
+    return isinstance(err, _UploadFailed) and err.status == _UNAUTHORIZED
+
+
 @dataclass
 class _Session:
     """One clip on its way to the publishing point."""
@@ -304,7 +309,7 @@ class ClipUploader:
             raise
         except Exception as err:  # noqa: BLE001
             self._log_failure(run, err)
-            refused = isinstance(err, _UploadFailed) and err.status == _UNAUTHORIZED
+            refused = _is_refused(err)
             # A closing playlist under refused credentials is refused as well.
             if sink is not None and not refused:
                 await self._close_early(sink, run)
@@ -456,6 +461,8 @@ class ClipUploader:
                 session.number,
                 err if isinstance(err, _UploadFailed) else type(err).__name__,
             )
+            if _is_refused(err):
+                self.controller.credentials_refused(run.upload.credentials)
             return False
         return True
 

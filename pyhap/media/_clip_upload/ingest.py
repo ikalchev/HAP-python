@@ -23,6 +23,7 @@ Needs the ``Recording`` extra (``httpx`` with HTTP/2).
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 import logging
 import os
@@ -65,6 +66,9 @@ DEFAULT_RETRY_TIME = 30.0
 # The time between two segments of a clip is a few seconds; keep the
 # connection for the next one.
 KEEPALIVE = 30.0
+# Bytes of an object handed to the HTTP client at once. It copies what is
+# left of them with every frame it sends, 16 KiB each.
+PIECE = 65536
 # An answer's body is read and dropped up to this size, then cut off.
 MAX_ANSWER = 65536
 _HTTP_2 = b"HTTP/2"
@@ -108,8 +112,8 @@ class PutResult:
     :ivar status: The HTTP status of the last answer, ``0`` when the last
         attempt got none.
     :ivar attempts: How often the object was sent.
-    :ivar error: Why the last attempt got no answer: the name of the error,
-        ``None`` when it was answered.
+    :ivar error: Why the last attempt got no answer: the name of the error
+        and of its cause, ``None`` when it was answered.
     """
 
     status: int
@@ -242,7 +246,11 @@ class IngestClient:
         url = self._url._replace(
             path=f"{self._url.path.removesuffix('/')}/{path}"
         ).geturl()
-        headers = {"content-type": content_type, "user-agent": self._user_agent}
+        headers = {
+            "content-type": content_type,
+            "content-length": str(len(body)),
+            "user-agent": self._user_agent,
+        }
         attempt = 0
         delay = self._retry_delay
         give_up = time.monotonic() + self._retry_time
@@ -288,7 +296,7 @@ class IngestClient:
                 "PUT",
                 url,
                 headers=headers,
-                content=body,
+                content=_pieces(body),
                 extensions={
                     "timeout": httpx.Timeout(
                         self._timeout, connect=DEFAULT_CONNECT_TIMEOUT
@@ -321,8 +329,7 @@ class IngestClient:
             # Any: httpx does not wrap all that a connection that broke off
             # raises. Errors of anyio, h2 and httpcore come as they are.
             if not status:
-                error = str(type(err).__name__)
-                final = _certificate_refused(err)
+                error, final = _describe(err)
                 # Where it came from, in case it is a bug and no connection
                 # that broke off. Not its message, which may have the address.
                 logger.debug(
@@ -359,13 +366,30 @@ class IngestClient:
         return self._transport
 
 
-def _certificate_refused(err: BaseException) -> bool:
-    """Whether the publishing point's certificate did not verify."""
-    cause: BaseException | None = err
-    for _ in range(8):
+async def _pieces(body: bytes) -> AsyncIterator[bytes]:
+    for start in range(0, len(body), PIECE):
+        yield body[start : start + PIECE]
+
+
+def _describe(err: BaseException) -> tuple[str, bool]:
+    """Name an error and the one of the system or of TLS behind it.
+
+    Never their messages, which may have the address.
+
+    :return: The names, and whether the publishing point's certificate did
+        not verify.
+    """
+    chain = [err]
+    while len(chain) < 8:
+        cause = chain[-1].__cause__ or chain[-1].__context__
         if cause is None:
             break
-        if isinstance(cause, ssl.SSLCertVerificationError):
-            return True
-        cause = cause.__cause__ or cause.__context__
-    return False
+        chain.append(cause)
+    name = type(err).__name__
+    for cause in reversed(chain):
+        # A plain OSError says nothing.
+        if isinstance(cause, OSError) and type(cause) not in (OSError, type(err)):
+            name += f" ({type(cause).__name__})"
+            break
+    refused = any(isinstance(cause, ssl.SSLCertVerificationError) for cause in chain)
+    return name, refused

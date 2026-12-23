@@ -441,6 +441,19 @@ async def test_refused_credentials_are_reported(bench: Bench, path: str) -> None
     assert bench.controller.refused is CREDENTIALS
 
 
+async def test_credentials_refused_by_the_closing_playlist(bench: Bench) -> None:
+    """Verify a 401 counts also when another error had ended the clip."""
+    bench.sink.refused[segment(1)] = PutResult(0, 6, "WriteError")
+    gate = bench.hold(segment(1))
+    bench.upload(stopped_clip(recording_of(3)))
+    await bench.held(segment(1))
+    bench.sink.refused[playlist()] = PutResult(401)
+    gate.set()
+    await bench.idle()
+    assert bench.controller.refused is CREDENTIALS
+    assert bench.events() == "started 7, unauthorized, failed 7"
+
+
 async def test_failed_closing_playlist_fails_the_clip(bench: Bench) -> None:
     """Verify a cut whose closing playlist is refused ends the whole clip."""
     bench.make(max_clip_seconds=2.0)
