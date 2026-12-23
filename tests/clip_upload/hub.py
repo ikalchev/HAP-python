@@ -1,8 +1,6 @@
 """A home hub and a camera that uploads its clips, for the tests of both."""
 
 import asyncio
-from collections.abc import AsyncIterator
-import datetime as dt
 import os
 import pathlib
 from typing import Any
@@ -13,8 +11,6 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
-from cryptography.x509.oid import NameOID
-import pytest
 
 from pyhap import hksv3
 from pyhap.accessory_driver import AccessoryDriver
@@ -26,6 +22,8 @@ from pyhap.media._clip_upload.sessions import BufferUpload
 from pyhap.media._clip_upload.uploader import ClipUploader
 from pyhap.media.clip_buffer import ClipBuffer
 from pyhap.util import base64_to_bytes, to_base64_str
+
+from .pki import Authority, der
 
 CLIENT = ("10.0.0.9", 5000)
 ADMIN = uuid.UUID("7d0d1ee9-46fe-4a56-a115-69df3f6860c1")
@@ -63,21 +61,6 @@ NOT_EC_KEY = (
 )
 
 
-_time_number = cb._time_number
-
-
-@pytest.fixture(name="short_numbers", autouse=True)
-def short_numbers_fixture(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Session numbers from 1 on, not from the current time on."""
-    monkeypatch.setattr(cb, "_time_number", lambda: 1)
-
-
-@pytest.fixture(name="time_numbers")
-def time_numbers_fixture(short_numbers: None, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Session numbers from the current time on, as a camera has them."""
-    monkeypatch.setattr(cb, "_time_number", _time_number)
-
-
 def make_driver(tmp_path: pathlib.Path) -> AccessoryDriver:
     return AccessoryDriver(
         loop=asyncio.get_running_loop(),
@@ -102,14 +85,6 @@ def admin_of(driver: AccessoryDriver) -> uuid.UUID:
     return ADMIN
 
 
-@pytest.fixture(name="driver")
-async def driver_fixture(tmp_path: pathlib.Path) -> AsyncIterator[AccessoryDriver]:
-    with patch("pyhap.accessory_driver.AccessoryDriver.async_persist"):
-        driver = make_driver(tmp_path)
-        pair(driver, ADMIN)
-        yield driver
-
-
 def attach(camera: Camera, uploader: Mock | None = None) -> cb.ClipUploadController:
     """The controller the upload option gives a camera, on a mocked uploader."""
     uploader = uploader or create_autospec(ClipUploader, instance=True)
@@ -126,19 +101,6 @@ def build_camera(
     controller = attach(camera, uploader)
     driver.add_accessory(camera)
     return camera, controller
-
-
-@pytest.fixture(name="uploader")
-def uploader_fixture() -> Mock:
-    uploader: Mock = create_autospec(ClipUploader, instance=True)
-    return uploader
-
-
-@pytest.fixture(name="controller")
-def controller_fixture(
-    driver: AccessoryDriver, uploader: Mock
-) -> cb.ClipUploadController:
-    return build_camera(driver, uploader)[1]
 
 
 def reported_upload(number: int) -> BufferUpload:
@@ -234,43 +196,17 @@ def notified(controller: cb.ClipUploadController, notify: Any) -> list[Character
     return [call.args[0] for call in notify.call_args_list if call.args[0] in own]
 
 
-def _name(common_name: str) -> x509.Name:
-    return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
-
-
 class Hub:
     """The hub's side of the provisioning: an authority and its writes."""
 
     def __init__(self) -> None:
-        self.key = ec.generate_private_key(ec.SECP256R1())
-        now = dt.datetime.now(dt.UTC)
-        self.authority = (
-            x509.CertificateBuilder()
-            .subject_name(_name("Test Hub Authority"))
-            .issuer_name(_name("Test Hub Authority"))
-            .public_key(self.key.public_key())
-            .serial_number(x509.random_serial_number())
-            .not_valid_before(now - dt.timedelta(minutes=1))
-            .not_valid_after(now + dt.timedelta(days=3650))
-            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
-            .sign(self.key, hashes.SHA256())
-        ).public_bytes(serialization.Encoding.DER)
+        self.pki = Authority("Test Hub")
+        self.authority = self.pki.der
         self.camera_key = os.urandom(32)
         self.key_number = 0x2A94C1F07BE2
 
-    def issue(self, public_key: Any, days: float = 60, key: Any = None) -> bytes:
-        now = dt.datetime.now(dt.UTC)
-        return (
-            x509.CertificateBuilder()
-            .subject_name(_name("Camera"))
-            .issuer_name(_name("Test Hub Authority"))
-            .public_key(public_key)
-            .serial_number(x509.random_serial_number())
-            .not_valid_before(now - dt.timedelta(minutes=1))
-            .not_valid_after(now + dt.timedelta(days=days))
-            .sign(key or self.key, hashes.SHA256())
-            .public_bytes(serialization.Encoding.DER)
-        )
+    def issue(self, public_key: Any, days: float = 60, signer: Any = None) -> bytes:
+        return der(self.pki.issue(public_key, days=days, signer=signer))
 
     async def request(self, controller: cb.ClipUploadController) -> Any:
         """Write a nonce, check the answer, return the request's public key."""
@@ -321,11 +257,6 @@ class Hub:
             assert status == 0
         # The save the writes scheduled: a write does not wait for it.
         await drain()
-
-
-@pytest.fixture(name="hub")
-def hub_fixture() -> Hub:
-    return Hub()
 
 
 def upload_value(

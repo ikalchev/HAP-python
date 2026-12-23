@@ -3,11 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator
-import contextlib
-import dataclasses
-from dataclasses import dataclass, field, replace
-import datetime
+from collections.abc import AsyncIterator
 import ipaddress
 import logging
 import os
@@ -16,16 +12,15 @@ import ssl
 import stat
 import sys
 import tempfile
-from typing import Any
+from typing import Any, cast
 
 from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+from cryptography.hazmat.primitives import serialization
 import pytest
 
+from pyhap.media import _cmaf as cmaf
 from pyhap.media._clip_upload import ingest as ingest_module
-from pyhap.media._clip_upload.credentials import UploadCredentials
+from pyhap.media._clip_upload.controller import ClipUploadController
 from pyhap.media._clip_upload.ingest import (
     DEFAULT_RETRY_DELAY,
     DEFAULT_RETRY_TIME,
@@ -38,25 +33,34 @@ from pyhap.media._clip_upload.ingest import (
     PutResult,
     user_agent,
 )
+from pyhap.media._clip_upload.uploader import _TARGET_DURATION, ClipUploader
+from pyhap.media.clip_buffer import ClipBuffer
+from tests.clip_media import INIT, T0, unseal
+from tests.media_peer import wait_until
 
-from .media_peer import wait_until
+from .bench import (
+    AGENT,
+    CAMERA_KEY,
+    KEY,
+    Controller,
+    payload,
+    recording_of,
+    start_clip,
+    start_time,
+    stopped_clip,
+    upload_of,
+)
+from .pki import Authority, der
+from .server import DROP, HANG, PATH_SECRET, QUERY_SECRET, IngestServer, Pki, serve
 
 anyio = pytest.importorskip("anyio")
 httpx = pytest.importorskip("httpx")
-h2_config = pytest.importorskip("h2.config")
-h2_connection = pytest.importorskip("h2.connection")
-h2_events = pytest.importorskip("h2.events")
 h2_exceptions = pytest.importorskip("h2.exceptions")
-h2_settings = pytest.importorskip("h2.settings")
 
 pytestmark = pytest.mark.timeout(30)
 
-PATH_SECRET = "c2VjcmV0LXBhdGgtdG9rZW4"
-QUERY_SECRET = "c2VjcmV0LXF1ZXJ5LXRva2Vu"
-AGENT = "HKSV/3.0 pyhap-test/1.0 (Vendor; Model; 1.2.3)"
 PLAYLIST = "application/vnd.apple.mpegurl"
-HANG = 0
-DROP = -1
+LOCALHOST = x509.DNSName("localhost")
 
 
 class Clock:
@@ -80,287 +84,22 @@ def clock_fixture(monkeypatch: pytest.MonkeyPatch) -> Clock:
     return Clock(monkeypatch)
 
 
-def _name(common_name: str) -> x509.Name:
-    return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
-
-
-def make_authority(
-    common_name: str,
-    issuer: tuple[ec.EllipticCurvePrivateKey, x509.Certificate] | None = None,
-) -> tuple[ec.EllipticCurvePrivateKey, x509.Certificate]:
-    """Return a certificate authority, self-signed without an ``issuer``."""
-    key = ec.generate_private_key(ec.SECP256R1())
-    signer, issuer_name = key, _name(common_name)
-    if issuer is not None:
-        signer, issuer_name = issuer[0], issuer[1].subject
-    now = datetime.datetime.now(datetime.UTC)
-    certificate = (
-        x509.CertificateBuilder()
-        .subject_name(_name(common_name))
-        .issuer_name(issuer_name)
-        .public_key(key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(now - datetime.timedelta(minutes=5))
-        .not_valid_after(now + datetime.timedelta(days=1))
-        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
-        .sign(signer, hashes.SHA256())
-    )
-    return key, certificate
-
-
-def issue(
-    authority: tuple[ec.EllipticCurvePrivateKey, x509.Certificate],
-    common_name: str,
-    *,
-    names: tuple[x509.GeneralName, ...] = (),
-) -> tuple[ec.EllipticCurvePrivateKey, x509.Certificate]:
-    """Return a key and its certificate; with ``names`` for a server."""
-    authority_key, authority_certificate = authority
-    key = ec.generate_private_key(ec.SECP256R1())
-    now = datetime.datetime.now(datetime.UTC)
-    usage = (
-        ExtendedKeyUsageOID.SERVER_AUTH if names else ExtendedKeyUsageOID.CLIENT_AUTH
-    )
-    builder = (
-        x509.CertificateBuilder()
-        .subject_name(_name(common_name))
-        .issuer_name(authority_certificate.subject)
-        .public_key(key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(now - datetime.timedelta(minutes=5))
-        .not_valid_after(now + datetime.timedelta(days=1))
-        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-        .add_extension(x509.ExtendedKeyUsage([usage]), critical=False)
-    )
-    if names:
-        builder = builder.add_extension(
-            x509.SubjectAlternativeName(list(names)), critical=False
-        )
-    return key, builder.sign(authority_key, hashes.SHA256())
-
-
-def der(certificate: x509.Certificate) -> bytes:
-    """Return the certificate as DER."""
-    return certificate.public_bytes(serialization.Encoding.DER)
-
-
-@dataclass
-class Received:
-    """One request the server got."""
-
-    method: str
-    path: str
-    headers: dict[str, str]
-    body: bytes
-    alpn: str | None
-    client_certificate: bytes | None
-
-
-class _Protocol(asyncio.Protocol):
-    def __init__(self, server: IngestServer) -> None:
-        self.server = server
-        self.h2 = h2_connection.H2Connection(
-            h2_config.H2Configuration(client_side=False)
-        )
-        self.transport: asyncio.Transport | None = None
-        self.alpn: str | None = None
-        self.peer: bytes | None = None
-        self.streams: dict[int, tuple[dict[str, str], bytearray]] = {}
-
-    def connection_made(self, transport: asyncio.BaseTransport) -> None:
-        assert isinstance(transport, asyncio.Transport)
-        self.transport = transport
-        tls = transport.get_extra_info("ssl_object")
-        self.alpn = tls.selected_alpn_protocol()
-        self.peer = tls.getpeercert(binary_form=True)
-        self.server.connections += 1
-        self.server.transports.append(transport)
-        self.h2.initiate_connection()
-        self.h2.update_settings(
-            {h2_settings.SettingCodes.INITIAL_WINDOW_SIZE: 16 * 1024 * 1024}
-        )
-        self.h2.increment_flow_control_window(64 * 1024 * 1024)
-        transport.write(self.h2.data_to_send())
-
-    def data_received(self, data: bytes) -> None:
-        assert self.transport is not None
-        for event in self.h2.receive_data(data):
-            if isinstance(event, h2_events.RequestReceived):
-                headers = {
-                    (k.decode() if isinstance(k, bytes) else k): (
-                        v.decode() if isinstance(v, bytes) else v
-                    )
-                    for k, v in event.headers
-                }
-                self.streams[event.stream_id] = (headers, bytearray())
-            elif isinstance(event, h2_events.DataReceived):
-                self.streams[event.stream_id][1].extend(event.data)
-                self.h2.acknowledge_received_data(
-                    event.flow_controlled_length, event.stream_id
-                )
-            elif isinstance(event, h2_events.StreamEnded):
-                self._answer(event.stream_id)
-        if not self.transport.is_closing():
-            self.transport.write(self.h2.data_to_send())
-
-    def _answer(self, stream_id: int) -> None:
-        assert self.transport is not None
-        headers, body = self.streams.pop(stream_id)
-        path = headers.get(":path", "")
-        self.server.requests.append(
-            Received(
-                headers.get(":method", ""),
-                path,
-                {k: v for k, v in headers.items() if not k.startswith(":")},
-                bytes(body),
-                self.alpn,
-                self.peer,
-            )
-        )
-        status = self.server.next_status(path)
-        if status == HANG:
-            return
-        if status == DROP:
-            self.transport.abort()
-            return
-        answer = b"" if status < 400 else b'{"error": "test"}'
-        response = [(":status", str(status)), ("content-length", str(len(answer)))]
-        if 300 <= status < 400:
-            response.append(("location", "https://other.invalid/elsewhere"))
-        self.h2.send_headers(stream_id, response, end_stream=not answer)
-        if answer:
-            self.h2.send_data(stream_id, answer, end_stream=True)
-
-
-@dataclass
-class IngestServer:
-    """An HTTP/2 server on the loopback that wants a client certificate."""
-
-    context: ssl.SSLContext
-    port: int = 0
-    connections: int = 0
-    requests: list[Received] = field(default_factory=list)
-    statuses: dict[str, list[int]] = field(default_factory=dict)
-    transports: list[asyncio.Transport] = field(default_factory=list)
-
-    def next_status(self, path: str) -> int:
-        """Return the scripted status for the path, 201 without a script."""
-        for fragment, statuses in self.statuses.items():
-            if fragment in path and statuses:
-                return statuses.pop(0) if len(statuses) > 1 else statuses[0]
-        return 201
-
-    def url(self, host: str = "localhost") -> str:
-        """Return a publishing point address with secrets in path and query."""
-        return f"https://{host}:{self.port}/v1/{PATH_SECRET}/?auth={QUERY_SECRET}"
-
-
-@dataclass
-class Pki:
-    """The certificates of a test."""
-
-    server_authority: tuple[ec.EllipticCurvePrivateKey, x509.Certificate]
-    client_authority: tuple[ec.EllipticCurvePrivateKey, x509.Certificate]
-    client_key: ec.EllipticCurvePrivateKey
-    client_certificate: x509.Certificate
-
-    def server_context(self, *names: x509.GeneralName) -> ssl.SSLContext:
-        """Return the server's TLS context, with a certificate for the names."""
-        key, certificate = issue(self.server_authority, "ingest", names=names)
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.verify_mode = ssl.CERT_REQUIRED
-        context.load_verify_locations(cadata=der(self.client_authority[1]))
-        context.set_alpn_protocols(["h2"])
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "server.pem"
-            path.write_bytes(
-                certificate.public_bytes(serialization.Encoding.PEM)
-                + key.private_bytes(
-                    serialization.Encoding.PEM,
-                    serialization.PrivateFormat.PKCS8,
-                    serialization.NoEncryption(),
-                )
-            )
-            context.load_cert_chain(str(path))
-        return context
-
-    def credentials(self, url: str) -> UploadCredentials:
-        """Return what a hub provisions for ``url``."""
-        return UploadCredentials(
-            self.client_key,
-            der(self.client_certificate),
-            der(self.client_authority[1]),
-            bytes(32),
-            1,
-            url,
-            (der(self.server_authority[1]),),
-        )
-
-    def client(self, url: str, **options: Any) -> IngestClient:
-        """Return a client with the test's credentials that does not wait."""
-        options.setdefault("retry_delay", 0.0)
-        options.setdefault("retry_time", 0.0)
-        credentials = self.credentials(url)
-        if "server_authorities" in options:
-            credentials = replace(
-                credentials, server_authorities=tuple(options.pop("server_authorities"))
-            )
-        return IngestClient(credentials, AGENT, **options)
-
-
-@contextlib.asynccontextmanager
-async def closing(client: IngestClient) -> AsyncGenerator[IngestClient]:
-    """Close the client at the end."""
-    try:
-        yield client
-    finally:
-        await client.close()
-
-
 @pytest.fixture(name="pki", scope="module")
 def pki_fixture() -> Pki:
-    client_authority = make_authority("Test Hub")
-    client_key, client_certificate = issue(client_authority, "Test Camera")
-    return Pki(
-        make_authority("Test Ingest"), client_authority, client_key, client_certificate
-    )
-
-
-async def serve(context: ssl.SSLContext) -> tuple[IngestServer, asyncio.Server]:
-    """Start a server on the loopback."""
-    ingest = IngestServer(context)
-    server = await asyncio.get_running_loop().create_server(
-        lambda: _Protocol(ingest), "127.0.0.1", 0, ssl=context
-    )
-    ingest.port = server.sockets[0].getsockname()[1]
-    return ingest, server
-
-
-async def stop(ingest: IngestServer, server: asyncio.Server) -> None:
-    """Stop a server and drop its connections."""
-    server.close()
-    for transport in ingest.transports:
-        transport.abort()
-    await server.wait_closed()
+    return Pki()
 
 
 @pytest.fixture(name="server")
 async def server_fixture(pki: Pki) -> AsyncIterator[IngestServer]:
-    ingest, server = await serve(
-        pki.server_context(
-            x509.DNSName("localhost"),
-            x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
-        )
-    )
-    yield ingest
-    await stop(ingest, server)
+    address = x509.IPAddress(ipaddress.ip_address("127.0.0.1"))
+    async with serve(pki.server_context(LOCALHOST, address)) as server:
+        yield server
 
 
 @pytest.fixture(name="client")
 async def client_fixture(pki: Pki, server: IngestServer) -> AsyncIterator[IngestClient]:
-    client = pki.client(server.url())
-    yield client
-    await client.close()
+    async with pki.client(server.url()) as client:
+        yield client
 
 
 async def test_put_sends_object_over_http2(
@@ -381,7 +120,7 @@ async def test_put_sends_object_over_http2(
     assert request.headers["content-type"] == "video/mp4"
     assert request.headers["user-agent"] == AGENT
     assert request.headers["content-length"] == str(len(body))
-    assert request.client_certificate == der(pki.client_certificate)
+    assert request.client_certificate == pki.client_certificate
 
 
 async def test_already_held_is_ok(server: IngestServer, client: IngestClient) -> None:
@@ -418,7 +157,7 @@ async def test_gives_up_after_retries(
 async def test_retries_go_on_for_the_retry_time(pki: Pki, server: IngestServer) -> None:
     """Test an outage longer than the least number of retries is waited out."""
     server.statuses["segment"] = [503] * (MIN_RETRIES + 4) + [201]
-    async with closing(pki.client(server.url(), retry_time=60.0)) as client:
+    async with pki.client(server.url(), retry_time=60.0) as client:
         result = await client.put("s/segment_1001.m4s", b"data", "video/mp4")
     assert (result.status, result.attempts) == (201, MIN_RETRIES + 5)
 
@@ -436,9 +175,7 @@ async def test_retry_delay_doubles_up_to_a_bound(
         waits.append(delay)
         now += delay
 
-    async with closing(
-        pki.client(server.url(), retry_delay=1.0, retry_time=30.0)
-    ) as client:
+    async with pki.client(server.url(), retry_delay=1.0, retry_time=30.0) as client:
         monkeypatch.setattr(ingest_module.asyncio, "sleep", sleep)
         monkeypatch.setattr(
             "pyhap.media._clip_upload.ingest.time.monotonic", lambda: now
@@ -483,7 +220,7 @@ async def test_publishing_point_no_request_can_carry(
 ) -> None:
     """Test an address with characters a request cannot carry ends at once."""
     url = f"https://localhost:{server.port}/a\x00b/"
-    async with closing(pki.client(url)) as client:
+    async with pki.client(url) as client:
         result = await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)
     assert (result.status, result.attempts, result.error) == (0, 1, "InvalidURL")
     assert not server.requests
@@ -584,7 +321,7 @@ async def test_dropped_connection_gives_up(
 async def test_timeout_is_retried(pki: Pki, server: IngestServer, clock: Clock) -> None:
     """Test an object that gets no answer in time is sent again."""
     server.statuses["segment"] = [HANG, HANG, 201]
-    async with closing(pki.client(server.url())) as client:
+    async with pki.client(server.url()) as client:
         sending = asyncio.ensure_future(
             client.put("s/segment_1001.m4s", b"data", "video/mp4")
         )
@@ -624,7 +361,7 @@ async def test_time_for_an_object_grows_with_its_size(
 async def test_no_answer_in_time(pki: Pki, server: IngestServer) -> None:
     """Test an object that never gets an answer ends with the error's name."""
     server.statuses["segment"] = [HANG]
-    async with closing(pki.client(server.url(), timeout=0.1)) as client:
+    async with pki.client(server.url(), timeout=0.1) as client:
         result = await client.put("s/segment_1001.m4s", b"data", "video/mp4")
     assert (result.status, result.attempts) == (0, MIN_RETRIES + 1)
     assert result.error is not None
@@ -688,7 +425,7 @@ async def test_environment_proxy_is_not_used(
         return transport(**options)
 
     monkeypatch.setattr(httpx, "AsyncHTTPTransport", create)
-    async with closing(pki.client(server.url())) as client:
+    async with pki.client(server.url()) as client:
         assert (await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)).ok
     (options,) = created
     assert options["trust_env"] is False
@@ -699,7 +436,7 @@ async def test_environment_proxy_is_not_used(
 
 async def test_tls_version_floor(pki: Pki, server: IngestServer) -> None:
     """Test the client offers no TLS version before 1.2."""
-    async with closing(pki.client(server.url())) as client:
+    async with pki.client(server.url()) as client:
         assert (await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)).ok
         assert client._context is not None
         assert client._context.minimum_version == ssl.TLSVersion.TLSv1_2
@@ -727,7 +464,7 @@ async def test_client_key_file(
         load(context, path, **options)
 
     monkeypatch.setattr(ssl.SSLContext, "load_cert_chain", load_cert_chain)
-    async with closing(pki.client(server.url())) as client:
+    async with pki.client(server.url()) as client:
         assert (await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)).ok
     ((mode, folder_mode, content),) = seen
     if os.name == "posix":
@@ -753,7 +490,7 @@ async def test_long_answer_is_cut_off(pki: Pki, server: IngestServer) -> None:
             400, content=body(), extensions={"http_version": b"HTTP/2"}
         )
 
-    async with closing(pki.client(server.url())) as client:
+    async with pki.client(server.url()) as client:
         connection = await client._connect()
         assert connection is not None
         connection.handle_async_request = handle
@@ -762,48 +499,32 @@ async def test_long_answer_is_cut_off(pki: Pki, server: IngestServer) -> None:
     assert MAX_ANSWER < read <= MAX_ANSWER + size
 
 
-async def test_server_authority_that_is_no_root(pki: Pki, server: IngestServer) -> None:
+async def test_server_authority_that_is_no_root(pki: Pki) -> None:
     """Test an intermediate authority the hub names is enough on its own."""
-    root = make_authority("Test Root")
-    between = make_authority("Test Between", root)
-    context = dataclasses.replace(pki, server_authority=between).server_context(
-        x509.DNSName("localhost")
-    )
-    other, listener = await serve(context)
-    try:
-        async with closing(
-            pki.client(other.url(), server_authorities=[der(between[1])])
-        ) as client:
-            assert (await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)).ok
-        async with closing(
-            pki.client(other.url(), server_authorities=[der(pki.server_authority[1])])
-        ) as client:
-            result = await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)
-        assert (result.status, result.attempts) == (0, 1)
-    finally:
-        await stop(other, listener)
+    between = Authority("Test Between", Authority("Test Root"))
+    async with serve(pki.server_context(LOCALHOST, authority=between)) as server:
+        for authority, status in ((between, 201), (pki.server_authority, 0)):
+            named = {"server_authorities": (authority.der,)}
+            async with pki.client(server.url(), named) as client:
+                result = await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)
+            assert (result.status, result.attempts) == (status, 1)
 
 
 async def test_wrong_host_in_certificate(pki: Pki) -> None:
     """Test a server whose certificate names another host gets nothing."""
-    ingest, server = await serve(pki.server_context(x509.DNSName("other.invalid")))
-    try:
-        async with closing(pki.client(ingest.url())) as client:
-            result = await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)
+    context = pki.server_context(x509.DNSName("other.invalid"))
+    async with serve(context) as server, pki.client(server.url()) as client:
+        result = await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)
         assert (result.status, result.ok, result.attempts) == (0, False, 1)
         assert result.error
-        assert not ingest.requests
-    finally:
-        await stop(ingest, server)
+        assert not server.requests
 
 
 async def test_unknown_server_authority(pki: Pki, server: IngestServer) -> None:
     """Test a server of an authority the client was not given gets nothing."""
-    other = [der(make_authority("Other")[1])]
-    for authorities in (other, []):
-        async with closing(
-            pki.client(server.url(), server_authorities=authorities)
-        ) as client:
+    for authorities in ((Authority("Other").der,), ()):
+        named = {"server_authorities": authorities}
+        async with pki.client(server.url(), named) as client:
             result = await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)
         assert (result.status, result.attempts) == (0, 1)
     assert not server.requests
@@ -820,14 +541,9 @@ def test_certificate_check_ends_in_a_loop_of_errors() -> None:
 
 async def test_client_certificate_is_required(pki: Pki, server: IngestServer) -> None:
     """Test a certificate of another authority is refused by the server."""
-    authority = make_authority("Other Hub")
-    key, certificate = issue(authority, "Other Camera")
-    credentials = replace(
-        pki.credentials(server.url()), client_key=key, certificate=der(certificate)
-    )
-    async with closing(
-        IngestClient(credentials, AGENT, retry_delay=0.0, retry_time=0.0)
-    ) as client:
+    certificate = Authority("Other Hub").issue(pki.client_key.public_key())
+    other = {"certificate": der(certificate)}
+    async with pki.client(server.url(), other) as client:
         result = await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)
     assert (result.status, result.ok) == (0, False)
     assert not server.requests
@@ -851,7 +567,7 @@ async def test_secrets_stay_out_of_logs_and_results(
     server.statuses["refused"] = [400]
     server.statuses["dropped"] = [DROP]
     results = []
-    async with closing(pki.client(server.url())) as client:
+    async with pki.client(server.url()) as client:
         for name in ("taken", "retried", "refused", "dropped"):
             results.append(await client.put(f"s/{name}.m4s", b"data", "video/mp4"))
     assert [result.status for result in results] == [201, 201, 400, 0]
@@ -876,7 +592,7 @@ async def test_connection_that_does_not_close(
     """Test a retired connection that fails to close does not fail the object."""
     caplog.set_level(logging.DEBUG)
     server.statuses["segment"] = [503, 201]
-    async with closing(pki.client(server.url())) as client:
+    async with pki.client(server.url()) as client:
         connection = await client._connect()
         assert connection is not None
         aclose = connection.aclose
@@ -899,7 +615,7 @@ async def test_credentials_that_do_not_load(
         raise ssl.SSLError("no")
 
     monkeypatch.setattr("pyhap.media._clip_upload.ingest._prepare", fail)
-    async with closing(pki.client(server.url())) as client:
+    async with pki.client(server.url()) as client:
         with pytest.raises(IngestError, match="credentials"):
             await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)
 
@@ -909,7 +625,7 @@ async def test_temporary_directory_that_cannot_be_used(
 ) -> None:
     """Test a client key that cannot be written out is an IngestError."""
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "missing"))
-    async with closing(pki.client(server.url())) as client:
+    async with pki.client(server.url()) as client:
         with pytest.raises(IngestError, match="credentials") as raised:
             await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)
         assert isinstance(raised.value.__cause__, FileNotFoundError)
@@ -924,7 +640,7 @@ async def test_missing_extra(
 ) -> None:
     """Test the missing extra is named when the first object is sent."""
     monkeypatch.setitem(sys.modules, "httpx", None)
-    async with closing(pki.client(server.url())) as client:
+    async with pki.client(server.url()) as client:
         with pytest.raises(ImportError, match=r"HAP-python\[Recording\]"):
             await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)
 
@@ -946,3 +662,132 @@ async def test_missing_extra(
 def test_user_agent(fields: tuple[str, str, str, str], expected: str) -> None:
     """Test the User-Agent form and that fields cannot break it."""
     assert user_agent(*fields) == expected
+
+
+# --- An uploader on the real connection ---------------------------------------
+
+
+def uploader_of(controller: Controller) -> ClipUploader:
+    return ClipUploader(
+        cast(ClipUploadController, controller), ClipBuffer(), user_agent=lambda: AGENT
+    )
+
+
+async def test_clips_reach_the_publishing_point(
+    pki: Pki, server: IngestServer, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify two clips arrive sealed, in order, each on one connection."""
+    caplog.set_level("DEBUG", logger="pyhap")
+    controller = Controller([])
+    uploader = uploader_of(controller)
+    credentials = pki.credentials(server.url())
+    buffer = recording_of(3)
+    start_clip(uploader, upload_of(7, credentials), stopped_clip(buffer, 3))
+    await wait_until(lambda: uploader.running == 0)
+    start_clip(uploader, upload_of(8, credentials), stopped_clip(buffer, 1))
+    await wait_until(lambda: uploader.running == 0)
+    await uploader.close()
+    assert controller.log == [
+        ("started", 7),
+        ("stopped", 7),
+        ("started", 8),
+        ("stopped", 8),
+    ]
+    assert server.connections == 2
+    base = f"/v1/{PATH_SECRET}/"
+    assert [request.path for request in server.requests] == [
+        f"{base}{name}?auth={QUERY_SECRET}"
+        for name in (
+            "session_7/index.m3u8",
+            "session_7/video/index.m3u8",
+            "session_7/video/video.init",
+            "session_7/video/segment_1001.m4s",
+            "session_7/video/segment_1002.m4s",
+            "session_7/video/segment_1003.m4s",
+            "session_7/video/index.m3u8",
+            "session_8/index.m3u8",
+            "session_8/video/index.m3u8",
+            "session_8/video/video.init",
+            "session_8/video/segment_1001.m4s",
+            "session_8/video/index.m3u8",
+        )
+    ]
+    requests = server.requests
+    assert {request.method for request in requests} == {"PUT"}
+    assert {request.headers["user-agent"] for request in requests} == {AGENT}
+    assert {request.client_certificate for request in requests} == {
+        pki.client_certificate
+    }
+    assert [request.headers["content-type"] for request in requests[:7]] == [
+        cmaf.PLAYLIST_CONTENT_TYPE,
+        cmaf.PLAYLIST_CONTENT_TYPE,
+        cmaf.INIT_CONTENT_TYPE,
+        *[cmaf.SEGMENT_CONTENT_TYPE] * 3,
+        cmaf.PLAYLIST_CONTENT_TYPE,
+    ]
+    assert start_time(requests[0].body) == cmaf.start_time_text(cmaf.unix_time(T0))
+    assert unseal(KEY, requests[2].body) == cmaf.cmaf_header(INIT)
+    assert [unseal(KEY, request.body) for request in requests[3:6]] == [
+        payload(0),
+        payload(1),
+        payload(2),
+    ]
+    assert requests[6].body == (
+        cmaf.media_playlist("video", KEY, _TARGET_DURATION, [2.0, 2.0, 2.0]).encode()
+    )
+    for secret in (PATH_SECRET, QUERY_SECRET, CAMERA_KEY.hex(), KEY.key.hex()):
+        assert secret not in caplog.text
+
+
+async def test_refused_segment_fails_the_clip(
+    pki: Pki, server: IngestServer, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify a segment the publishing point refuses ends the clip."""
+    server.statuses["segment_1002"] = [403]
+    controller = Controller([])
+    uploader = uploader_of(controller)
+    clip = stopped_clip(recording_of(3), 3)
+    start_clip(uploader, upload_of(7, pki.credentials(server.url())), clip)
+    await wait_until(lambda: uploader.running == 0)
+    await uploader.close()
+    assert controller.log == [("started", 7), ("failed", 7)]
+    refused, last = server.requests[-2:]
+    assert refused.path.startswith(
+        f"/v1/{PATH_SECRET}/session_7/video/segment_1002.m4s"
+    )
+    # The clip ends with the segment before it.
+    assert last.path.startswith(f"/v1/{PATH_SECRET}/session_7/video/index.m3u8")
+    assert (
+        last.body == cmaf.media_playlist("video", KEY, _TARGET_DURATION, [2.0]).encode()
+    )
+    assert clip.ended
+    assert "video/segment_1002.m4s (2032 bytes) was answered 403" in caplog.text
+    assert PATH_SECRET not in caplog.text
+    assert QUERY_SECRET not in caplog.text
+
+
+async def test_close_while_a_segment_is_on_its_way(
+    pki: Pki, server: IngestServer
+) -> None:
+    """Verify a clip is closed over a new connection when the uploader closes."""
+    server.statuses["segment_1002"] = [HANG]
+    controller = Controller([])
+    uploader = uploader_of(controller)
+    clip = recording_of(3).clip(T0)
+    start_clip(uploader, upload_of(7, pki.credentials(server.url())), clip)
+    await wait_until(
+        lambda: any("segment_1002" in request.path for request in server.requests)
+    )
+    assert server.connections == 1
+    await uploader.close()
+    assert controller.log == [("started", 7), ("stopped", 7)]
+    assert clip.ended
+    # The segment that got no answer is not part of the clip.
+    last = server.requests[-1]
+    assert last.path.startswith(f"/v1/{PATH_SECRET}/session_7/video/index.m3u8")
+    assert (
+        last.body == cmaf.media_playlist("video", KEY, _TARGET_DURATION, [2.0]).encode()
+    )
+    # Its connection was not used again.
+    assert server.connections == 2
+    await wait_until(lambda: all(t.is_closing() for t in server.transports))

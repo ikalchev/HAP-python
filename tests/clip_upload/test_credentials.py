@@ -28,7 +28,7 @@ from pyhap.media._clip_upload import controller as cb, credentials as creds
 from pyhap.util import base64_to_bytes, to_base64_str
 from tests.conftest import STREAM_SENSOR
 
-from .clip_hub import (
+from .hub import (
     ADMIN,
     CLIENT,
     INVALID,
@@ -42,10 +42,7 @@ from .clip_hub import (
     activity_value,
     attach,
     camera_options,
-    controller_fixture,  # noqa: F401 - fixture
     drain,
-    driver_fixture,  # noqa: F401 - fixture
-    hub_fixture,  # noqa: F401 - fixture
     item,
     needs_update,
     notified,
@@ -53,10 +50,7 @@ from .clip_hub import (
     read,
     read_rep,
     restart,
-    short_numbers_fixture,  # noqa: F401 - fixture
-    time_numbers_fixture,  # noqa: F401 - fixture
     upload_value,
-    uploader_fixture,  # noqa: F401 - fixture
     write,
 )
 
@@ -362,7 +356,7 @@ async def test_certificate_of_another_authority_is_kept(
         ec_key = bytes.fromhex("06072a8648ce3d0201")
         assert ec_key in authority
         authority = authority.replace(ec_key, ec_key[:-1] + b"\x7f")
-    value = item(1, hub.issue(public_key, key=other)) + item(2, authority)
+    value = item(1, hub.issue(public_key, signer=other)) + item(2, authority)
     status, _ = await write(controller, controller._certificate_char, value)
     assert status == 0
     assert controller._credentials._certificate is not None

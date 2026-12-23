@@ -17,7 +17,7 @@ from pyhap.media._clip_upload.events import (
     EventType,
 )
 
-from .clip_hub import NTP, TOKEN, URL, item, upload_value
+from .hub import NTP, TOKEN, URL, item, upload_value
 
 
 def test_csr_request_and_response() -> None:

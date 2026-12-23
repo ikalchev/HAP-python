@@ -10,8 +10,9 @@ import pytest
 
 from pyhap.const import HAP_SERVER_STATUS
 from pyhap.media._clip_upload import controller as cb, sessions
+from tests.media_peer import wait_until
 
-from .clip_hub import (
+from .hub import (
     INVALID,
     NEEDS_UPDATE,
     NTP,
@@ -21,18 +22,11 @@ from .clip_hub import (
     activity_value,
     clip_id,
     command_upload,
-    controller_fixture,  # noqa: F401 - fixture
-    driver_fixture,  # noqa: F401 - fixture
-    hub_fixture,  # noqa: F401 - fixture
     item,
-    short_numbers_fixture,  # noqa: F401 - fixture
     stop_value,
-    time_numbers_fixture,  # noqa: F401 - fixture
     upload_value,
-    uploader_fixture,  # noqa: F401 - fixture
     write,
 )
-from .media_peer import wait_until
 
 
 async def test_verdict(controller: cb.ClipUploadController) -> None:
