@@ -25,12 +25,13 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from pyhap.characteristic import ADMIN_ONLY_WRITE, PROP_ADMIN_ONLY_ACCESS
-from pyhap.const import HAP_SERVER_STATUS
+from pyhap.const import HAP_SERVER_STATUS, __version__
 from pyhap.delegates import CharacteristicDelegate
 from pyhap.errors import HapStatusError
+from pyhap.media.clip_buffer import ClipBuffer
 from pyhap.util import to_base64_str
 
-from . import tlv
+from . import ingest, tlv
 from .credentials import (
     CAMERA_KEY,
     CERTIFICATE,
@@ -48,7 +49,6 @@ if TYPE_CHECKING:
     from pyhap.camera import Camera
     from pyhap.characteristic import Characteristic
     from pyhap.context import CharReadContext, CharWriteContext
-    from pyhap.media.clip_buffer import ClipBuffer
 
 logger = logging.getLogger(__name__)
 
@@ -62,10 +62,39 @@ _MAX_COMMON_NAME = 64
 _RENEWAL_CHECK_INTERVAL = 6 * 3600.0
 
 
+def check_option(delegate: Any, options: dict[str, Any]) -> ClipBuffer:
+    """Refuse an upload of a camera's ``recording`` option that cannot work.
+
+    Before the camera has a service: it may be built with an ``IIDManager``
+    that stores the instance IDs.
+
+    :param delegate: The delegate of the option.
+    :param options: The options of the camera.
+    :return: The fragments the clips are cut from.
+    :raises TypeError: ``delegate`` is no
+        :class:`~pyhap.media.clip_recording.ClipRecordingProducer`.
+    :raises ValueError: The camera cannot upload what it records.
+    :raises ImportError: The ``Recording`` extra is not installed.
+    """
+    clip_buffer = getattr(delegate, "clip_buffer", None)
+    if not isinstance(clip_buffer, ClipBuffer):
+        raise TypeError(
+            "The upload of the recording option needs a delegate that keeps "
+            "its clips, such as ClipRecordingMediaDelegate"
+        )
+    if len(options.get("sensors") or ()) > 1:
+        # A clip names its sensor, and the clips come from one channel.
+        raise ValueError(
+            "The upload of the recording option takes a camera with one sensor"
+        )
+    ingest.require_http2()
+    return clip_buffer
+
+
 class _CharDelegate(CharacteristicDelegate):
     """Answers the hub's reads and writes through the controller."""
 
-    def __init__(self, controller: BufferController) -> None:
+    def __init__(self, controller: ClipUploadController) -> None:
         self._controller = controller
 
     async def on_get(self, context: CharReadContext) -> Any:
@@ -104,7 +133,7 @@ def _time_number() -> int:
     return int(time.time())
 
 
-class BufferController:
+class ClipUploadController:
     """The clip upload services of a camera and what the hub provisioned.
 
     Adds Camera Buffer Management, Camera Key Management and Camera Client
@@ -134,22 +163,15 @@ class BufferController:
 
     :param camera: The camera, with its sensors set up.
     :param clip_buffer: The fragments of the camera's recordings.
-    :param user_agent: Gives the ``User-Agent`` of the uploads.
-    :raises ImportError: The ``Recording`` extra is not installed.
     """
 
-    def __init__(
-        self,
-        camera: Camera,
-        clip_buffer: ClipBuffer,
-        user_agent: Callable[[], str],
-    ) -> None:
+    def __init__(self, camera: Camera, clip_buffer: ClipBuffer) -> None:
         self.camera = camera
         self.clip_buffer = clip_buffer
         # A clip names its sensor, and the clips come from one channel.
         sensor_id = camera._sensors[0].sensor_uuid if camera._sensors else None
         self.uploader = ClipUploader(
-            self, clip_buffer, user_agent=user_agent, sensor_id=sensor_id
+            self, clip_buffer, user_agent=self._user_agent, sensor_id=sensor_id
         )
         # The subject of the certificate request.
         self._common_name = (
@@ -218,6 +240,25 @@ class BufferController:
             char.override_properties({PROP_ADMIN_ONLY_ACCESS: [ADMIN_ONLY_WRITE]})
         self._publishing_point_char.delegate = _PublishingPointDelegate(self)
         self.restore()
+
+    def _user_agent(self) -> str:
+        """The ``User-Agent`` of the uploads."""
+        info = self.camera.get_service("AccessoryInformation")
+
+        def value(name: str) -> str:
+            if info is None:
+                return ""
+            try:
+                return str(info.get_characteristic(name).value or "")
+            except ValueError:
+                return ""
+
+        return ingest.user_agent(
+            f"HAP-python/{__version__}",
+            value("Manufacturer"),
+            value("Model"),
+            value("FirmwareRevision"),
+        )
 
     # --- State ---------------------------------------------------------------
 

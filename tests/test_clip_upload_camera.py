@@ -876,8 +876,8 @@ async def test_user_agent_without_an_information_service(
     assert info is not None
     model = info.get_characteristic("Model")
     info.characteristics.remove(model)
-    unknown = rig.camera._clip_upload_user_agent()
+    unknown = rig.controller._user_agent()
     assert unknown == f"HKSV/3.0 HAP-python/{__version__} (Vendor; unknown; 1.2.3)"
     monkeypatch.setattr(rig.camera, "get_service", lambda _: None)
-    unknown = rig.camera._clip_upload_user_agent()
+    unknown = rig.controller._user_agent()
     assert unknown == (f"HKSV/3.0 HAP-python/{__version__} (unknown; unknown; unknown)")

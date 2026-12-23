@@ -35,7 +35,7 @@ from .clip_hub import (
 from .media_peer import wait_until
 
 
-async def test_verdict(controller: cb.BufferController) -> None:
+async def test_verdict(controller: cb.ClipUploadController) -> None:
     char = controller._activity_char
     status, answer = await write(controller, char, activity_value(), response=False)
     assert (status, answer) == (0, None)
@@ -46,7 +46,7 @@ async def test_verdict(controller: cb.BufferController) -> None:
 
 
 async def test_upload(
-    controller: cb.BufferController, uploader: Mock, hub: Hub
+    controller: cb.ClipUploadController, uploader: Mock, hub: Hub
 ) -> None:
     await hub.provision(controller)
     char = controller._upload_char
@@ -90,7 +90,7 @@ async def test_upload(
 
 
 async def test_clip_outlives_a_new_publishing_point(
-    controller: cb.BufferController, uploader: Mock, hub: Hub
+    controller: cb.ClipUploadController, uploader: Mock, hub: Hub
 ) -> None:
     """A hub can provision again in the middle of an event."""
     await hub.provision(controller)
@@ -111,7 +111,7 @@ async def test_clip_outlives_a_new_publishing_point(
 
 
 async def test_upload_started_and_stopped_at_once(
-    controller: cb.BufferController, uploader: Mock, hub: Hub
+    controller: cb.ClipUploadController, uploader: Mock, hub: Hub
 ) -> None:
     await hub.provision(controller)
     session = os.urandom(8)
@@ -124,7 +124,7 @@ async def test_upload_started_and_stopped_at_once(
 
 
 async def test_repeated_stop_without_time_changes_nothing(
-    controller: cb.BufferController, uploader: Mock, hub: Hub
+    controller: cb.ClipUploadController, uploader: Mock, hub: Hub
 ) -> None:
     """Verify a Stop that names no time and no action stops the clip once."""
     await hub.provision(controller)
@@ -151,7 +151,7 @@ async def test_repeated_stop_without_time_changes_nothing(
 
 @pytest.mark.parametrize("data", [b"", item(1, b"s"), upload_value(b"s", 9), "%%%"])
 async def test_malformed_upload_command(
-    controller: cb.BufferController, uploader: Mock, hub: Hub, data: bytes | str
+    controller: cb.ClipUploadController, uploader: Mock, hub: Hub, data: bytes | str
 ) -> None:
     await hub.provision(controller)
     status, answer = await write(controller, controller._upload_char, data)
@@ -162,7 +162,7 @@ async def test_malformed_upload_command(
 
 @pytest.mark.parametrize("missing", ["certificate", "camera key", "publishing point"])
 async def test_upload_is_refused_until_provisioned(
-    controller: cb.BufferController,
+    controller: cb.ClipUploadController,
     uploader: Mock,
     hub: Hub,
     missing: str,
@@ -190,7 +190,7 @@ async def test_upload_is_refused_until_provisioned(
 
 
 async def test_start_after_a_failed_clip_begins_another(
-    controller: cb.BufferController, uploader: Mock, hub: Hub
+    controller: cb.ClipUploadController, uploader: Mock, hub: Hub
 ) -> None:
     """Verify a failed clip does not answer the Start of its session again."""
     await hub.provision(controller)
@@ -208,7 +208,7 @@ async def test_start_after_a_failed_clip_begins_another(
 
 
 async def test_failed_clip_leaves_the_other_clips_alone(
-    controller: cb.BufferController, uploader: Mock, hub: Hub
+    controller: cb.ClipUploadController, uploader: Mock, hub: Hub
 ) -> None:
     await hub.provision(controller)
     one, two = upload_value(b"session1", 1), upload_value(b"session2", 1)
@@ -226,7 +226,7 @@ CUT = NTP + 300 * SECOND
 
 
 async def _cut_clip(
-    controller: cb.BufferController, uploader: Mock, hub: Hub, session_id: bytes
+    controller: cb.ClipUploadController, uploader: Mock, hub: Hub, session_id: bytes
 ) -> tuple[cb.BufferUpload, cb.BufferUpload]:
     """A clip a hub started and the clip the camera carries it on in."""
     await hub.provision(controller)
@@ -238,7 +238,7 @@ async def _cut_clip(
 
 @pytest.mark.parametrize("off", [0, SECOND // 8, -SECOND // 8])
 async def test_hub_cut_joins_the_clip_the_camera_carried_on(
-    controller: cb.BufferController, uploader: Mock, hub: Hub, off: int
+    controller: cb.ClipUploadController, uploader: Mock, hub: Hub, off: int
 ) -> None:
     """Verify a hub's Stop and Start at a cut the camera made start no clip."""
     old, new = os.urandom(8), os.urandom(8)
@@ -272,7 +272,7 @@ async def test_hub_cut_joins_the_clip_the_camera_carried_on(
 
 @pytest.mark.parametrize("command", [2, 3])
 async def test_stop_at_the_cut_without_a_start_ends_the_clip(
-    controller: cb.BufferController,
+    controller: cb.ClipUploadController,
     uploader: Mock,
     hub: Hub,
     monkeypatch: pytest.MonkeyPatch,
@@ -294,7 +294,7 @@ async def test_stop_at_the_cut_without_a_start_ends_the_clip(
 
 @pytest.mark.parametrize("end", ["joined", "ended", "reset"])
 async def test_stop_at_the_cut_waits_for_the_start(
-    controller: cb.BufferController,
+    controller: cb.ClipUploadController,
     uploader: Mock,
     hub: Hub,
     monkeypatch: pytest.MonkeyPatch,
@@ -319,7 +319,7 @@ async def test_stop_at_the_cut_waits_for_the_start(
 
 
 async def test_cut_leaves_the_other_clips_alone(
-    controller: cb.BufferController, uploader: Mock, hub: Hub
+    controller: cb.ClipUploadController, uploader: Mock, hub: Hub
 ) -> None:
     await hub.provision(controller)
     assert await command_upload(controller, upload_value(b"session1", 1)) == 1
@@ -334,7 +334,7 @@ async def test_cut_leaves_the_other_clips_alone(
 
 
 async def test_stop_after_the_cut_ends_the_clip_the_camera_carried_on(
-    controller: cb.BufferController, uploader: Mock, hub: Hub
+    controller: cb.ClipUploadController, uploader: Mock, hub: Hub
 ) -> None:
     old, new = os.urandom(8), os.urandom(8)
     first, follow = await _cut_clip(controller, uploader, hub, old)
@@ -350,7 +350,7 @@ async def test_stop_after_the_cut_ends_the_clip_the_camera_carried_on(
 
 
 async def test_cut_takes_over_a_stop_written_before_it(
-    controller: cb.BufferController, uploader: Mock, hub: Hub
+    controller: cb.ClipUploadController, uploader: Mock, hub: Hub
 ) -> None:
     """Verify a Stop past the clip's bound ends the clip that carries it on."""
     await hub.provision(controller)
@@ -368,7 +368,7 @@ async def test_cut_takes_over_a_stop_written_before_it(
 
 
 async def test_start_before_the_cut_starts_its_own_clip(
-    controller: cb.BufferController, uploader: Mock, hub: Hub
+    controller: cb.ClipUploadController, uploader: Mock, hub: Hub
 ) -> None:
     first, follow = await _cut_clip(controller, uploader, hub, os.urandom(8))
     start = CUT - 10 * SECOND
@@ -381,7 +381,7 @@ async def test_start_before_the_cut_starts_its_own_clip(
 
 @pytest.mark.parametrize("end", ["stopped", "failed", "reset"])
 async def test_ended_clip_is_not_joined(
-    controller: cb.BufferController, uploader: Mock, hub: Hub, end: str
+    controller: cb.ClipUploadController, uploader: Mock, hub: Hub, end: str
 ) -> None:
     _, follow = await _cut_clip(controller, uploader, hub, os.urandom(8))
     if end == "stopped":
@@ -397,7 +397,7 @@ async def test_ended_clip_is_not_joined(
 
 
 async def test_start_and_stop_joins_and_ends_the_clip(
-    controller: cb.BufferController, uploader: Mock, hub: Hub
+    controller: cb.ClipUploadController, uploader: Mock, hub: Hub
 ) -> None:
     """Verify the clip the camera carried on ends if one command does both."""
     old, new = os.urandom(8), os.urandom(8)
@@ -414,7 +414,7 @@ async def test_start_and_stop_joins_and_ends_the_clip(
 
 
 async def test_start_and_stop_for_a_clip_that_runs_stops_it(
-    controller: cb.BufferController, uploader: Mock, hub: Hub
+    controller: cb.ClipUploadController, uploader: Mock, hub: Hub
 ) -> None:
     await hub.provision(controller)
     session = os.urandom(8)
@@ -430,7 +430,7 @@ async def test_start_and_stop_for_a_clip_that_runs_stops_it(
 
 
 async def test_clip_cut_twice(
-    controller: cb.BufferController, uploader: Mock, hub: Hub
+    controller: cb.ClipUploadController, uploader: Mock, hub: Hub
 ) -> None:
     """Verify each Session ID answers for the parts from its own Start on."""
     old, new = os.urandom(8), os.urandom(8)
@@ -455,7 +455,7 @@ async def test_clip_cut_twice(
 
 
 async def test_stop_before_the_cut_ends_the_clip_the_camera_carried_on(
-    controller: cb.BufferController, uploader: Mock, hub: Hub
+    controller: cb.ClipUploadController, uploader: Mock, hub: Hub
 ) -> None:
     """Verify a late Stop for a time before the cut stops what follows the cut.
 
@@ -478,7 +478,7 @@ async def test_stop_before_the_cut_ends_the_clip_the_camera_carried_on(
 
 
 async def test_stop_before_an_earlier_cut_ends_the_newest_clip(
-    controller: cb.BufferController, uploader: Mock, hub: Hub
+    controller: cb.ClipUploadController, uploader: Mock, hub: Hub
 ) -> None:
     old = os.urandom(8)
     first, second = await _cut_clip(controller, uploader, hub, old)
@@ -499,7 +499,7 @@ async def test_stop_before_an_earlier_cut_ends_the_newest_clip(
     ],
 )
 async def test_only_a_start_at_the_cut_joins(
-    controller: cb.BufferController,
+    controller: cb.ClipUploadController,
     uploader: Mock,
     hub: Hub,
     start: int | None,
@@ -522,7 +522,7 @@ async def test_only_a_start_at_the_cut_joins(
 
 
 async def test_start_the_uploader_does_not_take_is_refused(
-    controller: cb.BufferController, uploader: Mock, hub: Hub
+    controller: cb.ClipUploadController, uploader: Mock, hub: Hub
 ) -> None:
     await hub.provision(controller)
     session = os.urandom(8)
@@ -538,7 +538,7 @@ async def test_start_the_uploader_does_not_take_is_refused(
 
 
 async def test_upload_sessions_are_bounded(
-    controller: cb.BufferController, uploader: Mock, hub: Hub
+    controller: cb.ClipUploadController, uploader: Mock, hub: Hub
 ) -> None:
     """Verify the oldest sessions are forgotten, but none whose clip runs."""
     await hub.provision(controller)

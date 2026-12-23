@@ -19,7 +19,7 @@ has not started by then is reported as failed.
 A session holds at most five minutes. The uploader ends a clip where its
 next fragment would end later than that after the clip's start and carries
 the recording on at once in a new clip, under a new session number it takes
-from the controller, see :meth:`.BufferController.continue_upload`.
+from the controller, see :meth:`.ClipUploadController.continue_upload`.
 
 Observed with home hubs on tvOS 27: clips sent this way, of fragments about
 5 s long, appear in the Home app. The order of the objects, the longest clip
@@ -47,7 +47,7 @@ if TYPE_CHECKING:
 
     from pyhap.media.clip_buffer import Clip, ClipBuffer, ClipFragment
 
-    from .controller import BufferController
+    from .controller import ClipUploadController
     from .credentials import UploadCredentials
     from .sessions import BufferUpload
 
@@ -159,7 +159,7 @@ class ClipUploader:
     that the clip has lost fragments: it is dropped and its session is
     reported as failed.
 
-    :param controller: The camera's buffer controller.
+    :param controller: The camera's upload controller.
     :param clip_buffer: The fragments of the camera's recordings.
     :param user_agent: Gives the ``User-Agent`` of the uploads, asked for
         each clip. A publishing point takes the form
@@ -167,19 +167,17 @@ class ClipUploader:
     :param sensor_id: The sensor the clips come from, stated in their
         multivariant playlist. ``None`` leaves it out.
     :param max_clip_seconds: The longest clip, in seconds.
-    :raises ImportError: The ``Recording`` extra is not installed.
     """
 
     def __init__(
         self,
-        controller: BufferController,
+        controller: ClipUploadController,
         clip_buffer: ClipBuffer,
         *,
         user_agent: Callable[[], str],
         sensor_id: uuid.UUID | None = None,
         max_clip_seconds: float = _MAX_CLIP_SECONDS,
     ) -> None:
-        ingest.require_http2()
         self.controller = controller
         self.clip_buffer = clip_buffer
         self.sensor_id = sensor_id

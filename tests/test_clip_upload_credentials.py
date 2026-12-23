@@ -61,7 +61,9 @@ from .clip_hub import (
 )
 
 
-async def test_services_start_unprovisioned(controller: cb.BufferController) -> None:
+async def test_services_start_unprovisioned(
+    controller: cb.ClipUploadController,
+) -> None:
     camera = controller.camera
     assert [service.display_name for service in camera.services[-3:]] == [
         "CameraBufferManagement",
@@ -90,7 +92,7 @@ async def test_services_start_unprovisioned(controller: cb.BufferController) -> 
 
 
 async def test_only_an_admin_provisions_the_camera(
-    controller: cb.BufferController, uploader: Mock, hub: Hub
+    controller: cb.ClipUploadController, uploader: Mock, hub: Hub
 ) -> None:
     """Verify a pairing without admin rights changes nothing a hub wrote."""
     driver = controller.camera.driver
@@ -124,7 +126,7 @@ async def test_only_an_admin_provisions_the_camera(
 
 
 async def test_only_an_admin_reads_the_publishing_point(
-    controller: cb.BufferController, hub: Hub
+    controller: cb.ClipUploadController, hub: Hub
 ) -> None:
     driver = controller.camera.driver
     pair(driver, USER, admin=False)
@@ -154,7 +156,9 @@ async def test_only_an_admin_reads_the_publishing_point(
 # --- Certificate request and certificate -------------------------------------
 
 
-async def test_certificate_request(controller: cb.BufferController, hub: Hub) -> None:
+async def test_certificate_request(
+    controller: cb.ClipUploadController, hub: Hub
+) -> None:
     public_key = await hub.request(controller)
     assert public_key.curve.name == "secp256r1"
     held = controller._credentials.client_key
@@ -189,7 +193,7 @@ async def test_certificate_request_subject(
 
 
 async def test_failed_certificate_request_leaves_no_key(
-    controller: cb.BufferController, hub: Hub
+    controller: cb.ClipUploadController, hub: Hub
 ) -> None:
     driver: Any = controller.camera.driver
     with patch.object(creds, "_certificate_request", side_effect=ValueError("no")):
@@ -222,7 +226,7 @@ async def test_certificate_request_names_the_first_sensor(
 
 @pytest.mark.parametrize("data", [b"", item(2, b"n"), b"\x01\x20short", "%%%"])
 async def test_malformed_certificate_request(
-    controller: cb.BufferController, data: bytes | str
+    controller: cb.ClipUploadController, data: bytes | str
 ) -> None:
     status, answer = await write(controller, controller._csr_char, data)
     assert (status, answer) == (INVALID, None)
@@ -230,7 +234,7 @@ async def test_malformed_certificate_request(
 
 
 async def test_certificate_request_signs_a_nonce_only(
-    controller: cb.BufferController, hub: Hub
+    controller: cb.ClipUploadController, hub: Hub
 ) -> None:
     """Verify the client key signs nothing that could be another message."""
     await hub.provision(controller)
@@ -246,7 +250,7 @@ async def test_certificate_request_signs_a_nonce_only(
         sign.assert_called_once()
 
 
-async def test_provisioning(controller: cb.BufferController, hub: Hub) -> None:
+async def test_provisioning(controller: cb.ClipUploadController, hub: Hub) -> None:
     public_key = await hub.request(controller)
     certificate = hub.certificate_value(public_key)
     with patch.object(Characteristic, "notify", autospec=True) as notify:
@@ -299,7 +303,7 @@ async def test_provisioning(controller: cb.BufferController, hub: Hub) -> None:
 
 
 async def test_repeated_writes_notify_nobody(
-    controller: cb.BufferController, hub: Hub
+    controller: cb.ClipUploadController, hub: Hub
 ) -> None:
     """A hub writes what the camera holds again and again."""
     await hub.provision(controller)
@@ -323,7 +327,7 @@ async def test_repeated_writes_notify_nobody(
 
 
 async def test_certificate_without_authority(
-    controller: cb.BufferController, hub: Hub
+    controller: cb.ClipUploadController, hub: Hub
 ) -> None:
     public_key = await hub.request(controller)
     status, _ = await write(
@@ -336,7 +340,7 @@ async def test_certificate_without_authority(
 
 
 async def test_certificate_of_another_authority_is_kept(
-    controller: cb.BufferController, hub: Hub, caplog: pytest.LogCaptureFixture
+    controller: cb.ClipUploadController, hub: Hub, caplog: pytest.LogCaptureFixture
 ) -> None:
     public_key = await hub.request(controller)
     other = ec.generate_private_key(ec.SECP256R1())
@@ -348,7 +352,7 @@ async def test_certificate_of_another_authority_is_kept(
 
 
 async def test_refused_certificates(
-    controller: cb.BufferController, hub: Hub, caplog: pytest.LogCaptureFixture
+    controller: cb.ClipUploadController, hub: Hub, caplog: pytest.LogCaptureFixture
 ) -> None:
     char = controller._certificate_char
     stranger = ec.generate_private_key(ec.SECP256R1()).public_key()
@@ -375,7 +379,9 @@ async def test_refused_certificates(
     ] == to_base64_str(good)
 
 
-async def test_cleared_certificate(controller: cb.BufferController, hub: Hub) -> None:
+async def test_cleared_certificate(
+    controller: cb.ClipUploadController, hub: Hub
+) -> None:
     await hub.provision(controller)
     with patch.object(Characteristic, "notify", autospec=True) as notify:
         for _ in range(3):
@@ -406,7 +412,7 @@ def test_certificate_end_of_an_older_cryptography() -> None:
 # --- Camera Key and publishing point -----------------------------------------
 
 
-async def test_camera_key(controller: cb.BufferController, hub: Hub) -> None:
+async def test_camera_key(controller: cb.ClipUploadController, hub: Hub) -> None:
     char = controller._key_char
     assert "pr" not in char.properties["Permissions"]
     for timed in (True, False):
@@ -445,7 +451,7 @@ async def test_camera_key(controller: cb.BufferController, hub: Hub) -> None:
     "name", ["_certificate_char", "_key_char", "_publishing_point_char"]
 )
 async def test_clear_of_what_is_not_held_saves_nothing(
-    controller: cb.BufferController, name: str
+    controller: cb.ClipUploadController, name: str
 ) -> None:
     with patch.object(controller, "_save") as save:
         assert (await write(controller, getattr(controller, name), b""))[0] == 0
@@ -454,7 +460,7 @@ async def test_clear_of_what_is_not_held_saves_nothing(
     assert needs_update(controller)
 
 
-async def test_publishing_point(controller: cb.BufferController, hub: Hub) -> None:
+async def test_publishing_point(controller: cb.ClipUploadController, hub: Hub) -> None:
     char = controller._publishing_point_char
     point = hub.publishing_point_value()
     assert (await write(controller, char, point))[0] == 0
@@ -477,7 +483,7 @@ async def test_publishing_point(controller: cb.BufferController, hub: Hub) -> No
 
 async def test_publishing_point_is_for_admins_only(
     tmp_path: pathlib.Path,
-    controller: cb.BufferController,
+    controller: cb.ClipUploadController,
     hub: Hub,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -486,7 +492,7 @@ async def test_publishing_point_is_for_admins_only(
     await hub.provision(controller)
     secret = to_base64_str(hub.publishing_point_value())
 
-    async def check(controller: cb.BufferController) -> None:
+    async def check(controller: cb.ClipUploadController) -> None:
         char = controller._publishing_point_char
         driver = controller.camera.driver
         # The first read must not leave its answer behind for the others.
@@ -512,7 +518,7 @@ async def test_publishing_point_is_for_admins_only(
 
 
 async def test_refused_publishing_points(
-    controller: cb.BufferController, hub: Hub, caplog: pytest.LogCaptureFixture
+    controller: cb.ClipUploadController, hub: Hub, caplog: pytest.LogCaptureFixture
 ) -> None:
     char = controller._publishing_point_char
     good = hub.publishing_point_value()
@@ -540,7 +546,7 @@ async def test_refused_publishing_points(
 
 @pytest.mark.parametrize("value", [0, False, None, [], {}])
 async def test_value_that_is_no_text_clears_nothing(
-    controller: cb.BufferController, hub: Hub, value: Any
+    controller: cb.ClipUploadController, hub: Hub, value: Any
 ) -> None:
     """Verify only the empty value clears what the hub provisioned."""
     await hub.provision(controller)
@@ -557,7 +563,7 @@ async def test_value_that_is_no_text_clears_nothing(
 
 
 async def test_certificate_in_its_last_week(
-    controller: cb.BufferController, hub: Hub
+    controller: cb.ClipUploadController, hub: Hub
 ) -> None:
     await hub.provision(controller, days=6.5)
     assert needs_update(controller)
@@ -568,7 +574,7 @@ async def test_certificate_in_its_last_week(
 
 
 async def test_needs_update_is_raised_in_time(
-    controller: cb.BufferController, hub: Hub
+    controller: cb.ClipUploadController, hub: Hub
 ) -> None:
     await hub.provision(controller, days=8)
     assert not needs_update(controller)
@@ -592,7 +598,7 @@ async def test_needs_update_is_raised_in_time(
 
 
 async def test_renewal_check_is_soon_when_due(
-    controller: cb.BufferController, hub: Hub
+    controller: cb.ClipUploadController, hub: Hub
 ) -> None:
     await hub.provision(controller, days=7.001)
     timer = controller._renewal_timer
@@ -602,7 +608,7 @@ async def test_renewal_check_is_soon_when_due(
 
 @pytest.mark.parametrize("renewed", ["certificate", "publishing point"])
 async def test_refused_credentials_raise_needs_update(
-    controller: cb.BufferController, hub: Hub, renewed: str
+    controller: cb.ClipUploadController, hub: Hub, renewed: str
 ) -> None:
     """Verify a hub is asked for new credentials once, until it writes them."""
     await hub.provision(controller)
@@ -639,7 +645,7 @@ async def test_refused_credentials_raise_needs_update(
 
 
 async def test_new_camera_key_leaves_credentials_refused(
-    controller: cb.BufferController, hub: Hub
+    controller: cb.ClipUploadController, hub: Hub
 ) -> None:
     """Verify a 401 counts if only the Camera Key changed during the clip."""
     await hub.provision(controller)
@@ -654,7 +660,7 @@ async def test_new_camera_key_leaves_credentials_refused(
 
 
 async def test_stop_ends_the_renewal_check(
-    controller: cb.BufferController, hub: Hub
+    controller: cb.ClipUploadController, hub: Hub
 ) -> None:
     await hub.provision(controller)
     timer = controller._renewal_timer
@@ -689,7 +695,7 @@ async def test_restart_checks_the_certificate_again(
 
 async def test_secrets_stay_out_of_logs_and_messages(
     tmp_path: pathlib.Path,
-    controller: cb.BufferController,
+    controller: cb.ClipUploadController,
     uploader: Mock,
     hub: Hub,
     caplog: pytest.LogCaptureFixture,

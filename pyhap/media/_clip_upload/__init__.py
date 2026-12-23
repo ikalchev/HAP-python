@@ -12,6 +12,6 @@ HomeKit Secure Video 17.99, Developer Preview. The ``upload`` of the
 * :mod:`.ingest` is the connection it sends them over.
 """
 
-from .controller import BufferController
+from .controller import ClipUploadController, check_option
 
-__all__ = ["BufferController"]
+__all__ = ["ClipUploadController", "check_option"]

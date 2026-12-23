@@ -77,14 +77,14 @@ def _event_command(command: int, **more: int) -> bytes:
     )
 
 
-async def _events(controller: cb.BufferController, value: bytes) -> list[bytes]:
+async def _events(controller: cb.ClipUploadController, value: bytes) -> list[bytes]:
     status, answer = await write(controller, controller._event_char, value)
     assert status == 0
     assert answer is not None
     return [event for _, event in hksv3.decode_items(answer)]
 
 
-async def test_event_queue(controller: cb.BufferController) -> None:
+async def test_event_queue(controller: cb.ClipUploadController) -> None:
     with patch.object(Characteristic, "notify", autospec=True) as notify:
         controller.motion_changed(True)
         controller.motion_changed(True)
@@ -122,7 +122,7 @@ async def test_event_queue(controller: cb.BufferController) -> None:
         assert status == INVALID
 
 
-async def test_event_queue_is_bounded(controller: cb.BufferController) -> None:
+async def test_event_queue_is_bounded(controller: cb.ClipUploadController) -> None:
     for number in range(events._MAX_EVENTS + 3):
         controller.session_started(reported_upload(number))
     assert len(controller._events.events) == events._MAX_EVENTS
@@ -130,7 +130,9 @@ async def test_event_queue_is_bounded(controller: cb.BufferController) -> None:
     await drain()
 
 
-async def test_motion_of_the_camera_is_queued(controller: cb.BufferController) -> None:
+async def test_motion_of_the_camera_is_queued(
+    controller: cb.ClipUploadController,
+) -> None:
     camera = controller.camera
     camera.set_motion_detected(True)
     camera.set_motion_detected(True)
@@ -142,7 +144,7 @@ async def test_motion_of_the_camera_is_queued(controller: cb.BufferController) -
 
 
 async def test_motion_from_another_thread_is_queued_in_the_loop(
-    controller: cb.BufferController,
+    controller: cb.ClipUploadController,
 ) -> None:
     """Verify the event queue is only changed in the driver's loop.
 
@@ -167,7 +169,7 @@ async def test_motion_from_another_thread_is_queued_in_the_loop(
 
 
 async def test_motion_after_the_loop_closed_is_dropped(
-    controller: cb.BufferController, caplog: pytest.LogCaptureFixture
+    controller: cb.ClipUploadController, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Verify a sensor's thread that outlives the loop does not fail."""
     caplog.set_level(logging.DEBUG)
@@ -183,7 +185,7 @@ async def test_motion_after_the_loop_closed_is_dropped(
 
 
 async def test_no_event_without_a_pairing(
-    controller: cb.BufferController, hub: Hub
+    controller: cb.ClipUploadController, hub: Hub
 ) -> None:
     """Verify nothing is queued or stored for a camera that is not paired."""
     await hub.provision(controller)
@@ -221,7 +223,7 @@ async def test_no_event_without_a_pairing(
 
 
 async def test_state_survives_a_restart(
-    tmp_path: pathlib.Path, controller: cb.BufferController, hub: Hub
+    tmp_path: pathlib.Path, controller: cb.ClipUploadController, hub: Hub
 ) -> None:
     await hub.provision(controller)
     controller.motion_changed(True)
@@ -261,7 +263,7 @@ async def test_state_survives_a_restart(
 
 
 async def test_state_is_restored_for_a_camera_built_with_its_aid(
-    driver: AccessoryDriver, controller: cb.BufferController, hub: Hub
+    driver: AccessoryDriver, controller: cb.ClipUploadController, hub: Hub
 ) -> None:
     await hub.provision(controller)
     camera = Camera(camera_options(), driver, "Cam", aid=1)
@@ -270,7 +272,9 @@ async def test_state_is_restored_for_a_camera_built_with_its_aid(
     assert not needs_update(restored)
 
 
-async def test_stored_state_is_json(controller: cb.BufferController, hub: Hub) -> None:
+async def test_stored_state_is_json(
+    controller: cb.ClipUploadController, hub: Hub
+) -> None:
     await hub.provision(controller)
     controller.session_failed(reported_upload(1))
     state = controller.camera.driver.state
@@ -314,7 +318,7 @@ async def test_stored_state_is_json(controller: cb.BufferController, hub: Hub) -
 @pytest.mark.usefixtures("time_numbers")
 async def test_damaged_state_is_asked_for_again(
     tmp_path: pathlib.Path,
-    controller: cb.BufferController,
+    controller: cb.ClipUploadController,
     hub: Hub,
     damage: dict[str, Any],
     kept: set[str],
@@ -341,7 +345,7 @@ async def test_damaged_state_is_asked_for_again(
 
 @pytest.mark.usefixtures("time_numbers")
 async def test_restored_backup_skips_the_numbers_used_since(
-    tmp_path: pathlib.Path, controller: cb.BufferController, hub: Hub
+    tmp_path: pathlib.Path, controller: cb.ClipUploadController, hub: Hub
 ) -> None:
     """Verify an old state file does not lead to numbers in use."""
     clock = 1_800_000_000
@@ -365,7 +369,7 @@ async def test_restored_backup_skips_the_numbers_used_since(
 @pytest.mark.parametrize("clock", [0, 5])
 @pytest.mark.usefixtures("time_numbers")
 async def test_wrong_clock_keeps_the_stored_number(
-    tmp_path: pathlib.Path, controller: cb.BufferController, hub: Hub, clock: int
+    tmp_path: pathlib.Path, controller: cb.ClipUploadController, hub: Hub, clock: int
 ) -> None:
     """Verify a clock that is not set yet does not lead back."""
     await hub.provision(controller)
@@ -377,7 +381,7 @@ async def test_wrong_clock_keeps_the_stored_number(
 
 
 async def test_certificate_of_a_lost_key_is_dropped(
-    tmp_path: pathlib.Path, controller: cb.BufferController, hub: Hub
+    tmp_path: pathlib.Path, controller: cb.ClipUploadController, hub: Hub
 ) -> None:
     await hub.provision(controller)
     driver = controller.camera.driver
@@ -413,7 +417,7 @@ async def test_nothing_is_stored_without_a_pairing(tmp_path: pathlib.Path) -> No
 
 
 async def test_last_unpair_forgets_everything(
-    controller: cb.BufferController, hub: Hub
+    controller: cb.ClipUploadController, hub: Hub
 ) -> None:
     camera = controller.camera
     driver = camera.driver
@@ -457,7 +461,7 @@ async def test_last_unpair_forgets_everything(
 
 
 async def test_pairings_removed_from_the_state_forget_everything(
-    controller: cb.BufferController, hub: Hub
+    controller: cb.ClipUploadController, hub: Hub
 ) -> None:
     """Verify an application may remove the pairings itself, like Home Assistant."""
     await hub.provision(controller)
@@ -481,7 +485,7 @@ async def test_pairings_removed_from_the_state_forget_everything(
 
 @pytest.mark.usefixtures("time_numbers")
 async def test_session_numbers_begin_at_the_current_time(
-    tmp_path: pathlib.Path, controller: cb.BufferController, hub: Hub
+    tmp_path: pathlib.Path, controller: cb.ClipUploadController, hub: Hub
 ) -> None:
     """Verify a camera that was unpaired or lost its state uses no number again."""
     clock = 1_800_000_000
@@ -500,7 +504,7 @@ async def test_session_numbers_begin_at_the_current_time(
 
 
 async def test_camera_before_its_driver_loaded_the_state(
-    tmp_path: pathlib.Path, controller: cb.BufferController, hub: Hub
+    tmp_path: pathlib.Path, controller: cb.ClipUploadController, hub: Hub
 ) -> None:
     """A camera built before add_accessory gets its state when it is added."""
     await hub.provision(controller)
@@ -522,7 +526,7 @@ async def test_camera_before_its_driver_loaded_the_state(
 
 @pytest.mark.parametrize("bridged", [False, True])
 async def test_nothing_is_saved_before_the_driver_loaded_the_state(
-    tmp_path: pathlib.Path, controller: cb.BufferController, hub: Hub, bridged: bool
+    tmp_path: pathlib.Path, controller: cb.ClipUploadController, hub: Hub, bridged: bool
 ) -> None:
     """Verify a camera that reports before it is added keeps the stored state.
 
@@ -575,7 +579,7 @@ async def test_nothing_is_saved_before_the_driver_loaded_the_state(
 
 def _bridged(
     driver: AccessoryDriver, camera_first: bool
-) -> tuple[Camera, cb.BufferController]:
+) -> tuple[Camera, cb.ClipUploadController]:
     """A camera on a bridge, added before or after the bridge is on its driver."""
     bridge = Bridge(driver, "Bridge")
     if not camera_first:

@@ -7,7 +7,7 @@ from typing import cast
 import pytest
 
 from pyhap.media import _cmaf as cmaf
-from pyhap.media._clip_upload.controller import BufferController
+from pyhap.media._clip_upload.controller import ClipUploadController
 from pyhap.media._clip_upload.credentials import UploadCredentials
 from pyhap.media._clip_upload.ingest import user_agent
 from pyhap.media._clip_upload.uploader import _TARGET_DURATION, ClipUploader
@@ -58,7 +58,7 @@ def credentials_of(pki: Pki, server: IngestServer) -> UploadCredentials:
 
 def uploader_of(controller: Controller) -> ClipUploader:
     return ClipUploader(
-        cast(BufferController, controller), ClipBuffer(), user_agent=lambda: AGENT
+        cast(ClipUploadController, controller), ClipBuffer(), user_agent=lambda: AGENT
     )
 
 

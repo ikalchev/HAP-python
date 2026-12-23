@@ -110,18 +110,18 @@ async def driver_fixture(tmp_path: pathlib.Path) -> AsyncIterator[AccessoryDrive
         yield driver
 
 
-def attach(camera: Camera, uploader: Mock | None = None) -> cb.BufferController:
+def attach(camera: Camera, uploader: Mock | None = None) -> cb.ClipUploadController:
     """The controller the upload option gives a camera, on a mocked uploader."""
     uploader = uploader or create_autospec(ClipUploader, instance=True)
     with patch.object(cb, "ClipUploader", return_value=uploader):
-        controller = cb.BufferController(camera, ClipBuffer(), lambda: "test")
+        controller = cb.ClipUploadController(camera, ClipBuffer())
     camera._clip_upload = controller
     return controller
 
 
 def build_camera(
     driver: AccessoryDriver, uploader: Mock | None = None
-) -> tuple[Camera, cb.BufferController]:
+) -> tuple[Camera, cb.ClipUploadController]:
     camera = Camera(camera_options(), driver, "Cam")
     controller = attach(camera, uploader)
     driver.add_accessory(camera)
@@ -135,7 +135,9 @@ def uploader_fixture() -> Mock:
 
 
 @pytest.fixture(name="controller")
-def controller_fixture(driver: AccessoryDriver, uploader: Mock) -> cb.BufferController:
+def controller_fixture(
+    driver: AccessoryDriver, uploader: Mock
+) -> cb.ClipUploadController:
     return build_camera(driver, uploader)[1]
 
 
@@ -152,7 +154,7 @@ async def drain() -> None:
 
 
 async def write(
-    controller: cb.BufferController,
+    controller: cb.ClipUploadController,
     char: Characteristic,
     data: bytes | str,
     *,
@@ -193,7 +195,7 @@ async def write(
 
 
 async def read_rep(
-    controller: cb.BufferController, char: Characteristic, client: uuid.UUID
+    controller: cb.ClipUploadController, char: Characteristic, client: uuid.UUID
 ) -> dict[str, Any]:
     """The answer to a read of one characteristic by ``client``."""
     camera = controller.camera
@@ -207,19 +209,19 @@ async def read_rep(
     return dict(rep)
 
 
-async def read(controller: cb.BufferController, char: Characteristic) -> Any:
+async def read(controller: cb.ClipUploadController, char: Characteristic) -> Any:
     """Read like a hub, with an admin pairing."""
     rep = await read_rep(controller, char, admin_of(controller.camera.driver))
     assert rep.get("status", 0) == 0
     return rep["value"]
 
 
-def needs_update(controller: cb.BufferController) -> bool:
+def needs_update(controller: cb.ClipUploadController) -> bool:
     """Whether the camera asks a hub for new credentials."""
     return bool(controller._status_char.value == NEEDS_UPDATE)
 
 
-def notified(controller: cb.BufferController, notify: Any) -> list[Characteristic]:
+def notified(controller: cb.ClipUploadController, notify: Any) -> list[Characteristic]:
     """The characteristics the controller notified of, in order.
 
     Not those the driver tells other connections of because a hub wrote them.
@@ -270,7 +272,7 @@ class Hub:
             .public_bytes(serialization.Encoding.DER)
         )
 
-    async def request(self, controller: cb.BufferController) -> Any:
+    async def request(self, controller: cb.ClipUploadController) -> Any:
         """Write a nonce, check the answer, return the request's public key."""
         nonce = os.urandom(32)
         status, answer = await write(controller, controller._csr_char, item(1, nonce))
@@ -300,7 +302,7 @@ class Hub:
         )
 
     async def provision(
-        self, controller: cb.BufferController, days: float = 60
+        self, controller: cb.ClipUploadController, days: float = 60
     ) -> None:
         """The four writes of a provisioning."""
         public_key = await self.request(controller)
@@ -346,7 +348,7 @@ def stop_value(session_id: bytes, stop: int) -> bytes:
     return upload_value(session_id, 3, None, t4=stop.to_bytes(8, "little"), t5=b"\x02")
 
 
-async def command_upload(controller: cb.BufferController, value: bytes) -> int:
+async def command_upload(controller: cb.ClipUploadController, value: bytes) -> int:
     """Write an upload command, return the Clip ID of the answer."""
     status, answer = await write(controller, controller._upload_char, value)
     assert status == 0
@@ -361,7 +363,7 @@ def activity_value(verdict: int = 1) -> bytes:
     )
 
 
-def restart(tmp_path: pathlib.Path, driver: AccessoryDriver) -> cb.BufferController:
+def restart(tmp_path: pathlib.Path, driver: AccessoryDriver) -> cb.ClipUploadController:
     """Save the state and build the camera again on a new driver."""
     driver.persist()
     return build_camera(make_driver(tmp_path))[1]

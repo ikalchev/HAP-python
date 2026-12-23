@@ -193,7 +193,7 @@ hub asks for to the hub's publishing point (see
 * The :class:`~pyhap.media.clip_recording.ClipRecordingMediaDelegate`
   records as every recording delegate does and also puts each dated fragment
   into its :class:`~pyhap.media.clip_buffer.ClipBuffer`.
-* The buffer controller owns what a hub provisions: client certificate,
+* The upload controller owns what a hub provisions: client certificate,
   Camera Key and publishing point. It keeps them in the accessory's stored
   state and takes the hub's Start and Stop.
 * The clip uploader cuts a clip out of the buffer for each Start and runs one

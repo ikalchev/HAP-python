@@ -45,7 +45,7 @@ from pyhap.camera_talkback import TalkbackReceiver, TalkbackReceiverProtocol
 from pyhap.camera_webrtc import WebRTCConfig, WebRTCController
 from pyhap.characteristic import Characteristic
 from pyhap.connection import HAPConnectionHandle
-from pyhap.const import CATEGORY_CAMERA, __version__
+from pyhap.const import CATEGORY_CAMERA
 from pyhap.context import CharReadContext, CharWriteContext
 from pyhap.delegates import CharacteristicDelegate
 from pyhap.service import Service
@@ -58,7 +58,7 @@ from pyhap.util import (
 )
 
 if TYPE_CHECKING:
-    from pyhap.media._clip_upload import BufferController
+    from pyhap.media._clip_upload import ClipUploadController
     from pyhap.media.clip_buffer import ClipBuffer
 
 # Seconds before arming a recording delegate is tried again, doubling up to
@@ -788,12 +788,15 @@ class Camera(Accessory):
         uploads = recording.get("upload") if isinstance(recording, dict) else None
         if uploads is not None and not isinstance(uploads, bool):
             raise TypeError("The upload of the recording option is True or False")
-        clip_buffer = (
-            self._check_clip_upload(recording_media, options) if uploads else None
-        )
+        clip_buffer: ClipBuffer | None = None
+        if uploads:
+            # The media package is optional, the option brings it in.
+            from pyhap.media import _clip_upload  # noqa: PLC0415
+
+            clip_buffer = _clip_upload.check_option(recording_media, options)
         self._recording_media: hds_recording.RecordingProducer | None = recording_media
         # Set with the upload of the recording option.
-        self._clip_upload: BufferController | None = None
+        self._clip_upload: ClipUploadController | None = None
         self._recording_media_running = False
         # What the delegate was last armed to; one task reconciles it.
         self._recording_media_armed = False
@@ -851,60 +854,8 @@ class Camera(Accessory):
         if clip_buffer is not None:
             from pyhap.media import _clip_upload  # noqa: PLC0415
 
-            self._clip_upload = _clip_upload.BufferController(
-                self, clip_buffer, self._clip_upload_user_agent
-            )
+            self._clip_upload = _clip_upload.ClipUploadController(self, clip_buffer)
         self._restore_hksv3_state()
-
-    def _check_clip_upload(
-        self, recording: Any, options: dict[str, Any]
-    ) -> "ClipBuffer":
-        """Refuse an upload of the ``recording`` option that cannot work.
-
-        :return: The fragments the clips are cut from.
-        :raises TypeError: ``recording``, the delegate of the option, is no
-            :class:`~pyhap.media.clip_recording.ClipRecordingProducer`.
-        :raises ValueError: The camera cannot upload what it records.
-        :raises ImportError: The ``Recording`` extra is not installed.
-        """
-        # The media package is optional, the option brings it in.
-        from pyhap.media._clip_upload import ingest  # noqa: PLC0415
-        from pyhap.media.clip_buffer import ClipBuffer  # noqa: PLC0415
-
-        clip_buffer = getattr(recording, "clip_buffer", None)
-        if not isinstance(clip_buffer, ClipBuffer):
-            raise TypeError(
-                "The upload of the recording option needs a delegate that keeps "
-                "its clips, such as ClipRecordingMediaDelegate"
-            )
-        if len(options.get("sensors") or ()) > 1:
-            # A clip names its sensor, and the clips come from one channel.
-            raise ValueError(
-                "The upload of the recording option takes a camera with one sensor"
-            )
-        ingest.require_http2()
-        return clip_buffer
-
-    def _clip_upload_user_agent(self) -> str:
-        """The ``User-Agent`` of the camera's clip uploads."""
-        from pyhap.media._clip_upload import ingest  # noqa: PLC0415
-
-        info = self.get_service("AccessoryInformation")
-
-        def value(name: str) -> str:
-            if info is None:
-                return ""
-            try:
-                return str(info.get_characteristic(name).value or "")
-            except ValueError:
-                return ""
-
-        return ingest.user_agent(
-            f"HAP-python/{__version__}",
-            value("Manufacturer"),
-            value("Model"),
-            value("FirmwareRevision"),
-        )
 
     def _records_over_hds(self) -> bool:
         """Whether the camera makes HDS recordings, by delegate or override."""

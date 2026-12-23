@@ -17,7 +17,7 @@ import pytest
 
 from pyhap.media import _cmaf as cmaf
 from pyhap.media._clip_upload import ingest, uploader as clip_upload
-from pyhap.media._clip_upload.controller import BufferController
+from pyhap.media._clip_upload.controller import ClipUploadController
 from pyhap.media._clip_upload.credentials import UploadCredentials
 from pyhap.media._clip_upload.ingest import IngestError, PutResult
 from pyhap.media._clip_upload.sessions import BufferUpload
@@ -73,7 +73,7 @@ def payload(index: int) -> bytes:
 
 @dataclass
 class Controller:
-    """The part of a buffer controller an uploader uses."""
+    """The part of an upload controller an uploader uses."""
 
     log: Log
     number: int = 100
@@ -167,7 +167,7 @@ class Bench:
         options.setdefault("user_agent", self.agent)
         options.setdefault("sensor_id", SENSOR)
         uploader = ClipUploader(
-            cast(BufferController, self.controller), ClipBuffer(), **options
+            cast(ClipUploadController, self.controller), ClipBuffer(), **options
         )
         uploader._connect = self.connect
         return uploader
@@ -1128,17 +1128,6 @@ async def test_failing_close_is_not_fatal(
 
 
 # --- The real connection -----------------------------------------------------
-
-
-def test_uploader_needs_the_recording_extra(
-    bench: Bench, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def missing() -> None:
-        raise ImportError("Uploading clips needs the Recording extra")
-
-    monkeypatch.setattr(ingest, "_httpx", missing)
-    with pytest.raises(ImportError, match="Recording extra"):
-        bench.make()
 
 
 def test_closing_playlist_has_time_for_a_new_connection() -> None:
