@@ -181,6 +181,8 @@ override of ``handle_recording_stream`` has to yield the packets of the
 default: the clips are cut from what the default records. Only cameras with
 ``multi_tier`` were tried with home hubs.
 
+* The camera sends to the publishing point's host only, over HTTP/2 with
+  mutual TLS. It follows no redirect and uses no proxy from the environment.
 * An object that does not arrive is sent again for about half a minute, e.g.
   while a router restarts, and for about a minute and a half if the
   publishing point takes the connection but does not answer. After that, or
@@ -188,9 +190,9 @@ default: the clips are cut from what the default records. Only cameras with
   reported to the hub as a failed session, with a warning in the log. If the
   publishing point still takes it, a closing playlist ends the clip with
   what was sent. Nothing is kept or sent again later.
-* A fragment is one object, so its size is limited: the HAP-NodeJS write-up
-  of the protocol saw 9.1 MB taken and 11.9 MB refused (``413``), which
-  drops the clip. A fragment is as long as the channel's IRAP interval. At
+* A fragment is one object, so its size is limited: the `HAP-NodeJS
+  write-up of the protocol`_ saw 9.1 MB taken and 11.9 MB refused (``413``),
+  which drops the clip. A fragment is as long as the channel's IRAP interval. At
   4 s that is about 18 Mbit/s, at 10 s about 7 Mbit/s.
 * If the publishing point refuses the credentials (``401``), the camera asks
   the hub for new ones.
@@ -270,6 +272,8 @@ controller yourself:
 
 Such a camera keeps its ``video`` and ``audio`` options: only the ``upload``
 option lets a camera leave them out.
+
+.. _HAP-NodeJS write-up of the protocol: https://github.com/homebridge/HAP-NodeJS/blob/latest/guides/HKSV3Protocol.md
 
 :attr:`~pyhap.camera.Camera.recording_active` and
 :attr:`~pyhap.camera.Camera.recording_audio_active` tell whether the hub turned

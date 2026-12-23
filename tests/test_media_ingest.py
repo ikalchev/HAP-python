@@ -1,4 +1,4 @@
-"""Tests for pyhap.media.ingest against a local HTTP/2 server with mutual TLS."""
+"""Tests for pyhap.media._ingest against a local HTTP/2 server with mutual TLS."""
 
 from __future__ import annotations
 
@@ -23,8 +23,8 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 import pytest
 
-from pyhap.media import MediaError, ingest as ingest_module
-from pyhap.media.ingest import (
+from pyhap.media import MediaError, _ingest as ingest_module
+from pyhap.media._ingest import (
     DEFAULT_RETRY_DELAY,
     DEFAULT_RETRY_TIME,
     DEFAULT_TIMEOUT,
@@ -450,8 +450,8 @@ async def test_retry_delay_doubles_up_to_a_bound(
         raise TimeoutError
 
     async with pki.client(server.url(), retry_delay=1.0, retry_time=30.0) as client:
-        monkeypatch.setattr("pyhap.media.ingest.asyncio.wait_for", wait_for)
-        monkeypatch.setattr("pyhap.media.ingest.time.monotonic", lambda: now)
+        monkeypatch.setattr("pyhap.media._ingest.asyncio.wait_for", wait_for)
+        monkeypatch.setattr("pyhap.media._ingest.time.monotonic", lambda: now)
         result = await client.put("s/segment_1001.m4s", b"data", "video/mp4")
         monkeypatch.undo()
     assert waits == [1.0, 2.0, 4.0, MAX_RETRY_DELAY, MAX_RETRY_DELAY]
@@ -552,7 +552,7 @@ async def test_error_httpx_does_not_wrap_is_retried(
     error: Exception,
 ) -> None:
     """Test an error of the layers below costs a retry, not the object."""
-    caplog.set_level(logging.DEBUG, logger="pyhap.media.ingest")
+    caplog.set_level(logging.DEBUG, logger="pyhap.media._ingest")
     handle = httpx.AsyncHTTPTransport.handle_async_request
     errors = [error]
 
@@ -1153,7 +1153,7 @@ async def test_credentials_that_do_not_load(
     def fail(*_: Any) -> ssl.SSLContext:
         raise ssl.SSLError("no")
 
-    monkeypatch.setattr("pyhap.media.ingest._prepare", fail)
+    monkeypatch.setattr("pyhap.media._ingest._prepare", fail)
     async with pki.client(server.url()) as client:
         with pytest.raises(IngestError, match="credentials"):
             await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)
@@ -1201,17 +1201,3 @@ async def test_missing_extra(
 def test_user_agent(fields: tuple[str, str, str, str], expected: str) -> None:
     """Test the User-Agent form and that fields cannot break it."""
     assert user_agent(*fields) == expected
-
-
-def test_public_names() -> None:
-    """Test the module names what an application and the uploader use."""
-    names = set(ingest_module.__all__)
-    assert names >= {
-        "IngestClient",
-        "IngestError",
-        "PutResult",
-        "require_http2",
-        "user_agent",
-    }
-    assert all(hasattr(ingest_module, name) for name in names)
-    assert not [name for name in names if name.startswith("_")]

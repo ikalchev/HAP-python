@@ -21,9 +21,7 @@ provisions and calls a :class:`~pyhap.camera_buffer.BufferDelegate` with the
 hub's verdicts and upload commands. The upload itself is the delegate's job.
 :class:`~pyhap.media.clip_recording.ClipBufferDelegate` is a delegate that
 turns the commands into clips of the camera's recordings and hands each
-clip to a function, and
-:meth:`ClipUploader.upload <pyhap.media.clip_upload.ClipUploader.upload>`
-is the function that uploads it.
+clip to a function of yours.
 
 .. code-block:: python
 
@@ -34,8 +32,10 @@ is the function that uploads it.
 What the hub provisions is secret: the client key, the Camera Key and the
 path of the publishing point. The controller keeps them out of its log
 messages, its exceptions and the ``repr`` of its objects. They are stored in
-the accessory's state file, and the driver's debug log of a controller's
-requests shows every written value as it arrived, these included.
+the accessory's state file. Two loggers show them at debug level:
+``pyhap.hap_handler`` every value a controller writes, as it arrived, and
+``hpack``, the HTTP/2 library an upload goes through, the address of the
+publishing point. Keep both above debug level where logs are shared.
 
 Only a pairing with admin rights may provision the camera, write its
 commands and read the publishing point. The write of any other pairing is refused
@@ -75,20 +75,6 @@ Controller and delegate
 .. autoclass:: pyhap.camera_buffer.UploadCredentials
    :members:
 
-.. autodata:: pyhap.camera_buffer.STATE_KEY
-
-Values a hub writes
-===================
-
-.. autoclass:: pyhap.camera_buffer.ClientCertificate
-   :members:
-
-.. autoclass:: pyhap.camera_buffer.CameraKey
-   :members:
-
-.. autoclass:: pyhap.camera_buffer.PublishingPoint
-   :members:
-
 .. autoclass:: pyhap.camera_buffer.BufferActivity
    :members:
 
@@ -96,30 +82,6 @@ Values a hub writes
    :members:
    :undoc-members:
 
-.. autoclass:: pyhap.camera_buffer.BufferUploadCommand
-   :members:
-
-.. autoclass:: pyhap.camera_buffer.BufferUploadCommandType
-   :members:
-   :undoc-members:
-
 .. autoclass:: pyhap.camera_buffer.BufferStopAction
-   :members:
-   :undoc-members:
-
-.. autoclass:: pyhap.camera_buffer.BufferEventCommand
-   :members:
-
-.. autoclass:: pyhap.camera_buffer.BufferEventCommandType
-   :members:
-   :undoc-members:
-
-Values a camera answers
-=======================
-
-.. autoclass:: pyhap.camera_buffer.BufferEvent
-   :members:
-
-.. autoclass:: pyhap.camera_buffer.BufferEventType
    :members:
    :undoc-members:

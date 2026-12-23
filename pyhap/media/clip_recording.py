@@ -31,10 +31,9 @@ and hands out each clip as an iterator over its fragments::
 
     buffer = BufferController(camera, ClipBufferDelegate(recording.clips, on_clip))
 
-Nothing here uploads a clip:
-:meth:`ClipUploader.upload <pyhap.media.clip_upload.ClipUploader.upload>`
-is an ``on_clip`` that does, and ``"upload": True`` beside the ``delegate``
-wires all of it, also for a :class:`ClipRecordingProducer` of your own.
+Nothing here uploads a clip. ``"upload": True`` beside the ``delegate`` does,
+with a :class:`~pyhap.media.clip_upload.ClipUploader` as the ``on_clip``, and
+builds the rest too, also for a :class:`ClipRecordingProducer` of your own.
 
 Observed with home hubs on tvOS 27: a hub takes H.265 over the data stream
 if the sample entry is ``hvc1``, and counts the time of a fragment from the
@@ -61,8 +60,8 @@ from pyhap.hds_recording import (
     fmp4_recording_segments,
 )
 
-from . import cmaf
-from .clip_buffer import NTP_SECOND, Clip, ClipBuffer
+from . import _cmaf as cmaf
+from .clip_buffer import _NTP_SECOND, Clip, ClipBuffer
 from .recording import MAX_BUFFER_BYTES, passthrough_ffmpeg_args
 from .recording_delegate import (
     DEFAULT_FIRST_VIDEO_TIMEOUT,
@@ -77,25 +76,22 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 __all__ = [
-    "CLIP_RETENTION",
     "ClipBufferDelegate",
     "ClipRecordingMediaDelegate",
     "ClipRecordingProducer",
-    "DatedFragment",
-    "FragmentDater",
 ]
 
 # Seconds the fragments of a recording are kept after it ended, for commands
 # of the hub that come late.
-CLIP_RETENTION = 60.0
+_CLIP_RETENTION = 60.0
 # The fragmented MP4 a recording may hold while the hub reads it. The video
 # is the channel's, so a fragment is as large as the channel makes it, up to
 # the largest a recording takes, and the prebuffer comes on top in one burst.
-MAX_PENDING_CLIP_OUTPUT = _MAX_FRAGMENT_SIZE + MAX_BUFFER_BYTES
+_MAX_PENDING_CLIP_OUTPUT = _MAX_FRAGMENT_SIZE + MAX_BUFFER_BYTES
 
 
 @dataclass(frozen=True)
-class DatedFragment:
+class _DatedFragment:
     """A fragment that states when it was recorded.
 
     :ivar start: The 64-bit NTP timestamp it begins at.
@@ -108,7 +104,7 @@ class DatedFragment:
     data: bytes
 
 
-class FragmentDater:
+class _FragmentDater:
     """Puts the ``prft`` box in front of the fragments of one recording.
 
     The first fragment begins at the recording's origin, the wall clock
@@ -138,7 +134,7 @@ class FragmentDater:
         self._first: tuple[int, int] | None = None
         self._next_ticks = 0
 
-    def date(self, fragment: bytes) -> DatedFragment:
+    def date(self, fragment: bytes) -> _DatedFragment:
         """Date the next fragment, a ``moof`` and its ``mdat`` box.
 
         :raises CmafError: The fragment is malformed or holds no video.
@@ -157,11 +153,11 @@ class FragmentDater:
                 logger.debug("Recording without an origin, dated by its arrival")
             self._first = (cmaf.ntp_time(origin), ticks)
         first_ntp, first_ticks = self._first
-        start = first_ntp + (ticks - first_ticks) * NTP_SECOND // timescale
+        start = first_ntp + (ticks - first_ticks) * _NTP_SECOND // timescale
         # A timestamp has 64 bits: past the end of an NTP era it wraps.
         start %= 1 << 64
         prft = cmaf.prft_box(start, ticks, self._video.track_id)
-        return DatedFragment(start, info.duration, prft + fragment)
+        return _DatedFragment(start, info.duration, prft + fragment)
 
 
 class ClipRecordingProducer(RecordingProducer, Protocol):
@@ -213,7 +209,7 @@ class ClipRecordingMediaDelegate(RecordingMediaDelegate):
         prebuffer_ms: int = DEFAULT_PREBUFFER_MS,
         ffmpeg: str | None = None,
         clips: ClipBuffer | None = None,
-        retention: float = CLIP_RETENTION,
+        retention: float = _CLIP_RETENTION,
         first_video_timeout: float = DEFAULT_FIRST_VIDEO_TIMEOUT,
     ) -> None:
         """Configure the delegate; :meth:`arm` starts buffering.
@@ -251,7 +247,7 @@ class ClipRecordingMediaDelegate(RecordingMediaDelegate):
         )
 
     def _output_limit(self) -> tuple[int, str]:
-        limit = MAX_PENDING_CLIP_OUTPUT
+        limit = _MAX_PENDING_CLIP_OUTPUT
         return limit, (
             f"more than {limit >> 20} MiB of the recording "
             "wait for the hub to read them"
@@ -260,14 +256,14 @@ class ClipRecordingMediaDelegate(RecordingMediaDelegate):
     async def _packets(
         self, reader: ByteReader, origin: Callable[[], float | None]
     ) -> AsyncGenerator[RecordingPacket, None]:
-        dater: FragmentDater | None = None
+        dater: _FragmentDater | None = None
         # The buffer holds one recording. Once another one began there, or
         # the delegate closed, this one's fragments go to the hub only.
         recording = object()
         try:
             async for segment in fmp4_recording_segments(reader):
                 if dater is None:
-                    dater = FragmentDater(cmaf.parse_init(segment), origin)
+                    dater = _FragmentDater(cmaf.parse_init(segment), origin)
                     self._cancel_expiry()
                     self._current = recording
                     self.clips.begin(segment)

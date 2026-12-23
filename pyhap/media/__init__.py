@@ -24,8 +24,12 @@ class MediaError(Exception):
 
 
 if TYPE_CHECKING:
-    from .clip_buffer import Clip, ClipBuffer
-    from .clip_recording import ClipBufferDelegate, ClipRecordingMediaDelegate
+    from .clip_buffer import Clip, ClipBuffer, ClipEnd, ClipFragment
+    from .clip_recording import (
+        ClipBufferDelegate,
+        ClipRecordingMediaDelegate,
+        ClipRecordingProducer,
+    )
     from .clip_upload import ClipUploader
     from .ffmpeg import FFmpegInput, FFmpegSourceProvider
     from .multi_tier import MultiTierSender
@@ -60,7 +64,10 @@ __all__ = [
     "Clip",
     "ClipBuffer",
     "ClipBufferDelegate",
+    "ClipEnd",
+    "ClipFragment",
     "ClipRecordingMediaDelegate",
+    "ClipRecordingProducer",
     "ClipUploader",
     "FFmpegInput",
     "FFmpegSourceProvider",
@@ -95,7 +102,10 @@ _LAZY = {
     "Clip": "clip_buffer",
     "ClipBuffer": "clip_buffer",
     "ClipBufferDelegate": "clip_recording",
+    "ClipEnd": "clip_buffer",
+    "ClipFragment": "clip_buffer",
     "ClipRecordingMediaDelegate": "clip_recording",
+    "ClipRecordingProducer": "clip_recording",
     "ClipUploader": "clip_upload",
     "FFmpegInput": "ffmpeg",
     "FFmpegSourceProvider": "ffmpeg",

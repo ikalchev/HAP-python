@@ -26,8 +26,9 @@ time on, until :meth:`Clip.stop` says where the clip ends::
 
 This is logic only, it does no I/O.
 
-The times are 64-bit NTP timestamps on the clock of the recording: the time
-its first fragment states plus the media time since. That is how home hubs
+The times are 64-bit NTP timestamps, seconds since 1900 in the upper 32 bits
+and the fraction in the lower, on the clock of the recording: the time its
+first fragment states plus the media time since. That is how home hubs
 on tvOS 27 were seen to count, whatever the later fragments state. What the
 hub's commands mean follows the HAP-NodeJS write-up of the protocol
 (``guides/HKSV3Protocol.md``) and the same observation.
@@ -40,61 +41,51 @@ from collections import deque
 from collections.abc import AsyncGenerator
 import contextlib
 from dataclasses import dataclass
+from enum import StrEnum
 import logging
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
-    "DEFAULT_MAX_BYTES",
-    "DEFAULT_MAX_SECONDS",
-    "ENDED_BEHIND",
-    "ENDED_CLOSED",
-    "ENDED_NEW_RECORDING",
-    "ENDED_NO_RECORDING",
-    "ENDED_OTHER_RECORDING",
-    "ENDED_RECORDING",
-    "ENDED_STOPPED",
-    "ENDED_TIMEOUT",
-    "FRAGMENT_TIMEOUT",
-    "NTP_SECOND",
-    "STOP_GRACE",
-    "TOLERANCE",
     "Clip",
     "ClipBuffer",
+    "ClipEnd",
     "ClipFragment",
 ]
 
 # One second of a 64-bit NTP timestamp.
-NTP_SECOND = 1 << 32
+_NTP_SECOND = 1 << 32
 # The fragments a buffer keeps: this many seconds and bytes of a recording.
-DEFAULT_MAX_SECONDS = 120.0
-DEFAULT_MAX_BYTES = 128 * 1024 * 1024
+_DEFAULT_MAX_SECONDS = 120.0
+_DEFAULT_MAX_BYTES = 128 * 1024 * 1024
 # A clip ends when its recording delivers no fragment for this long.
-FRAGMENT_TIMEOUT = 20.0
+_FRAGMENT_TIMEOUT = 20.0
 # How long a clip waits for the hub's stop once its recording has ended.
-STOP_GRACE = 2.0
+_STOP_GRACE = 2.0
 # A time this close to a fragment's edge counts as the edge. A hub adds up
 # the fragment lengths itself, so its times are off by a rounding error.
-TOLERANCE = 0.25
+_TOLERANCE = 0.25
 
-# Why a clip ended, the values of Clip.reason. After the first three the clip
-# has delivered what there was of the footage the hub asked for.
-# The hub stopped the clip.
-ENDED_STOPPED = "stopped"
-# Its recording ended and no stop came within the stop grace.
-ENDED_RECORDING = "the recording ended"
-# The next recording began before a stop came.
-ENDED_NEW_RECORDING = "a new recording began"
-# The buffer held no recording when the clip was cut: the clip is empty.
-ENDED_NO_RECORDING = "no recording"
-# The clip's start lies before the recording held began: the clip is empty.
-ENDED_OTHER_RECORDING = "its recording is gone"
-# The recording ran on but delivered no fragment within the fragment timeout.
-ENDED_TIMEOUT = "no fragment in time"
-# The clip held more unread fragments than it may, or nobody read it.
-ENDED_BEHIND = "the reader fell behind"
-# The clip, its iteration or the buffer was closed.
-ENDED_CLOSED = "closed"
+
+class ClipEnd(StrEnum):
+    """Why a clip ended."""
+
+    #: The hub stopped the clip.
+    STOPPED = "stopped"
+    #: Its recording ended and no stop came within the stop grace.
+    RECORDING_ENDED = "the recording ended"
+    #: The next recording began before a stop came.
+    NEW_RECORDING = "a new recording began"
+    #: The buffer held no recording when the clip was cut: it is empty.
+    NO_RECORDING = "no recording"
+    #: Its start lies before the recording held began: it is empty.
+    OTHER_RECORDING = "its recording is gone"
+    #: The recording ran on but delivered no fragment in time.
+    TIMEOUT = "no fragment in time"
+    #: It held more unread fragments than it may, or nobody read it.
+    BEHIND = "the reader fell behind"
+    #: The clip, its iteration or the buffer was closed.
+    CLOSED = "closed"
 
 
 @dataclass
@@ -118,12 +109,12 @@ class ClipFragment:
     @property
     def end(self) -> int:
         """The 64-bit NTP timestamp it ends at."""
-        return self.start + round(self.duration * NTP_SECOND)
+        return self.start + round(self.duration * _NTP_SECOND)
 
 
 def _edge(fragment: ClipFragment, tolerance: float) -> int:
     """``tolerance`` seconds as NTP time, at most half the fragment."""
-    return min(round(tolerance * NTP_SECOND), (fragment.end - fragment.start) // 2)
+    return min(round(tolerance * _NTP_SECOND), (fragment.end - fragment.start) // 2)
 
 
 class _Wake:
@@ -133,7 +124,7 @@ class _Wake:
 class _End:
     """Ends a clip's input."""
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: ClipEnd) -> None:
         self.reason = reason
 
 
@@ -179,7 +170,7 @@ class Clip:
         self._cut_with = 0
         self._first_seen = False
         self._input_closed = False
-        self._reason: str | None = None
+        self._reason: ClipEnd | None = None
         self._iterating = False
         self._unread: asyncio.TimerHandle | None = None
         # The newest fragment delivered while no stop was known, unless it
@@ -202,13 +193,13 @@ class Clip:
         return self._stopped
 
     @property
-    def reason(self) -> str | None:
+    def reason(self) -> ClipEnd | None:
         """Why the clip ended, ``None`` while it runs.
 
-        One of the ``ENDED_`` constants of this module. After
-        ``ENDED_STOPPED``, ``ENDED_RECORDING`` and ``ENDED_NEW_RECORDING``
-        the clip has delivered what there was of the footage the hub asked
-        for. After any other it was cut short or is empty.
+        After :attr:`ClipEnd.STOPPED`, :attr:`ClipEnd.RECORDING_ENDED` and
+        :attr:`ClipEnd.NEW_RECORDING` the clip has delivered what there was
+        of the footage the hub asked for. After any other it was cut short
+        or is empty.
         """
         return self._reason
 
@@ -240,7 +231,7 @@ class Clip:
         self._stopped = True
         self._stop_event.set()
         if stop is None:
-            self._end_input(ENDED_STOPPED)
+            self._end_input(ClipEnd.STOPPED)
         else:
             self._put(_WAKE)
 
@@ -254,10 +245,10 @@ class Clip:
         logger.warning(
             "The stop of a clip came late: fragments up to %.1f s after its "
             "stop time were already delivered",
-            (passed.end - stop) / NTP_SECOND,
+            (passed.end - stop) / _NTP_SECOND,
         )
 
-    def close(self, reason: str = ENDED_CLOSED) -> None:
+    def close(self, reason: ClipEnd = ClipEnd.CLOSED) -> None:
         """End the clip now, without the fragment it holds."""
         if self.ended:
             return
@@ -294,12 +285,12 @@ class Clip:
             self._pending_bytes += len(fragment.data)
             if self._pending_bytes > self._buffer.max_bytes:
                 # Nobody reads the clip, do not keep its recording for ever.
-                self._finish(ENDED_BEHIND)
+                self._finish(ClipEnd.BEHIND)
                 self._ready.set()
                 return
         self._put(fragment)
 
-    def _end_input(self, reason: str) -> None:
+    def _end_input(self, reason: ClipEnd) -> None:
         """No more fragments come."""
         if self._input_closed or self.ended:
             return
@@ -323,7 +314,7 @@ class Clip:
             "Dropping a clip nobody read for %.1f s after its last fragment",
             self._buffer.fragment_timeout,
         )
-        self.close(ENDED_BEHIND)
+        self.close(ClipEnd.BEHIND)
 
     def _cancel_unread(self) -> None:
         unread, self._unread = self._unread, None
@@ -367,7 +358,7 @@ class Clip:
         """Whether the next fragment is there to be asked itself."""
         return any(isinstance(item, ClipFragment) for item in self._queue)
 
-    def _finish(self, reason: str) -> None:
+    def _finish(self, reason: ClipEnd) -> None:
         if self._reason is None:
             self._reason = reason
             self._input_closed = True
@@ -379,13 +370,13 @@ class Clip:
         """The next input, an end after the buffer's fragment timeout."""
         while not self._queue:
             if self.ended:
-                return _End(self._reason or ENDED_CLOSED)
+                return _End(self._reason or ClipEnd.CLOSED)
             self._ready.clear()
             try:
                 async with asyncio.timeout(self._buffer.fragment_timeout):
                     await self._ready.wait()
             except TimeoutError:
-                return _End(ENDED_TIMEOUT)
+                return _End(ClipEnd.TIMEOUT)
         item = self._queue.popleft()
         if isinstance(item, ClipFragment):
             if self._cut_with:
@@ -422,7 +413,7 @@ class Clip:
                 if isinstance(item, _Wake):
                     continue
                 if isinstance(item, _End):
-                    if held is not None and item.reason == ENDED_RECORDING:
+                    if held is not None and item.reason == ClipEnd.RECORDING_ENDED:
                         await self._await_stop()
                     if (
                         held is not None
@@ -431,17 +422,17 @@ class Clip:
                     ):
                         self._pass(held, first=last is None)
                         yield held
-                    self._finish(ENDED_STOPPED if self._stopped else item.reason)
+                    self._finish(ClipEnd.STOPPED if self._stopped else item.reason)
                     return
                 if held is not None:
                     self._pass(held, first=last is None)
                     last = held
                     yield last
                 held = item
-            self._finish(ENDED_STOPPED)
+            self._finish(ClipEnd.STOPPED)
         finally:
             # Also when the reader gives up early.
-            self._finish(ENDED_CLOSED)
+            self._finish(ClipEnd.CLOSED)
 
 
 class ClipBuffer:
@@ -478,11 +469,11 @@ class ClipBuffer:
     def __init__(
         self,
         *,
-        max_seconds: float = DEFAULT_MAX_SECONDS,
-        max_bytes: int = DEFAULT_MAX_BYTES,
-        fragment_timeout: float = FRAGMENT_TIMEOUT,
-        stop_grace: float = STOP_GRACE,
-        tolerance: float = TOLERANCE,
+        max_seconds: float = _DEFAULT_MAX_SECONDS,
+        max_bytes: int = _DEFAULT_MAX_BYTES,
+        fragment_timeout: float = _FRAGMENT_TIMEOUT,
+        stop_grace: float = _STOP_GRACE,
+        tolerance: float = _TOLERANCE,
     ) -> None:
         if max_seconds <= 0 or max_bytes <= 0:
             raise ValueError("A clip buffer needs room for a fragment")
@@ -530,7 +521,7 @@ class ClipBuffer:
         end with what they have.
         """
         for clip in list(self._clips):
-            clip._end_input(ENDED_NEW_RECORDING)
+            clip._end_input(ClipEnd.NEW_RECORDING)
         self._init = bytes(init)
         self._fragments.clear()
         self._bytes = 0
@@ -558,7 +549,7 @@ class ClipBuffer:
             # A clip that waited for the recording's first fragment.
             for clip in self.clips:
                 if self._other_recording(clip.start):
-                    clip.close(ENDED_OTHER_RECORDING)
+                    clip.close(ClipEnd.OTHER_RECORDING)
         for clip in list(self._clips):
             clip._offer(fragment)
         return fragment
@@ -569,7 +560,7 @@ class ClipBuffer:
             return
         self._recording = False
         for clip in list(self._clips):
-            clip._end_input(ENDED_RECORDING)
+            clip._end_input(ClipEnd.RECORDING_ENDED)
 
     def expire(self) -> None:
         """Drop the fragments of a recording that has ended.
@@ -623,11 +614,11 @@ class ClipBuffer:
         """
         if self._init is None:
             clip = Clip(self, start, b"")
-            clip._finish(ENDED_NO_RECORDING)
+            clip._finish(ClipEnd.NO_RECORDING)
             return clip
         if self._other_recording(start):
             clip = Clip(self, start, b"")
-            clip._finish(ENDED_OTHER_RECORDING)
+            clip._finish(ClipEnd.OTHER_RECORDING)
             return clip
         clip = Clip(self, start, self._init)
         self._clips.add(clip)
@@ -640,19 +631,19 @@ class ClipBuffer:
             logger.info(
                 "Clip start is %.1f s older than the buffer, starting at its "
                 "oldest fragment",
-                (fragments[0].start - start) / NTP_SECOND,
+                (fragments[0].start - start) / _NTP_SECOND,
             )
         for fragment in fragments:
             clip._offer(fragment, cut=True)
         if not self._recording:
-            clip._end_input(ENDED_RECORDING)
+            clip._end_input(ClipEnd.RECORDING_ENDED)
         return clip
 
     def _other_recording(self, start: int | None) -> bool:
         """Whether a clip start lies before the recording's first fragment."""
         if start is None or self._origin is None:
             return False
-        early = (self._origin - start) / NTP_SECOND
+        early = (self._origin - start) / _NTP_SECOND
         if early <= self.tolerance:
             return False
         logger.info(
@@ -677,7 +668,7 @@ class ClipBuffer:
     def _trim(self) -> None:
         while len(self._fragments) > 1 and (
             self._bytes > self.max_bytes
-            or (self._fragments[-1].end - self._fragments[0].end) / NTP_SECOND
+            or (self._fragments[-1].end - self._fragments[0].end) / _NTP_SECOND
             > self.max_seconds
         ):
             self._bytes -= len(self._fragments.popleft().data)

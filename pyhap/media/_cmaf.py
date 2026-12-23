@@ -1,7 +1,4 @@
-"""Packaging of the recordings a camera uploads itself.
-
-Developer Preview: HomeKit Secure Video 17.99 is a preview, so this API is
-experimental and may change.
+"""Packaging of the recordings a camera uploads itself (internal).
 
 A camera with the Camera Buffer Management service uploads its HomeKit Secure
 Video clips as HTTP Live Streaming (RFC 8216) over CMAF: a multivariant
@@ -37,38 +34,6 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-
-__all__ = [
-    "INIT_CONTENT_TYPE",
-    "NTP_UNIX_OFFSET",
-    "PLAYLIST_CONTENT_TYPE",
-    "PLAYLIST_NAME",
-    "SEGMENT_CONTENT_TYPE",
-    "START_TIME_DATA_ID",
-    "CmafError",
-    "ContentKey",
-    "FragmentInfo",
-    "InitInfo",
-    "Rendition",
-    "TrackInfo",
-    "cmaf_header",
-    "content_key",
-    "init_name",
-    "media_playlist",
-    "multivariant_playlist",
-    "ntp_time",
-    "parse_fragment",
-    "parse_init",
-    "prft_box",
-    "seal",
-    "seal_text",
-    "segment_name",
-    "segment_seconds",
-    "start_time_text",
-    "unix_time",
-    "unseal",
-    "unseal_text",
-]
 
 CAMERA_KEY_LENGTH = 32
 CONTENT_KEY_INFO = b"HomeKit 1.0 CMAF Content"

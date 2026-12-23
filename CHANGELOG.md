@@ -47,23 +47,22 @@ Sections
   own cut joins that clip instead of starting another. Credentials the
   publishing point refuses are reported to the controller
   (`BufferController.credentials_refused`), which asks the hub for new ones.
-  Needs the `Recording` extra, without it the camera raises `ImportError` when
-  it is built (`pyhap.media.ingest.require_http2`). With the option the camera
-  does not warn that hubs drop the HDS recordings of a multi-tier camera.
-  `Camera.stop()` ends the uploads and the recording listener also when a
-  stream cannot be closed, and `Camera.stop_recording_transport()` ends the
-  uploads for an application that overrides `stop()`. `Camera.clip_uploader` is
-  the camera's uploader.
+  Each clip has its own HTTP/2 connection with mutual TLS, to the publishing
+  point's host only, and an object is sent again after a `5xx` answer or a
+  failed connection, for about half a minute, longer if the publishing point
+  does not answer. The publishing point address, a credential, stays out of the
+  uploader's logs and exceptions. Needs the new `Recording` extra (`httpx` with
+  HTTP/2), without it the camera raises `ImportError` when it is built. With
+  the option the camera does not warn that hubs drop the HDS recordings of a
+  multi-tier camera. `Camera.stop()` ends the uploads and the recording
+  listener also when a stream cannot be closed, and
+  `Camera.stop_recording_transport()` ends the uploads for an application that
+  overrides `stop()`. `Camera.clip_uploader` is the camera's uploader.
 - Camera snapshots over the HomeKit Data Stream: a camera with `recording`
   answers `dataSend` streams of type `ipcamera.snapshot` from
   `get_snapshot`/`async_get_snapshot`, like the `/resource` request.
   Observed with iOS 27: a camera with the Camera Buffer Management service
   is only asked this way.
-- `pyhap.media.cmaf`: packaging of the HomeKit Secure Video clips a camera
-  with Camera Buffer Management uploads itself. Derives the content key from
-  the Camera Key, seals segments with AES-256-GCM, builds the multivariant and
-  media playlists and reads codecs, durations and the wall clock from
-  fragmented MP4. The module does no I/O.
 - `pyhap.camera_buffer`: the Camera Buffer Management, Camera Key Management
   and Camera Client Certificate Management services of HomeKit Secure Video
   17.99 (Developer Preview). A `BufferController` answers a hub's certificate
@@ -90,18 +89,8 @@ Sections
   clips, asynchronous iterators over whole fragments between the start and
   the stop time. The recorder reports when the first picture of a recording
   arrived (`Recorder.on_origin`), also from the media worker, so a recording
-  that starts with its prebuffer is dated in the past. `pyhap.media.cmaf`
-  gained `prft_box`, `ntp_time` and `unix_time`; `pyhap.hds_recording` gained
-  `fmp4_recording_segments`.
-- `pyhap.media.ingest.IngestClient`: sends the objects of a recorded clip
-  (playlists, initialization and media segments) to a publishing point, one
-  HTTP/2 `PUT` each with mutual TLS. It sends to the publishing point's host
-  only, follows no redirect and repeats an object on a new connection after
-  a `5xx` answer or a failed connection, for about half a minute. The
-  publishing point address, a credential, stays out of the module's logs,
-  results and exceptions.
-  `pyhap.media.ingest.user_agent` builds the `User-Agent` a publishing point
-  expects. Needs the new `Recording` extra (`httpx` with HTTP/2).
+  that starts with its prebuffer is dated in the past. `pyhap.hds_recording`
+  gained `fmp4_recording_segments`.
 - `CharacteristicDelegate.store_reads`: turned off, the driver does not store
   what `on_get` answers on the characteristic. For values not everybody may
   see: the stored value is part of `AccessoryDriver.get_accessories`.

@@ -29,7 +29,7 @@ from pyhap.characteristic import Characteristic
 from pyhap.const import HAP_SERVER_STATUS
 from pyhap.encoder import AccessoryEncoder
 from pyhap.errors import HapStatusError
-from pyhap.media import ingest
+from pyhap.media import _ingest as ingest
 from pyhap.state import State
 from pyhap.util import base64_to_bytes, to_base64_str
 from tests.conftest import STREAM_SENSOR, client_write
@@ -343,18 +343,8 @@ def test_public_names() -> None:
         "BufferActivityType",
         "BufferController",
         "BufferDelegate",
-        "BufferEvent",
-        "BufferEventCommand",
-        "BufferEventCommandType",
-        "BufferEventType",
         "BufferStopAction",
         "BufferUpload",
-        "BufferUploadCommand",
-        "BufferUploadCommandType",
-        "CameraKey",
-        "ClientCertificate",
-        "PublishingPoint",
-        "STATE_KEY",
         "UploadCredentials",
     ]
     own = {
@@ -363,7 +353,7 @@ def test_public_names() -> None:
         if not name.startswith("_")
         and getattr(value, "__module__", None) == cb.__name__
     }
-    assert own == set(cb.__all__) - {"STATE_KEY"}
+    assert own == set(cb.__all__)
 
 
 # --- TLV values --------------------------------------------------------------
@@ -392,14 +382,14 @@ def test_csr_request_and_response() -> None:
 
 
 def test_client_certificate() -> None:
-    both = cb.ClientCertificate(b"c" * 300, b"a" * 10)
-    assert cb.ClientCertificate.decode(both.encode()) == both
-    alone = cb.ClientCertificate(b"c")
+    both = cb._ClientCertificate(b"c" * 300, b"a" * 10)
+    assert cb._ClientCertificate.decode(both.encode()) == both
+    alone = cb._ClientCertificate(b"c")
     assert alone.encode() == b"\x01\x01c"
-    assert cb.ClientCertificate.decode(alone.encode()) == alone
+    assert cb._ClientCertificate.decode(alone.encode()) == alone
     for data in (b"", item(2, b"a"), item(1, b"")):
         with pytest.raises(ValueError):
-            cb.ClientCertificate.decode(data)
+            cb._ClientCertificate.decode(data)
 
 
 def test_small_answers() -> None:
@@ -416,10 +406,10 @@ def test_small_answers() -> None:
 def test_camera_key_value(number_size: int) -> None:
     key = os.urandom(32)
     number = 0x2A94C1F07BE2
-    decoded = cb.CameraKey.decode(
+    decoded = cb._CameraKey.decode(
         item(1, key) + item(2, number.to_bytes(number_size, "little"))
     )
-    assert decoded == cb.CameraKey(key, number)
+    assert decoded == cb._CameraKey(key, number)
     assert repr(decoded) == f"CameraKey(number={number})"
     for data in (
         item(1, key),
@@ -429,7 +419,7 @@ def test_camera_key_value(number_size: int) -> None:
         item(1, key) + item(2, b""),
     ):
         with pytest.raises(ValueError) as error:
-            cb.CameraKey.decode(data)
+            cb._CameraKey.decode(data)
         assert key.hex() not in str(error.value)
 
 
@@ -438,13 +428,13 @@ def test_publishing_point_value() -> None:
     data = item(1, URL.encode()) + hksv3.encode_list(
         2, [item(1, authority) for authority in authorities]
     )
-    decoded = cb.PublishingPoint.decode(data)
-    assert decoded == cb.PublishingPoint(URL, authorities)
+    decoded = cb._PublishingPoint.decode(data)
+    assert decoded == cb._PublishingPoint(URL, authorities)
     assert decoded.host == "ingest.example"
     assert repr(decoded) == (
         "PublishingPoint(host='ingest.example', server_authorities=2)"
     )
-    assert cb.PublishingPoint.decode(item(1, URL.encode())).server_authorities == ()
+    assert cb._PublishingPoint.decode(item(1, URL.encode())).server_authorities == ()
     for bad in (
         item(1, URL.replace("https", "http").encode()),
         item(1, f"https:///{TOKEN}".encode()),
@@ -454,7 +444,7 @@ def test_publishing_point_value() -> None:
         item(1, URL.encode()) + item(2, item(2, b"a")),
     ):
         with pytest.raises(ValueError) as error:
-            cb.PublishingPoint.decode(bad)
+            cb._PublishingPoint.decode(bad)
         assert TOKEN not in str(error.value)
 
 
@@ -489,80 +479,80 @@ def test_publishing_point_is_an_address_the_upload_takes(
         assert taken
     data = item(1, url.encode())
     if taken:
-        assert cb.PublishingPoint.decode(data).url == url
+        assert cb._PublishingPoint.decode(data).url == url
         return
     with pytest.raises(ValueError) as refused:
-        cb.PublishingPoint.decode(data)
+        cb._PublishingPoint.decode(data)
     assert TOKEN not in str(refused.value)
     assert "secret" not in str(refused.value)
 
 
 def test_buffer_activity() -> None:
     data = item(1, NTP.to_bytes(8, "little")) + item(2, b"\xa0\x0f") + item(3, b"\x01")
-    activity = cb.BufferActivity.decode(data)
+    activity = cb.BufferActivity._decode(data)
     assert activity == cb.BufferActivity(NTP, 4000, cb.BufferActivityType.SHOULD_RECORD)
     assert activity.should_record
-    other = cb.BufferActivity.decode(data[:-1] + b"\x02")
+    other = cb.BufferActivity._decode(data[:-1] + b"\x02")
     assert other.activity is cb.BufferActivityType.SHOULD_NOT_RECORD
     assert not other.should_record
     # A verdict a newer hub may send is kept as it is.
-    assert cb.BufferActivity.decode(data[:-1] + b"\x09").activity == 9
+    assert cb.BufferActivity._decode(data[:-1] + b"\x09").activity == 9
     for cut in (3, 4, 10):
         with pytest.raises(ValueError):
-            cb.BufferActivity.decode(data[:-cut])
+            cb.BufferActivity._decode(data[:-cut])
 
 
 def test_buffer_upload_command() -> None:
     session = os.urandom(16)
-    start = cb.BufferUploadCommand.decode(_upload_value(session, 1))
-    assert start == cb.BufferUploadCommand(
-        session, cb.BufferUploadCommandType.START, NTP
+    start = cb._BufferUploadCommand.decode(_upload_value(session, 1))
+    assert start == cb._BufferUploadCommand(
+        session, cb._BufferUploadCommandType.START, NTP
     )
-    stop = cb.BufferUploadCommand.decode(
+    stop = cb._BufferUploadCommand.decode(
         _upload_value(session, 3, None, t4=(NTP + 5).to_bytes(8, "little"), t5=b"\x02")
     )
-    assert stop == cb.BufferUploadCommand(
+    assert stop == cb._BufferUploadCommand(
         session,
-        cb.BufferUploadCommandType.STOP,
+        cb._BufferUploadCommandType.STOP,
         None,
         NTP + 5,
         cb.BufferStopAction.FINALIZE,
     )
-    assert cb.BufferUploadCommand.decode(_upload_value(session, 9)).command == 9
+    assert cb._BufferUploadCommand.decode(_upload_value(session, 9)).command == 9
     for data in (b"", item(1, session), item(1, b"") + item(2, b"\x01")):
         with pytest.raises(ValueError):
-            cb.BufferUploadCommand.decode(data)
+            cb._BufferUploadCommand.decode(data)
 
 
 def test_buffer_event_command() -> None:
-    query = cb.BufferEventCommand.decode(
+    query = cb._BufferEventCommand.decode(
         item(1, b"\x01") + item(2, b"\x05") + item(3, b"\x0a")
     )
-    assert query == cb.BufferEventCommand(cb.BufferEventCommandType.QUERY, 5, 10)
-    assert cb.BufferEventCommand.decode(item(1, b"\x02")) == cb.BufferEventCommand(
-        cb.BufferEventCommandType.ACKNOWLEDGE
+    assert query == cb._BufferEventCommand(cb._BufferEventCommandType.QUERY, 5, 10)
+    assert cb._BufferEventCommand.decode(item(1, b"\x02")) == cb._BufferEventCommand(
+        cb._BufferEventCommandType.ACKNOWLEDGE
     )
     with pytest.raises(ValueError):
-        cb.BufferEventCommand.decode(item(2, b"\x05"))
+        cb._BufferEventCommand.decode(item(2, b"\x05"))
 
 
 def test_buffer_events() -> None:
-    types = cb.BufferEventType
+    types = cb._BufferEventType
     head = b"\x01\x08\x09" + bytes(7)
     session = b"\x01\x08\x03" + bytes(7)
-    assert cb.BufferEvent(9, types.MOTION, active=True).encode() == (
+    assert cb._BufferEvent(9, types.MOTION, active=True).encode() == (
         head + b"\x02\x01\x03" + b"\x05\x03\x01\x01\x01"
     )
-    assert cb.BufferEvent(9, types.SESSION_START, session=3).encode() == (
+    assert cb._BufferEvent(9, types.SESSION_START, session=3).encode() == (
         head + b"\x02\x01\x01" + b"\x03\x0a" + session
     )
-    assert cb.BufferEvent(9, types.SESSION_STOP, session=3).encode() == (
+    assert cb._BufferEvent(9, types.SESSION_STOP, session=3).encode() == (
         head + b"\x02\x01\x02" + b"\x04\x0a" + session
     )
-    assert cb.BufferEvent(9, types.SESSION_ERROR, session=3, error=16).encode() == (
+    assert cb._BufferEvent(9, types.SESSION_ERROR, session=3, error=16).encode() == (
         head + b"\x02\x01\x04" + b"\x06\x0d" + session + b"\x02\x01\x10"
     )
-    events = [cb.BufferEvent(n, types.MOTION, active=False) for n in (1, 2)]
+    events = [cb._BufferEvent(n, types.MOTION, active=False) for n in (1, 2)]
     encoded = cb._encode_events(events)
     assert [value for _, value in hksv3.decode_items(encoded)] == [
         event.encode() for event in events
@@ -574,12 +564,12 @@ def test_buffer_events() -> None:
     "decode",
     [
         cb._decode_csr_request,
-        cb.ClientCertificate.decode,
-        cb.CameraKey.decode,
-        cb.PublishingPoint.decode,
-        cb.BufferActivity.decode,
-        cb.BufferUploadCommand.decode,
-        cb.BufferEventCommand.decode,
+        cb._ClientCertificate.decode,
+        cb._CameraKey.decode,
+        cb._PublishingPoint.decode,
+        cb.BufferActivity._decode,
+        cb._BufferUploadCommand.decode,
+        cb._BufferEventCommand.decode,
     ],
 )
 def test_truncated_values(decode: Callable[[bytes], Any]) -> None:
@@ -614,7 +604,7 @@ async def test_services_start_unprovisioned(controller: cb.BufferController) -> 
     assert controller.key_number is None
     assert controller.event_sequence_number == 0
     # Nothing is stored for a camera no hub provisioned.
-    assert cb.STATE_KEY not in camera.driver.accessory_state(1)
+    assert cb._STATE_KEY not in camera.driver.accessory_state(1)
 
 
 async def test_one_controller_per_camera(controller: cb.BufferController) -> None:
@@ -648,7 +638,7 @@ async def test_only_an_admin_provisions_the_camera(
     await hub.provision(controller)
     before = controller.credentials
     assert before is not None
-    stored = dict(driver.accessory_state(1)[cb.STATE_KEY])
+    stored = dict(driver.accessory_state(1)[cb._STATE_KEY])
     other = Hub()
     for char, value in (
         (
@@ -667,7 +657,7 @@ async def test_only_an_admin_provisions_the_camera(
         status, answer = await _write(controller, char, value, client=USER)
         assert (status, answer) == (REFUSED, None), char.display_name
     assert controller.credentials == before
-    assert driver.accessory_state(1)[cb.STATE_KEY] == stored
+    assert driver.accessory_state(1)[cb._STATE_KEY] == stored
     assert controller._key_char.value == ""
     delegate.handle_upload_start.assert_not_awaited()
     assert not controller.needs_update
@@ -711,7 +701,7 @@ async def test_certificate_request(controller: cb.BufferController, hub: Hub) ->
     assert held is not None
     assert held.public_key().public_numbers() == public_key.public_numbers()
     # The key is stored at once, the next request is on the same key.
-    stored = controller.camera.driver.accessory_state(1)[cb.STATE_KEY]
+    stored = controller.camera.driver.accessory_state(1)[cb._STATE_KEY]
     assert "BEGIN PRIVATE KEY" in stored["client_key"]
     again = await hub.request(controller)
     assert again.public_numbers() == public_key.public_numbers()
@@ -771,11 +761,11 @@ async def test_failed_certificate_request_leaves_no_key(
         )
     assert (status, answer) == (HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE, None)
     assert controller._provisioned.client_key is None
-    assert cb.STATE_KEY not in driver.accessory_state(1)
+    assert cb._STATE_KEY not in driver.accessory_state(1)
     await _drain()
     driver.async_persist.assert_not_called()
     await hub.request(controller)
-    assert "client_key" in driver.accessory_state(1)[cb.STATE_KEY]
+    assert "client_key" in driver.accessory_state(1)[cb._STATE_KEY]
 
 
 async def test_certificate_request_names_the_first_sensor(
@@ -945,7 +935,7 @@ async def test_refused_certificates(
         # The certificate held stays, also for the hub to read.
         assert base64_to_bytes(await _read(controller, char)) == good
     assert caplog.text.count("Refusing a Camera Client Certificate write") == 6
-    assert controller.camera.driver.accessory_state(1)[cb.STATE_KEY][
+    assert controller.camera.driver.accessory_state(1)[cb._STATE_KEY][
         "certificate"
     ] == to_base64_str(good)
 
@@ -962,7 +952,7 @@ async def test_cleared_certificate(controller: cb.BufferController, hub: Hub) ->
     assert controller.needs_update
     assert controller.credentials is None
     assert await _read(controller, controller._certificate_char) == ""
-    stored = controller.camera.driver.accessory_state(1)[cb.STATE_KEY]
+    stored = controller.camera.driver.accessory_state(1)[cb._STATE_KEY]
     assert "certificate" not in stored
     # The key stays for the next request.
     assert "client_key" in stored
@@ -979,7 +969,7 @@ async def test_camera_key(controller: cb.BufferController, hub: Hub) -> None:
         assert (status, answer) == (0, None)
         # The key is not left in the characteristic.
         assert char.value == ""
-    assert controller._provisioned.camera_key == cb.CameraKey(
+    assert controller._provisioned.camera_key == cb._CameraKey(
         hub.camera_key, hub.key_number
     )
     # A new key replaces the one held.
@@ -1002,7 +992,9 @@ async def test_camera_key(controller: cb.BufferController, hub: Hub) -> None:
     assert (await _write(controller, char, b""))[0] == 0
     assert controller.key_number is None
     assert await _read(controller, controller._key_id_char) == ""
-    assert "camera_key" not in controller.camera.driver.accessory_state(1)[cb.STATE_KEY]
+    assert (
+        "camera_key" not in controller.camera.driver.accessory_state(1)[cb._STATE_KEY]
+    )
 
 
 @pytest.mark.parametrize(
@@ -1023,7 +1015,7 @@ async def test_publishing_point(controller: cb.BufferController, hub: Hub) -> No
     point = hub.publishing_point_value()
     assert (await _write(controller, char, point))[0] == 0
     held = controller._provisioned.publishing_point
-    assert held == cb.PublishingPoint(URL, (hub.authority, hub.authority))
+    assert held == cb._PublishingPoint(URL, (hub.authority, hub.authority))
     assert [controller.next_session_number() for _ in range(3)] == [1, 2, 3]
     # The same address again keeps the numbers.
     assert (await _write(controller, char, hub.publishing_point_value()))[0] == 0
@@ -1095,7 +1087,7 @@ async def test_refused_publishing_points(
     assert caplog.text.count("Refusing a Camera Recording Publishing Point") == 6
     assert TOKEN not in caplog.text
     assert "secret" not in caplog.text
-    assert controller._provisioned.publishing_point == cb.PublishingPoint(
+    assert controller._provisioned.publishing_point == cb._PublishingPoint(
         URL, (hub.authority, hub.authority)
     )
 
@@ -1332,7 +1324,9 @@ async def test_upload(
     assert (status, _clip_id(answer)) == (0, 0)
     assert delegate.handle_upload_stop.await_count == 1
     # What is stored is ahead of the numbers used.
-    assert controller.camera.driver.accessory_state(1)[cb.STATE_KEY]["next_session"] > 2
+    assert (
+        controller.camera.driver.accessory_state(1)[cb._STATE_KEY]["next_session"] > 2
+    )
 
 
 async def test_clip_outlives_a_new_publishing_point(
@@ -1995,7 +1989,7 @@ async def _events(controller: cb.BufferController, value: bytes) -> list[bytes]:
 
 
 async def test_event_queue(controller: cb.BufferController) -> None:
-    types = cb.BufferEventType
+    types = cb._BufferEventType
     with patch.object(Characteristic, "notify", autospec=True) as notify:
         controller.motion_changed(True)
         controller.motion_changed(True)
@@ -2009,11 +2003,11 @@ async def test_event_queue(controller: cb.BufferController) -> None:
     assert controller.event_sequence_number == 5
     assert await _read(controller, controller._sequence_char) == 5
     expected = [
-        cb.BufferEvent(1, types.MOTION, active=True),
-        cb.BufferEvent(2, types.SESSION_START, session=4),
-        cb.BufferEvent(3, types.SESSION_ERROR, session=4, error=16),
-        cb.BufferEvent(4, types.SESSION_STOP, session=4),
-        cb.BufferEvent(5, types.MOTION, active=False),
+        cb._BufferEvent(1, types.MOTION, active=True),
+        cb._BufferEvent(2, types.SESSION_START, session=4),
+        cb._BufferEvent(3, types.SESSION_ERROR, session=4, error=16),
+        cb._BufferEvent(4, types.SESSION_STOP, session=4),
+        cb._BufferEvent(5, types.MOTION, active=False),
     ]
     assert controller._provisioned.events == expected
     encoded = [event.encode() for event in expected]
@@ -2062,8 +2056,8 @@ async def test_motion_of_the_camera_is_queued(controller: cb.BufferController) -
     camera.set_motion_detected(True)
     camera.set_motion_detected(False)
     assert [(event.type, event.active) for event in controller._provisioned.events] == [
-        (cb.BufferEventType.MOTION, True),
-        (cb.BufferEventType.MOTION, False),
+        (cb._BufferEventType.MOTION, True),
+        (cb._BufferEventType.MOTION, False),
     ]
 
 
@@ -2124,7 +2118,7 @@ async def test_motion_alone_writes_no_state_file(
     assert controller._sequence_char.value == 50
     assert driver.async_persist.call_count == saved
     # The queue is in the stored state for the next save all the same.
-    stored = driver.accessory_state(1)[cb.STATE_KEY]
+    stored = driver.accessory_state(1)[cb._STATE_KEY]
     assert (stored["event_sequence"], len(stored["events"])) == (50, 50)
     controller.session_started(1)
     await _drain()
@@ -2226,9 +2220,9 @@ async def test_session_numbers_are_reserved_ahead(
     saved = driver.async_persist.call_count
     for expected in range(1, 101):
         # The mark the last save put down, at the latest half a reserve ago.
-        mark = stored[cb.STATE_KEY]["next_session"]
+        mark = stored[cb._STATE_KEY]["next_session"]
         assert controller.next_session_number() == expected < mark
-        assert stored[cb.STATE_KEY]["next_session"] - expected > (
+        assert stored[cb._STATE_KEY]["next_session"] - expected > (
             cb._SESSION_RESERVE // 2
         )
         await _drain()
@@ -2255,7 +2249,7 @@ async def test_camera_that_stops_without_saving_skips_numbers(
     # The restart reserves again before the first clip.
     await _drain()
     driver.async_persist.assert_called_once()
-    mark = restored.camera.driver.accessory_state(1)[cb.STATE_KEY]["next_session"]
+    mark = restored.camera.driver.accessory_state(1)[cb._STATE_KEY]["next_session"]
     number = restored.next_session_number()
     assert max(used) < number < mark
     restored.close()
@@ -2277,7 +2271,7 @@ async def test_stored_state_is_json(controller: cb.BufferController, hub: Hub) -
     state = controller.camera.driver.state
     buffer = io.StringIO()
     AccessoryEncoder().persist(buffer, state)
-    stored = json.loads(buffer.getvalue())["accessory_states"]["1"][cb.STATE_KEY]
+    stored = json.loads(buffer.getvalue())["accessory_states"]["1"][cb._STATE_KEY]
     assert sorted(stored) == [
         "camera_key",
         "certificate",
@@ -2290,7 +2284,7 @@ async def test_stored_state_is_json(controller: cb.BufferController, hub: Hub) -
     buffer.seek(0)
     loaded = State()
     AccessoryEncoder().load_into(buffer, loaded)
-    assert loaded.accessory_states[1][cb.STATE_KEY] == stored
+    assert loaded.accessory_states[1][cb._STATE_KEY] == stored
 
 
 @pytest.mark.parametrize(
@@ -2331,7 +2325,7 @@ async def test_damaged_state_is_asked_for_again(
     controller.motion_changed(True)
     before = int(time.time())
     driver = controller.camera.driver
-    driver.accessory_state(1)[cb.STATE_KEY].update(damage)
+    driver.accessory_state(1)[cb._STATE_KEY].update(damage)
     restored = _restart(tmp_path, driver)
     held = restored._provisioned
     assert {
@@ -2399,7 +2393,7 @@ async def test_events_after_a_damaged_sequence_number(
     """Verify a sequence number no event can carry does not fail the queries."""
     await hub.provision(controller)
     driver = controller.camera.driver
-    driver.accessory_state(1)[cb.STATE_KEY]["event_sequence"] = 1 << 64
+    driver.accessory_state(1)[cb._STATE_KEY]["event_sequence"] = 1 << 64
     restored = _restart(tmp_path, driver)
     restored.motion_changed(True)
     assert len(await _events(restored, _event_command(1))) == 1
@@ -2447,8 +2441,8 @@ async def test_damaged_stored_events_are_dropped(
     """Verify a stored event that would not encode fails no query of a hub."""
     await hub.provision(controller)
     driver = controller.camera.driver
-    types = cb.BufferEventType
-    stored = driver.accessory_state(1)[cb.STATE_KEY]
+    types = cb._BufferEventType
+    stored = driver.accessory_state(1)[cb._STATE_KEY]
     stored["event_sequence"] = 9
     stored["events"] = [
         [1, 1, "x", None, None],
@@ -2467,9 +2461,9 @@ async def test_damaged_stored_events_are_dropped(
     ]
     restored = _restart(tmp_path, driver)
     assert restored._provisioned.events == [
-        cb.BufferEvent(2, types.MOTION, active=True),
-        cb.BufferEvent(6, types.SESSION_STOP, session=7),
-        cb.BufferEvent(9, types.SESSION_ERROR, session=7, error=16),
+        cb._BufferEvent(2, types.MOTION, active=True),
+        cb._BufferEvent(6, types.SESSION_STOP, session=7),
+        cb._BufferEvent(9, types.SESSION_ERROR, session=7, error=16),
     ]
     assert caplog.text.count("Ignoring a stored event of aid 1") == 10
     assert await _events(restored, _event_command(1)) == [
@@ -2488,7 +2482,7 @@ async def test_certificate_of_a_lost_key_is_dropped(
     await hub.provision(controller)
     driver = controller.camera.driver
     other = ec.generate_private_key(ec.SECP256R1())
-    driver.accessory_state(1)[cb.STATE_KEY]["client_key"] = other.private_bytes(
+    driver.accessory_state(1)[cb._STATE_KEY]["client_key"] = other.private_bytes(
         serialization.Encoding.PEM,
         serialization.PrivateFormat.PKCS8,
         serialization.NoEncryption(),
@@ -2503,7 +2497,7 @@ async def test_certificate_of_a_lost_key_is_dropped(
 async def test_unusable_stored_state(
     tmp_path: pathlib.Path, driver: AccessoryDriver, stored: Any
 ) -> None:
-    driver.accessory_state(1)[cb.STATE_KEY] = stored
+    driver.accessory_state(1)[cb._STATE_KEY] = stored
     controller = _restart(tmp_path, driver)
     assert controller.needs_update
     assert controller.next_session_number() >= 1
@@ -2514,7 +2508,7 @@ async def test_nothing_is_stored_without_a_pairing(tmp_path: pathlib.Path) -> No
     controller = _build(_driver(tmp_path))[1]
     assert [controller.next_session_number() for _ in range(40)][-1] == 40
     controller.session_started(1)
-    assert cb.STATE_KEY not in controller.camera.driver.accessory_state(1)
+    assert cb._STATE_KEY not in controller.camera.driver.accessory_state(1)
     assert not controller._provisioned.events
 
 
@@ -2578,7 +2572,7 @@ async def test_pairings_removed_from_the_state_forget_everything(
     _pair(driver, client)
     controller.session_started(1)
     await _drain()
-    stored = driver.accessory_state(1)[cb.STATE_KEY]
+    stored = driver.accessory_state(1)[cb._STATE_KEY]
     assert sorted(stored) == ["event_sequence", "events", "next_session"]
     status, _ = await _write(
         controller, controller._upload_char, _upload_value(b"session2", 1)
@@ -2679,7 +2673,7 @@ async def test_camera_before_its_driver_loaded_the_state(
     await hub.provision(controller)
     assert [controller.next_session_number() for _ in range(2)] == [1, 2]
     controller.camera.driver.persist()
-    stored = controller.camera.driver.accessory_state(1)[cb.STATE_KEY]["next_session"]
+    stored = controller.camera.driver.accessory_state(1)[cb._STATE_KEY]["next_session"]
     driver = _driver(tmp_path)
     camera = Camera(_options(), driver, "Cam")
     restored = cb.BufferController(camera)
@@ -2709,7 +2703,9 @@ async def test_nothing_is_saved_before_the_driver_loaded_the_state(
     first: Any = controller.camera.driver
     if bridged:
         # The entry a bridged camera with this aid would have.
-        first.accessory_state(2)[cb.STATE_KEY] = first.accessory_state(1)[cb.STATE_KEY]
+        first.accessory_state(2)[cb._STATE_KEY] = first.accessory_state(1)[
+            cb._STATE_KEY
+        ]
     first.persist()
     path = tmp_path / "accessory.state"
     before = path.read_bytes()
@@ -2779,13 +2775,13 @@ async def test_camera_added_to_a_bridge_that_is_on_its_driver(
     driver.persist()
     aid = camera.aid
     assert aid == 2
-    stored = dict(driver.accessory_state(aid)[cb.STATE_KEY])
+    stored = dict(driver.accessory_state(aid)[cb._STATE_KEY])
     controller.close()
 
     driver = _driver(tmp_path)
     camera, restored = _bridged(driver, camera_first=False)
     assert camera.aid == aid
-    assert driver.accessory_state(aid)[cb.STATE_KEY] == stored
+    assert driver.accessory_state(aid)[cb._STATE_KEY] == stored
     # A hub reads what is stored, whatever it reads first.
     assert await _read(restored, restored._status_char) == UP_TO_DATE
     assert await _read(restored, restored._sequence_char) == 1
@@ -2800,7 +2796,7 @@ async def test_camera_added_to_a_bridge_that_is_on_its_driver(
     # No number is used again and a save keeps what was stored.
     assert restored.next_session_number() >= 6
     restored.session_started(6)
-    kept = driver.accessory_state(aid)[cb.STATE_KEY]
+    kept = driver.accessory_state(aid)[cb._STATE_KEY]
     for name in ("client_key", "certificate", "camera_key", "publishing_point"):
         assert kept[name] == stored[name], name
     assert [event[0] for event in kept["events"]] == [1, 2]
@@ -2816,7 +2812,7 @@ async def test_late_bridged_camera_loads_before_anything_else(
     await hub.provision(controller)
     assert controller.next_session_number() == 1
     driver.persist()
-    stored = dict(driver.accessory_state(2)[cb.STATE_KEY])
+    stored = dict(driver.accessory_state(2)[cb._STATE_KEY])
     controller.close()
 
     driver = _driver(tmp_path)
@@ -2833,14 +2829,16 @@ async def test_late_bridged_camera_loads_before_anything_else(
     else:
         assert restored.next_session_number() >= stored["next_session"]
     assert restored.credentials is not None
-    kept = driver.accessory_state(2)[cb.STATE_KEY]
+    kept = driver.accessory_state(2)[cb._STATE_KEY]
     assert kept["client_key"] == stored["client_key"]
     assert kept["next_session"] >= stored["next_session"]
     restored.close()
 
 
 def test_event_of_an_unknown_type_has_no_body() -> None:
-    assert cb.BufferEvent(1, 9).encode() == b"\x01\x08\x01" + bytes(7) + b"\x02\x01\x09"
+    assert (
+        cb._BufferEvent(1, 9).encode() == b"\x01\x08\x01" + bytes(7) + b"\x02\x01\x09"
+    )
 
 
 def test_certificate_end_of_an_older_cryptography() -> None:

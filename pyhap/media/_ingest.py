@@ -1,4 +1,4 @@
-"""Upload of recorded clips to a publishing point over HTTP/2.
+"""Upload of recorded clips to a publishing point over HTTP/2 (internal).
 
 A camera that uploads its own recordings sends every object of a clip, the
 playlists, the initialization segments and the media segments, with one
@@ -19,9 +19,6 @@ is that connection::
     if not result.ok:
         ...
     await client.close()
-
-Developer Preview: HomeKit Secure Video 17.99 is a preview, so this client
-is experimental and may change.
 
 The client speaks HTTP/2 only and authenticates with the client certificate
 (mutual TLS). It sends to the host of the publishing point and nowhere else:
@@ -68,23 +65,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-__all__ = [
-    "DEFAULT_CONNECT_TIMEOUT",
-    "DEFAULT_RETRY_DELAY",
-    "DEFAULT_RETRY_TIME",
-    "DEFAULT_TIMEOUT",
-    "KEEPALIVE",
-    "MIN_RETRIES",
-    "SLOW_UPLINK",
-    "IngestClient",
-    "IngestError",
-    "PutResult",
-    "require_http2",
-    "user_agent",
-]
-
-#: How often an object is sent again at least after a ``5xx`` answer or a
-#: failed connection.
+# How often an object is sent again at least after a ``5xx`` answer or a
+# failed connection.
 MIN_RETRIES = 2
 DEFAULT_TIMEOUT = 30.0
 # Bits per second. An attempt gets the time its body takes at this rate on
@@ -95,9 +77,9 @@ DEFAULT_CONNECT_TIMEOUT = 10.0
 DEFAULT_RETRY_DELAY = 1.0
 # The delay doubles with every retry up to this.
 MAX_RETRY_DELAY = 8.0
-#: Seconds an object is sent again for. A refused connection fails at once,
-#: and a router that restarts refuses them for a while. What is recorded
-#: meanwhile waits in the clip buffer.
+# Seconds an object is sent again for. A refused connection fails at once,
+# and a router that restarts refuses them for a while. What is recorded
+# meanwhile waits in the clip buffer.
 DEFAULT_RETRY_TIME = 30.0
 # The time between two segments of a clip is a few seconds; keep the
 # connection for the next one.

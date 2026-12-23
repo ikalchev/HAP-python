@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from types import ModuleType
 from typing import Any
 
 import pytest
 
-from pyhap.media import clip_buffer
-from pyhap.media.clip_buffer import Clip, ClipBuffer, ClipFragment
+from pyhap.media import clip_buffer, clip_recording, clip_upload
+from pyhap.media.clip_buffer import Clip, ClipBuffer, ClipEnd, ClipFragment
 
 from .clip_media import T0, catch_timers, seconds
 
@@ -49,22 +50,44 @@ async def settle() -> None:
         await asyncio.sleep(0)
 
 
-def test_end_reasons_are_exported() -> None:
-    """Verify the reasons a reader of clips tells apart keep name and value."""
-    reasons = {
-        name: getattr(clip_buffer, name)
-        for name in clip_buffer.__all__
-        if name.startswith("ENDED_")
+@pytest.mark.parametrize(
+    ("module", "names"),
+    [
+        (clip_buffer, {"Clip", "ClipBuffer", "ClipEnd", "ClipFragment"}),
+        (
+            clip_recording,
+            {
+                "ClipBufferDelegate",
+                "ClipRecordingMediaDelegate",
+                "ClipRecordingProducer",
+            },
+        ),
+        (clip_upload, {"ClipUploader"}),
+    ],
+)
+def test_public_names(module: ModuleType, names: set[str]) -> None:
+    """Verify the clip modules offer what an application uses and nothing else."""
+    assert set(module.__all__) == names
+    own = {
+        name
+        for name, value in vars(module).items()
+        if not name.startswith("_")
+        and getattr(value, "__module__", None) == module.__name__
     }
-    assert reasons == {
-        "ENDED_STOPPED": "stopped",
-        "ENDED_RECORDING": "the recording ended",
-        "ENDED_NEW_RECORDING": "a new recording began",
-        "ENDED_NO_RECORDING": "no recording",
-        "ENDED_OTHER_RECORDING": "its recording is gone",
-        "ENDED_TIMEOUT": "no fragment in time",
-        "ENDED_BEHIND": "the reader fell behind",
-        "ENDED_CLOSED": "closed",
+    assert own == names
+
+
+def test_end_reasons() -> None:
+    """Verify the reasons a reader of clips tells apart, and their texts."""
+    assert {end.name: str(end) for end in ClipEnd} == {
+        "STOPPED": "stopped",
+        "RECORDING_ENDED": "the recording ended",
+        "NEW_RECORDING": "a new recording began",
+        "NO_RECORDING": "no recording",
+        "OTHER_RECORDING": "its recording is gone",
+        "TIMEOUT": "no fragment in time",
+        "BEHIND": "the reader fell behind",
+        "CLOSED": "closed",
     }
 
 
@@ -731,7 +754,7 @@ async def test_close_ends_a_waiting_reader() -> None:
     reading = asyncio.ensure_future(read(clip))
     await settle()
     clip.close()
-    clip.close("again")
+    clip.close(ClipEnd.TIMEOUT)
     clip.stop(at(4.0))
     assert await reading == [1]
     assert clip.reason == "closed"

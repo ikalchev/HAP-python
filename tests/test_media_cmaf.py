@@ -1,4 +1,4 @@
-"""Tests for pyhap.media.cmaf.
+"""Tests for pyhap.media._cmaf.
 
 ``data/cmaf_fragments.json`` holds two small fragmented MP4 recordings written
 by ffmpeg, see ``source`` in the file: the initialization segment and two
@@ -17,8 +17,8 @@ import uuid
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import pytest
 
-from pyhap.media import cmaf
-from pyhap.media.cmaf import CmafError, ContentKey, Rendition
+from pyhap.media import _cmaf as cmaf
+from pyhap.media._cmaf import CmafError, ContentKey, Rendition
 
 from .webrtc_helpers import load_vectors
 
@@ -66,38 +66,6 @@ def box(kind: bytes, *parts: bytes) -> bytes:
     """Build an MP4 box."""
     body = b"".join(parts)
     return (8 + len(body)).to_bytes(4, "big") + kind + body
-
-
-def test_public_names() -> None:
-    """Test the module exports what packages a clip and none of its helpers."""
-    exported = set(cmaf.__all__)
-    assert all(hasattr(cmaf, name) for name in exported)
-    assert not [name for name in exported if name.startswith("_")]
-    # What the recording and the uploader of the package use.
-    assert exported >= {
-        "CmafError",
-        "ContentKey",
-        "InitInfo",
-        "Rendition",
-        "INIT_CONTENT_TYPE",
-        "PLAYLIST_CONTENT_TYPE",
-        "PLAYLIST_NAME",
-        "SEGMENT_CONTENT_TYPE",
-        "cmaf_header",
-        "content_key",
-        "init_name",
-        "media_playlist",
-        "multivariant_playlist",
-        "ntp_time",
-        "parse_fragment",
-        "parse_init",
-        "prft_box",
-        "seal",
-        "segment_name",
-        "unix_time",
-    }
-    # Sizes and the fixed parts of the layout are not for callers to rely on.
-    assert not exported & {"IV_LENGTH", "TAG_LENGTH", "HLS_VERSION", "PRFT_FLAGS"}
 
 
 def test_content_key() -> None:

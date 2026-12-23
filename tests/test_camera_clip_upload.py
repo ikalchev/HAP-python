@@ -18,17 +18,18 @@ from pyhap.accessory_driver import AccessoryDriver
 from pyhap.camera import SETUP_TYPES, Camera
 from pyhap.const import HAP_SERVER_STATUS, __version__
 from pyhap.hds_recording import RecordingPacket
+from pyhap.iid_manager import IIDManager
 from pyhap.media import (
     ClipBufferDelegate,
     ClipRecordingMediaDelegate,
     ClipUploader,
+    _cmaf as cmaf,
+    _ingest as ingest,
     clip_upload,
-    cmaf,
-    ingest,
 )
 from pyhap.media.clip_buffer import ClipBuffer
 from pyhap.media.clip_recording import ClipRecordingProducer
-from pyhap.media.clip_upload import TARGET_DURATION, UPLOAD_ERROR
+from pyhap.media.clip_upload import _TARGET_DURATION, _UPLOAD_ERROR
 from pyhap.media.recording_delegate import RecordingMediaDelegate
 from pyhap.util import base64_to_bytes
 
@@ -66,7 +67,7 @@ SERVICES = (
     "CameraKeyManagement",
     "CameraClientCertificateManagement",
 )
-EVENT = cb.BufferEventType
+EVENT = cb._BufferEventType
 
 
 def recording_delegate() -> ClipRecordingMediaDelegate:
@@ -118,7 +119,9 @@ class Rig:
         self.uploader = uploader
         self.clips = self.recording.clips
 
-    def _connect(self, credentials: cb.UploadCredentials, agent: str) -> Sink:
+    def _connect(
+        self, credentials: cb.UploadCredentials, agent: str, timeout: float
+    ) -> Sink:
         self.sink.credentials, self.sink.agent = credentials, agent
         return self.sink
 
@@ -306,8 +309,12 @@ async def test_upload_needs_the_recording_extra(
         raise ImportError("Uploading clips needs the Recording extra")
 
     monkeypatch.setattr(ingest, "_httpx", missing)
+    iids = IIDManager()
     with pytest.raises(ImportError, match="Recording extra"):
-        Camera(options_of(uploading()), driver, "Cam")
+        Camera(options_of(uploading()), driver, "Cam", iid_manager=iids)
+    # Before the services: a manager that stores its IDs has none of them.
+    names = {item.display_name for item in iids.objs.values()}
+    assert names.isdisjoint({"CameraRTPStreamManagement", *SERVICES})
 
 
 @pytest.mark.parametrize("wiring", ["upload", "by hand", "none"])
@@ -449,7 +456,7 @@ async def test_hub_commands_upload_a_clip(rig: Rig, hub: Hub) -> None:
 
 async def test_camera_cuts_at_five_minutes(rig: Rig) -> None:
     """Verify the camera's uploader is built with the documented clip length."""
-    assert rig.uploader.max_clip_seconds == clip_upload.MAX_CLIP_SECONDS == 300.0
+    assert rig.uploader.max_clip_seconds == clip_upload._MAX_CLIP_SECONDS == 300.0
 
 
 async def test_camera_cut_is_joined_by_the_hubs_cut(rig: Rig, hub: Hub) -> None:
@@ -573,7 +580,7 @@ async def test_refused_object_is_reported_to_the_hub(
     await rig.idle()
     assert rig.events() == [
         (EVENT.SESSION_START, 1, None),
-        (EVENT.SESSION_ERROR, 1, UPLOAD_ERROR),
+        (EVENT.SESSION_ERROR, 1, _UPLOAD_ERROR),
     ]
     assert "Dropping clip 1" in caplog.text
     assert TOKEN not in caplog.text
@@ -612,7 +619,7 @@ async def test_stop_ends_the_uploads(rig: Rig, hub: Hub, stop: str) -> None:
     key = cmaf.content_key(hub.camera_key, hub.key_number)
     assert rig.segments(1, key) == [payload(0)]
     assert rig.sink.body("session_1/video/index.m3u8") == (
-        cmaf.media_playlist("video", key, TARGET_DURATION, [2.0]).encode()
+        cmaf.media_playlist("video", key, _TARGET_DURATION, [2.0]).encode()
     )
     assert rig.clips.init is None
 
@@ -702,17 +709,17 @@ async def test_old_camera_leaves_the_state_of_the_new_one(
     new_hub = Hub()
     if saved:
         await new_hub.provision(controller)
-    before = state[cb.STATE_KEY]
+    before = state[cb._STATE_KEY]
     gate.set()
     await stopping
     # Without a new state the end of the clip is kept for the hub.
-    assert (state[cb.STATE_KEY] is before) is saved
+    assert (state[cb._STATE_KEY] is before) is saved
     assert rig.events()[-1] == (EVENT.SESSION_STOP, 1, None)
     if not saved:
         # What the old camera saved does not keep the new one from it.
         await new_hub.provision(controller)
     assert (
-        state[cb.STATE_KEY]["certificate"] == controller._provisioned.certificate_value
+        state[cb._STATE_KEY]["certificate"] == controller._provisioned.certificate_value
     )
     controller.close()
 

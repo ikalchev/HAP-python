@@ -19,13 +19,22 @@ from pyhap.camera_buffer import (
     BufferUpload,
     UploadCredentials,
 )
-from pyhap.media import ClipUploader, clip_upload, cmaf, ingest
+from pyhap.media import (
+    ClipUploader,
+    _cmaf as cmaf,
+    _ingest as ingest,
+    clip_upload,
+)
+from pyhap.media._ingest import IngestError, PutResult
 from pyhap.media.clip_buffer import Clip, ClipBuffer
-from pyhap.media.clip_upload import MAX_UPLOADS, TARGET_DURATION, UPLOAD_ERROR
-from pyhap.media.ingest import IngestError, PutResult
+from pyhap.media.clip_upload import _MAX_UPLOADS, _TARGET_DURATION, _UPLOAD_ERROR
 
 from .clip_media import INIT, T0, seconds
 from .media_peer import wait_until
+
+# The upload needs the Recording extra.
+pytest.importorskip("httpx")
+pytest.importorskip("h2")
 
 pytestmark = pytest.mark.timeout(30)
 
@@ -153,11 +162,9 @@ class Bench:
     def make(self, **options: Any) -> ClipUploader:
         options.setdefault("user_agent", self.agent)
         options.setdefault("sensor_id", SENSOR)
-        return ClipUploader(
-            cast(BufferController, self.controller),
-            sink_factory=self.connect,
-            **options,
-        )
+        uploader = ClipUploader(cast(BufferController, self.controller), **options)
+        uploader._connect = self.connect
+        return uploader
 
     def agent(self) -> str:
         self.agents += 1
@@ -267,10 +274,10 @@ async def test_clip_is_sent_in_order(bench: Bench) -> None:
     ) in multivariant.decode()
     assert str(SENSOR).upper() in multivariant.decode()
     assert sink.body(f"session_7/{PLAYLIST}", 0) == (
-        cmaf.media_playlist("video", KEY, TARGET_DURATION).encode()
+        cmaf.media_playlist("video", KEY, _TARGET_DURATION).encode()
     )
     assert sink.body(f"session_7/{PLAYLIST}") == (
-        cmaf.media_playlist("video", KEY, TARGET_DURATION, [2.0, 2.0, 2.0]).encode()
+        cmaf.media_playlist("video", KEY, _TARGET_DURATION, [2.0, 2.0, 2.0]).encode()
     )
     assert cmaf.unseal(KEY, sink.body(f"session_7/{INIT_NAME}")) == (
         cmaf.cmaf_header(INIT)
@@ -337,7 +344,7 @@ async def test_fragments_of_different_lengths_are_one_clip(bench: Bench) -> None
     await bench.idle()
     assert bench.events() == [("started", 7), ("stopped", 7)]
     assert bench.sink.body(f"session_7/{PLAYLIST}") == (
-        cmaf.media_playlist("video", KEY, TARGET_DURATION, lengths).encode()
+        cmaf.media_playlist("video", KEY, _TARGET_DURATION, lengths).encode()
     )
 
 
@@ -350,7 +357,7 @@ async def test_clip_without_fragments_is_reported_failed(
     assert clip.reason == "no recording"
     bench.uploader.upload(upload_of(), clip)
     await bench.idle()
-    assert bench.log == [("failed", 7, UPLOAD_ERROR)]
+    assert bench.log == [("failed", 7, _UPLOAD_ERROR)]
     assert "Clip 7 has no fragment" in caplog.text
 
 
@@ -364,7 +371,7 @@ async def test_clip_that_ends_early_is_finished(
     await bench.idle()
     assert bench.events() == [("started", 7), ("stopped", 7)]
     assert bench.sink.body(f"session_7/{PLAYLIST}") == (
-        cmaf.media_playlist("video", KEY, TARGET_DURATION, [2.0, 2.0]).encode()
+        cmaf.media_playlist("video", KEY, _TARGET_DURATION, [2.0, 2.0]).encode()
     )
     assert "Clip 7 ended early: no fragment in time" in caplog.text
 
@@ -384,11 +391,11 @@ async def test_clip_that_fell_behind_is_reported_failed(
     assert clip.reason == "the reader fell behind"
     gate.set()
     await bench.idle()
-    assert bench.events() == [("started", 7), ("failed", 7, UPLOAD_ERROR)]
+    assert bench.events() == [("started", 7), ("failed", 7, _UPLOAD_ERROR)]
     # The closing playlist names what is there, the event says it is not all.
     assert (
         bench.sink.body(f"session_7/{PLAYLIST}")
-        == cmaf.media_playlist("video", KEY, TARGET_DURATION, [2.0]).encode()
+        == cmaf.media_playlist("video", KEY, _TARGET_DURATION, [2.0]).encode()
     )
     assert "Dropping clip 7, its upload failed: the upload fell behind" in caplog.text
     assert "Traceback" not in caplog.text
@@ -416,7 +423,7 @@ async def test_clip_that_fell_behind_after_a_cut_fails_its_last_part(
         ("stopped", 7),
         ("continued", 7, 101, T0 + seconds(2.0)),
         ("started", 101),
-        ("failed", 101, UPLOAD_ERROR),
+        ("failed", 101, _UPLOAD_ERROR),
     ]
 
 
@@ -440,7 +447,7 @@ async def test_long_clip_is_cut(bench: Bench) -> None:
     ]
     sink = bench.sink
     assert sink.body(f"session_7/{PLAYLIST}") == (
-        cmaf.media_playlist("video", KEY, TARGET_DURATION, [2.0, 2.0, 2.0]).encode()
+        cmaf.media_playlist("video", KEY, _TARGET_DURATION, [2.0, 2.0, 2.0]).encode()
     )
     assert start_time(sink.body("session_101/index.m3u8")) == (
         cmaf.start_time_text(cmaf.unix_time(cut))
@@ -458,7 +465,7 @@ async def test_long_clip_is_cut(bench: Bench) -> None:
     assert "session_101/video/segment_1003.m4s" not in sink.paths()
     assert "session_7/video/segment_1004.m4s" not in sink.paths()
     assert sink.body(f"session_101/{PLAYLIST}") == (
-        cmaf.media_playlist("video", KEY, TARGET_DURATION, [2.0, 2.0]).encode()
+        cmaf.media_playlist("video", KEY, _TARGET_DURATION, [2.0, 2.0]).encode()
     )
     assert bench.events()[-1] == ("stopped", 101)
     assert len(bench.sinks) == 1
@@ -503,7 +510,7 @@ async def test_stop_past_the_bound_goes_to_the_next_clip(bench: Bench) -> None:
         ("stopped", 101),
     ]
     assert bench.sink.body(f"session_101/{PLAYLIST}") == (
-        cmaf.media_playlist("video", KEY, TARGET_DURATION, [2.0]).encode()
+        cmaf.media_playlist("video", KEY, _TARGET_DURATION, [2.0]).encode()
     )
 
 
@@ -534,7 +541,7 @@ async def test_fragment_half_a_second_over_the_target_starts_a_clip(
     buffer = ClipBuffer(stop_grace=0.05)
     buffer.begin(INIT)
     buffer.add(T0, 2.0, payload(0))
-    length = TARGET_DURATION + 0.5
+    length = _TARGET_DURATION + 0.5
     buffer.add(T0 + seconds(2.0), length, payload(1))
     bench.uploader.upload(upload_of(), stopped_clip(buffer, 1, 2.0 + length))
     await bench.idle()
@@ -546,7 +553,7 @@ async def test_fragment_half_a_second_over_the_target_starts_a_clip(
         ("stopped", 101),
     ]
     assert bench.sink.body(f"session_101/{PLAYLIST}") == (
-        cmaf.media_playlist("video", KEY, TARGET_DURATION + 1, [length]).encode()
+        cmaf.media_playlist("video", KEY, _TARGET_DURATION + 1, [length]).encode()
     )
 
 
@@ -561,9 +568,9 @@ def test_clip_needs_a_length(bench: Bench) -> None:
 @pytest.mark.parametrize(
     ("path", "events"),
     [
-        ("session_7/index.m3u8", [("failed", 7, UPLOAD_ERROR)]),
-        (INIT_NAME, [("failed", 7, UPLOAD_ERROR)]),
-        ("segment_1001", [("started", 7), ("failed", 7, UPLOAD_ERROR)]),
+        ("session_7/index.m3u8", [("failed", 7, _UPLOAD_ERROR)]),
+        (INIT_NAME, [("failed", 7, _UPLOAD_ERROR)]),
+        ("segment_1001", [("started", 7), ("failed", 7, _UPLOAD_ERROR)]),
     ],
 )
 async def test_refused_object_drops_the_clip(
@@ -603,15 +610,15 @@ async def test_failed_clip_is_closed_with_what_was_sent(
     # Closed before the hub hears that the clip failed.
     assert bench.log[-2:] == [
         ("put", f"session_7/{PLAYLIST}"),
-        ("failed", 7, UPLOAD_ERROR),
+        ("failed", 7, _UPLOAD_ERROR),
     ]
-    assert bench.events() == [("started", 7), ("failed", 7, UPLOAD_ERROR)]
+    assert bench.events() == [("started", 7), ("failed", 7, _UPLOAD_ERROR)]
     assert clip.reason == "closed"
     playlist = bench.sink.body(f"session_7/{PLAYLIST}")
     assert (
         playlist
         == cmaf.media_playlist(
-            "video", KEY, TARGET_DURATION, [2.0, 2.0] if taken else None
+            "video", KEY, _TARGET_DURATION, [2.0, 2.0] if taken else None
         ).encode()
     )
     assert ("stays without a closing playlist" in caplog.text) is not taken
@@ -635,7 +642,7 @@ async def test_uploader_closes_while_a_failed_clip_is_closed(
     if abort:
         bench.uploader.abort()
     await bench.uploader.close()
-    failed = [] if abort else [("failed", 7, UPLOAD_ERROR)]
+    failed = [] if abort else [("failed", 7, _UPLOAD_ERROR)]
     assert bench.events() == [("started", 7), *failed]
     assert bench.uploader.running == 0
     assert bench.sink.closed == 1
@@ -676,7 +683,7 @@ async def test_refused_credentials_are_reported(bench: Bench, path: str) -> None
     # Without a closing playlist, which would be refused as well.
     assert path in bench.log[-3][1]
     assert bench.log[-2:] == [
-        ("failed", 7, UPLOAD_ERROR),
+        ("failed", 7, _UPLOAD_ERROR),
         ("unauthorized", CREDENTIALS),
     ]
 
@@ -687,7 +694,7 @@ async def test_unanswered_object_drops_the_clip(
     bench.sink.refused["segment_1001"] = PutResult(0, 4, "ConnectTimeout")
     bench.uploader.upload(upload_of(), stopped_clip(recording_of(2), 2))
     await bench.idle()
-    assert bench.events() == [("started", 7), ("failed", 7, UPLOAD_ERROR)]
+    assert bench.events() == [("started", 7), ("failed", 7, _UPLOAD_ERROR)]
     assert "was answered ConnectTimeout" in caplog.text
 
 
@@ -700,7 +707,7 @@ async def test_error_drops_the_clip(
     clip = recording_of(3).clip(T0)
     bench.uploader.upload(upload_of(), clip)
     await bench.idle()
-    assert bench.events() == [("started", 7), ("failed", 7, UPLOAD_ERROR)]
+    assert bench.events() == [("started", 7), ("failed", 7, _UPLOAD_ERROR)]
     assert clip.reason == "closed"
     assert "the TLS credentials cannot be loaded" in caplog.text
 
@@ -716,7 +723,7 @@ async def test_failed_closing_playlist_fails_the_clip(bench: Bench) -> None:
     gate.set()
     await bench.idle(uploader)
     assert bench.log[-2] == ("put", f"session_7/{PLAYLIST}")
-    assert bench.events() == [("started", 7), ("failed", 7, UPLOAD_ERROR)]
+    assert bench.events() == [("started", 7), ("failed", 7, _UPLOAD_ERROR)]
     assert clip.ended
 
 
@@ -767,11 +774,11 @@ async def test_close_ends_the_uploads(bench: Bench) -> None:
     assert bench.events() == [
         ("started", 7),
         ("stopped", 7),
-        ("failed", 8, UPLOAD_ERROR),
-        ("failed", 9, UPLOAD_ERROR),
+        ("failed", 8, _UPLOAD_ERROR),
+        ("failed", 9, _UPLOAD_ERROR),
     ]
     assert sink.body(f"session_7/{PLAYLIST}") == (
-        cmaf.media_playlist("video", KEY, TARGET_DURATION, [2.0]).encode()
+        cmaf.media_playlist("video", KEY, _TARGET_DURATION, [2.0]).encode()
     )
     assert "session_7/video/segment_1002.m4s" not in sink.paths()
     assert started.ended and opening.ended and waiting.ended
@@ -792,10 +799,10 @@ async def test_close_right_after_a_clip_was_taken(bench: Bench) -> None:
     assert clip.ended
     # The recording feeds the clip no more.
     assert buffer.clips == ()
-    assert bench.log == [("failed", 7, UPLOAD_ERROR)]
+    assert bench.log == [("failed", 7, _UPLOAD_ERROR)]
     assert bench.sinks == []
     await bench.uploader.close()
-    assert bench.log == [("failed", 7, UPLOAD_ERROR)]
+    assert bench.log == [("failed", 7, _UPLOAD_ERROR)]
 
 
 async def test_close_before_the_first_fragment_is_sent(bench: Bench) -> None:
@@ -804,7 +811,7 @@ async def test_close_before_the_first_fragment_is_sent(bench: Bench) -> None:
     bench.uploader.upload(upload_of(), recording_of(2).clip(T0))
     await wait_until(lambda: ("started", 7) in bench.log)
     await bench.uploader.close()
-    assert bench.events() == [("started", 7), ("failed", 7, UPLOAD_ERROR)]
+    assert bench.events() == [("started", 7), ("failed", 7, _UPLOAD_ERROR)]
     assert bench.sink.paths().count(f"session_7/{PLAYLIST}") == 1
 
 
@@ -834,7 +841,7 @@ async def test_close_while_the_closing_playlist_is_sent(bench: Bench) -> None:
     await closing
     assert bench.events() == [("started", 7), ("stopped", 7)]
     assert sink.body(f"session_7/{PLAYLIST}") == (
-        cmaf.media_playlist("video", KEY, TARGET_DURATION, [2.0, 2.0]).encode()
+        cmaf.media_playlist("video", KEY, _TARGET_DURATION, [2.0, 2.0]).encode()
     )
 
 
@@ -883,7 +890,7 @@ async def test_close_reports_a_refused_closing_playlist(
     await wait_until(lambda: ("put", "session_7/video/segment_1001.m4s") in bench.log)
     sink.refused[PLAYLIST] = PutResult(503, 4)
     await bench.uploader.close()
-    assert bench.events() == [("started", 7), ("failed", 7, UPLOAD_ERROR)]
+    assert bench.events() == [("started", 7), ("failed", 7, _UPLOAD_ERROR)]
     assert "Clip 7 could not be closed on shutdown" in caplog.text
     assert "answered 503" in caplog.text
     assert sink.closed == 1
@@ -892,14 +899,14 @@ async def test_close_reports_a_refused_closing_playlist(
 async def test_close_does_not_wait_for_a_stuck_closing_playlist(
     bench: Bench, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(clip_upload, "CLOSE_TIMEOUT", 0.05)
+    monkeypatch.setattr(clip_upload, "_CLOSE_TIMEOUT", 0.05)
     sink = bench.sink
     sink.gates["segment_1002"] = asyncio.Event()
     bench.uploader.upload(upload_of(), recording_of(3).clip(T0))
     await wait_until(lambda: ("put", "session_7/video/segment_1001.m4s") in bench.log)
     sink.gates[PLAYLIST] = asyncio.Event()
     await asyncio.wait_for(bench.uploader.close(), 2)
-    assert bench.events() == [("started", 7), ("failed", 7, UPLOAD_ERROR)]
+    assert bench.events() == [("started", 7), ("failed", 7, _UPLOAD_ERROR)]
     assert "Clip 7 could not be closed on shutdown: TimeoutError" in caplog.text
     assert sink.closed == 1
 
@@ -965,11 +972,11 @@ async def test_connection_that_does_not_come_about_fails_the_clip(
     def refuse(*_: Any) -> Sink:
         raise ValueError("the client certificate is not for the client key")
 
-    monkeypatch.setattr(bench.uploader, "_sink_factory", refuse)
+    monkeypatch.setattr(bench.uploader, "_connect", refuse)
     clip = stopped_clip(recording_of(1), 1)
     bench.uploader.upload(upload_of(), clip)
     await bench.idle()
-    assert bench.events() == [("failed", 7, UPLOAD_ERROR)]
+    assert bench.events() == [("failed", 7, _UPLOAD_ERROR)]
     assert clip.ended
     assert "Dropping clip 7" in caplog.text
 
@@ -1047,22 +1054,22 @@ async def test_clips_at_once_are_bounded(bench: Bench) -> None:
     """Verify the uploader refuses a clip while it uploads as many as it may."""
     buffer = recording_of(2)
     bench.sink.gates["segment_1002"] = gate = asyncio.Event()
-    for number in range(1, MAX_UPLOADS + 1):
+    for number in range(1, _MAX_UPLOADS + 1):
         bench.uploader.upload(upload_of(number), stopped_clip(buffer, 2))
     refused = buffer.clip(T0)
     with pytest.raises(RuntimeError, match="no more clips at once"):
-        bench.uploader.upload(upload_of(MAX_UPLOADS + 1), refused)
-    assert bench.uploader.running == MAX_UPLOADS == 8
+        bench.uploader.upload(upload_of(_MAX_UPLOADS + 1), refused)
+    assert bench.uploader.running == _MAX_UPLOADS == 8
     # The clip stays the caller's, which ends it.
     assert not refused.ended
     refused.close()
     gate.set()
     await bench.idle()
     # There is room again once a clip has ended.
-    bench.uploader.upload(upload_of(MAX_UPLOADS + 1), stopped_clip(buffer, 1))
+    bench.uploader.upload(upload_of(_MAX_UPLOADS + 1), stopped_clip(buffer, 1))
     await bench.idle()
     stopped = [event[1] for event in bench.events() if event[0] == "stopped"]
-    assert sorted(stopped) == list(range(1, MAX_UPLOADS + 2))
+    assert sorted(stopped) == list(range(1, _MAX_UPLOADS + 2))
     assert not [event for event in bench.events() if event[0] == "failed"]
 
 
@@ -1090,8 +1097,6 @@ def test_uploader_needs_the_recording_extra(
     monkeypatch.setattr(ingest, "_httpx", missing)
     with pytest.raises(ImportError, match="Recording extra"):
         ClipUploader(cast(BufferController, bench.controller), user_agent=AGENT)
-    # A connection of the caller's needs nothing.
-    bench.make()
 
 
 def test_default_connection_is_an_ingest_client(
@@ -1110,8 +1115,8 @@ def test_default_connection_is_an_ingest_client(
         CREDENTIALS.publishing_point,
         (b"one", b"two"),
     )
-    clip_upload._ingest_client(credentials, AGENT)
-    clip_upload._ingest_client(CREDENTIALS, AGENT)
+    clip_upload._ingest_client(credentials, AGENT, ingest.DEFAULT_TIMEOUT)
+    clip_upload._ingest_client(CREDENTIALS, AGENT, ingest.DEFAULT_TIMEOUT)
     assert made == [
         (
             (CREDENTIALS.publishing_point, CREDENTIALS.client_key, b"certificate"),
@@ -1148,7 +1153,7 @@ def test_timeout_reaches_the_ingest_client(
         ClipUploader(controller, user_agent=AGENT),
         ClipUploader(controller, user_agent=AGENT, timeout=90.0),
     ):
-        uploader._sink_factory(CREDENTIALS, AGENT)
+        uploader._connect(CREDENTIALS, AGENT)
     assert [kwargs["timeout"] for kwargs in made] == [ingest.DEFAULT_TIMEOUT, 90.0]
 
 
@@ -1158,4 +1163,4 @@ def test_closing_playlist_has_time_for_a_new_connection() -> None:
     The object that was on its way when the uploader closed was cancelled,
     which costs its connection.
     """
-    assert clip_upload.CLOSE_TIMEOUT > ingest.DEFAULT_CONNECT_TIMEOUT
+    assert clip_upload._CLOSE_TIMEOUT > ingest.DEFAULT_CONNECT_TIMEOUT

@@ -199,8 +199,7 @@ hub asks for to the hub's publishing point (see
 * The :class:`~pyhap.media.clip_recording.ClipBufferDelegate` cuts a
   :class:`~pyhap.media.clip_buffer.Clip` out of the buffer for each Start.
 * The :class:`~pyhap.media.clip_upload.ClipUploader` runs one task per clip.
-  It packages and seals with :mod:`pyhap.media.cmaf` and sends with an
-  :class:`~pyhap.media.ingest.IngestClient`.
+  It packages and seals the fragments and sends them over HTTP/2.
 
 All four run on the camera's loop. Only the TLS setup of a new connection
 and the writing of the state file leave it, for a thread.
@@ -242,11 +241,11 @@ The modules
    * - :mod:`pyhap.media.clip_upload`
      - ``ClipUploader``: packages, seals and uploads the clips, one session
        of at most five minutes each
-   * - :mod:`pyhap.media.cmaf`
+   * - :mod:`pyhap.media._cmaf`
      - Clip packaging: content key, sealing, playlists, reading fragmented
-       MP4 (no I/O)
-   * - :mod:`pyhap.media.ingest`
-     - ``IngestClient``: HTTP/2 with mutual TLS to the publishing point
+       MP4, no I/O (internal)
+   * - :mod:`pyhap.media._ingest`
+     - HTTP/2 with mutual TLS to the publishing point (internal)
    * - :mod:`pyhap.media.worker`
      - ``MediaWorker``: the loop the sources run on
    * - :mod:`pyhap.media._worker`

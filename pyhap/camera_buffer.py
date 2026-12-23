@@ -60,29 +60,19 @@ if TYPE_CHECKING:
     from pyhap.characteristic import Characteristic
 
 __all__ = [
-    "STATE_KEY",
     "BufferActivity",
     "BufferActivityType",
     "BufferController",
     "BufferDelegate",
-    "BufferEvent",
-    "BufferEventCommand",
-    "BufferEventCommandType",
-    "BufferEventType",
     "BufferStopAction",
     "BufferUpload",
-    "BufferUploadCommand",
-    "BufferUploadCommandType",
-    "CameraKey",
-    "ClientCertificate",
-    "PublishingPoint",
     "UploadCredentials",
 ]
 
 logger = logging.getLogger(__name__)
 
 # accessory_state key of what the hub provisioned.
-STATE_KEY = "buffer"
+_STATE_KEY = "buffer"
 # Bytes of a Camera Key.
 _CAMERA_KEY_SIZE = 32
 _MAX_KEY_NUMBER = (1 << 48) - 1
@@ -126,7 +116,7 @@ class BufferActivityType(IntEnum):
     SHOULD_NOT_RECORD = 2
 
 
-class BufferUploadCommandType(IntEnum):
+class _BufferUploadCommandType(IntEnum):
     """What a Buffer Upload Command does with a clip."""
 
     START = 1
@@ -141,14 +131,14 @@ class BufferStopAction(IntEnum):
     FINALIZE = 2
 
 
-class BufferEventCommandType(IntEnum):
+class _BufferEventCommandType(IntEnum):
     """What a Buffer Event Command does with the event queue."""
 
     QUERY = 1
     ACKNOWLEDGE = 2
 
 
-class BufferEventType(IntEnum):
+class _BufferEventType(IntEnum):
     """The kind of an event of the event queue."""
 
     SESSION_START = 1
@@ -220,7 +210,7 @@ def _encode_csr_response(request: bytes, signature: bytes) -> bytes:
 
 
 @dataclass(frozen=True)
-class ClientCertificate:
+class _ClientCertificate:
     """The value of Camera Client Certificate: DER certificates."""
 
     certificate: bytes
@@ -233,7 +223,7 @@ class ClientCertificate:
         return data
 
     @classmethod
-    def decode(cls, data: bytes) -> ClientCertificate:
+    def decode(cls, data: bytes) -> _ClientCertificate:
         fields = _fields(data)
         certificate = _required(fields, 1)
         if not certificate:
@@ -248,7 +238,7 @@ def _encode_certificate_status(needs_update: bool) -> bytes:
 
 
 @dataclass(frozen=True, repr=False)
-class CameraKey:
+class _CameraKey:
     """A Camera Key write: the 32-byte key and its key number.
 
     The number is no counter, hubs hand out numbers in no order.
@@ -261,7 +251,7 @@ class CameraKey:
         return f"CameraKey(number={self.number})"
 
     @classmethod
-    def decode(cls, data: bytes) -> CameraKey:
+    def decode(cls, data: bytes) -> _CameraKey:
         fields = _fields(data)
         key = _required(fields, 1)
         if len(key) != _CAMERA_KEY_SIZE:
@@ -279,7 +269,7 @@ def _encode_key_id(number: int) -> bytes:
 
 
 @dataclass(frozen=True, repr=False)
-class PublishingPoint:
+class _PublishingPoint:
     """The value of Camera Recording Publishing Point.
 
     ``url`` is the HTTPS address the clips are uploaded below, without
@@ -304,7 +294,7 @@ class PublishingPoint:
         return urllib.parse.urlsplit(self.url).hostname
 
     @classmethod
-    def decode(cls, data: bytes) -> PublishingPoint:
+    def decode(cls, data: bytes) -> _PublishingPoint:
         fields = _fields(data)
         url = _https_url(_required(fields, 1))
         authorities = tuple(_required(_fields(item), 1) for item in fields.get(2, ()))
@@ -315,7 +305,7 @@ def _https_url(data: bytes) -> str:
     try:
         url = data.decode()
         parts = urllib.parse.urlsplit(url)
-        # What the upload takes, see pyhap.media.ingest: an address it
+        # What the upload takes, see pyhap.media._ingest: an address it
         # refuses must not look provisioned. Reading the port checks it.
         if (
             parts.scheme == "https"
@@ -338,9 +328,8 @@ class BufferActivity:
 
     ``start`` is the 64-bit NTP timestamp the fragment begins at, counted
     from the time the recording's first fragment states: seconds since 1900
-    in the upper 32 bits, the fraction in the lower, see
-    :func:`pyhap.media.cmaf.unix_time`. ``duration`` is the fragment's, in
-    milliseconds.
+    in the upper 32 bits, the fraction in the lower. ``duration`` is the
+    fragment's, in milliseconds.
     """
 
     start: int
@@ -349,10 +338,11 @@ class BufferActivity:
 
     @property
     def should_record(self) -> bool:
+        """Whether the hub wants the fragment kept."""
         return self.activity == BufferActivityType.SHOULD_RECORD
 
     @classmethod
-    def decode(cls, data: bytes) -> BufferActivity:
+    def _decode(cls, data: bytes) -> BufferActivity:
         fields = _fields(data)
         return cls(
             _to_int(_required(fields, 1)),
@@ -362,7 +352,7 @@ class BufferActivity:
 
 
 @dataclass(frozen=True)
-class BufferUploadCommand:
+class _BufferUploadCommand:
     """A Buffer Upload Command of the hub.
 
     ``session_id`` is the hub's name for the clip. ``start`` and ``stop``
@@ -370,20 +360,20 @@ class BufferUploadCommand:
     """
 
     session_id: bytes
-    command: BufferUploadCommandType | int
+    command: _BufferUploadCommandType | int
     start: int | None = None
     stop: int | None = None
     stop_action: BufferStopAction | int | None = None
 
     @classmethod
-    def decode(cls, data: bytes) -> BufferUploadCommand:
+    def decode(cls, data: bytes) -> _BufferUploadCommand:
         fields = _fields(data)
         session_id = _required(fields, 1)
         if not session_id:
             raise ValueError("Empty session ID")
         return cls(
             session_id,
-            _to_enum(BufferUploadCommandType, _to_int(_required(fields, 2))),
+            _to_enum(_BufferUploadCommandType, _to_int(_required(fields, 2))),
             _optional_int(fields, 3),
             _optional_int(fields, 4),
             _to_enum(BufferStopAction, _optional_int(fields, 5)),
@@ -396,25 +386,25 @@ def _encode_clip_id(clip_id: int) -> bytes:
 
 
 @dataclass(frozen=True)
-class BufferEventCommand:
+class _BufferEventCommand:
     """A Buffer Event Command: query the event queue or acknowledge events."""
 
-    command: BufferEventCommandType | int
+    command: _BufferEventCommandType | int
     sequence_number: int | None = None
     limit: int | None = None
 
     @classmethod
-    def decode(cls, data: bytes) -> BufferEventCommand:
+    def decode(cls, data: bytes) -> _BufferEventCommand:
         fields = _fields(data)
         return cls(
-            _to_enum(BufferEventCommandType, _to_int(_required(fields, 1))),
+            _to_enum(_BufferEventCommandType, _to_int(_required(fields, 1))),
             _optional_int(fields, 2),
             _optional_int(fields, 3),
         )
 
 
 @dataclass(frozen=True)
-class BufferEvent:
+class _BufferEvent:
     """One event of the queue a hub may read with Buffer Event Command.
 
     ``session`` is the clip's session number for the session events,
@@ -423,7 +413,7 @@ class BufferEvent:
     """
 
     sequence_number: int
-    type: BufferEventType | int
+    type: _BufferEventType | int
     session: int | None = None
     active: bool | None = None
     error: int | None = None
@@ -431,21 +421,21 @@ class BufferEvent:
     def encode(self) -> bytes:
         data = hksv3.encode_item(1, _uint64(self.sequence_number))
         data += hksv3.encode_item(2, bytes((self.type,)))
-        if self.type == BufferEventType.MOTION:
+        if self.type == _BufferEventType.MOTION:
             body = hksv3.encode_item(1, bytes((bool(self.active),)))
             return data + hksv3.encode_item(5, body)
         body = hksv3.encode_item(1, _uint64(self.session or 0))
-        if self.type == BufferEventType.SESSION_START:
+        if self.type == _BufferEventType.SESSION_START:
             return data + hksv3.encode_item(3, body)
-        if self.type == BufferEventType.SESSION_STOP:
+        if self.type == _BufferEventType.SESSION_STOP:
             return data + hksv3.encode_item(4, body)
-        if self.type == BufferEventType.SESSION_ERROR:
+        if self.type == _BufferEventType.SESSION_ERROR:
             body += hksv3.encode_item(2, bytes((self.error or 0,)))
             return data + hksv3.encode_item(6, body)
         return data
 
 
-def _stored_event(entry: Any) -> BufferEvent:
+def _stored_event(entry: Any) -> _BufferEvent:
     """The event of an entry of the stored queue.
 
     :raises Exception: For an entry that is no event or would not encode.
@@ -457,12 +447,12 @@ def _stored_event(entry: Any) -> BufferEvent:
         active is not None and type(active) is not bool
     ):
         raise TypeError("Not a stored event")
-    event = BufferEvent(sequence, kind, session, active, error)
+    event = _BufferEvent(sequence, kind, session, active, error)
     event.encode()
     return event
 
 
-def _encode_events(events: Iterable[BufferEvent]) -> bytes:
+def _encode_events(events: Iterable[_BufferEvent]) -> bytes:
     """The answer to a Buffer Event Command."""
     return hksv3.encode_list(1, (event.encode() for event in events))
 
@@ -660,19 +650,19 @@ class _Provisioned:
     """
 
     client_key: ec.EllipticCurvePrivateKey | None = field(default=None, repr=False)
-    certificate: ClientCertificate | None = None
+    certificate: _ClientCertificate | None = None
     # The value as the hub wrote it, a hub reads back what it wrote.
     certificate_value: str = field(default="", repr=False)
     not_valid_after: dt.datetime | None = None
-    camera_key: CameraKey | None = None
-    publishing_point: PublishingPoint | None = None
+    camera_key: _CameraKey | None = None
+    publishing_point: _PublishingPoint | None = None
     publishing_point_value: str = field(default="", repr=False)
     # The session number of the next clip, from the current time on.
     next_session: int = 0
     # The stored session number: no number from it on was handed out.
     reserved: int = 0
     event_sequence: int = 0
-    events: list[BufferEvent] = field(default_factory=list)
+    events: list[_BufferEvent] = field(default_factory=list)
     # The publishing point refused the certificate.
     refused: bool = False
 
@@ -702,9 +692,8 @@ class BufferController:
 
     The client key, the certificate, the Camera Key, the publishing point,
     the next session number and the event queue live in the accessory's
-    stored state under ``STATE_KEY`` and are gone when the last pairing is
-    removed. The session numbers still count on, see
-    :meth:`next_session_number`.
+    stored state and are gone when the last pairing is removed. The session
+    numbers still count on, see :meth:`next_session_number`.
 
     Camera Client Certificate Status reads Needs Update while any of
     certificate, Camera Key and publishing point is missing, from seven
@@ -901,7 +890,7 @@ class BufferController:
         self._last_stored = (
             None
             if aid is None
-            else self.camera.driver.accessory_state(aid).get(STATE_KEY)
+            else self.camera.driver.accessory_state(aid).get(_STATE_KEY)
         )
         self._provisioned = self._load(aid)
         self._forget_uploads()
@@ -936,7 +925,7 @@ class BufferController:
         self._motion = False
         self._loaded_aid = aid = self._stored_aid()
         if aid is not None:
-            self.camera.driver.accessory_state(aid).pop(STATE_KEY, None)
+            self.camera.driver.accessory_state(aid).pop(_STATE_KEY, None)
             self.camera._schedule_save("camera")
         self._show(notify=False)
         self._arm_renewal_check()
@@ -1129,7 +1118,7 @@ class BufferController:
         """The stored state of ``aid`` to read, empty if there is none."""
         if aid is None:
             return {}
-        stored = self.camera.driver.accessory_state(aid).get(STATE_KEY)
+        stored = self.camera.driver.accessory_state(aid).get(_STATE_KEY)
         return stored if isinstance(stored, dict) else {}
 
     def _load(self, aid: int | None) -> _Provisioned:  # noqa: C901
@@ -1150,7 +1139,7 @@ class BufferController:
             logger.warning("Ignoring the stored client key of aid %s", aid)
         try:
             if (value := stored.get("certificate")) and held.client_key is not None:
-                certificate = ClientCertificate.decode(base64_to_bytes(value))
+                certificate = _ClientCertificate.decode(base64_to_bytes(value))
                 held.not_valid_after = _check_certificate(certificate, held.client_key)
                 held.certificate = certificate
                 held.certificate_value = value
@@ -1158,7 +1147,7 @@ class BufferController:
             logger.warning("Ignoring the stored client certificate of aid %s", aid)
         try:
             if value := stored.get("camera_key"):
-                held.camera_key = CameraKey.decode(base64_to_bytes(value))
+                held.camera_key = _CameraKey.decode(base64_to_bytes(value))
         except Exception:  # noqa: BLE001
             logger.warning("Ignoring the stored Camera Key of aid %s", aid)
         try:
@@ -1209,7 +1198,7 @@ class BufferController:
         if (aid := self._sync()) is None or not self._paired():
             return
         state = self.camera.driver.accessory_state(aid)
-        if self._closed and state.get(STATE_KEY) is not self._last_stored:
+        if self._closed and state.get(_STATE_KEY) is not self._last_stored:
             # A new camera uses it by now, the application replaced this one.
             return
         held = self._provisioned
@@ -1240,7 +1229,7 @@ class BufferController:
             )
         if held.publishing_point is not None:
             stored["publishing_point"] = held.publishing_point_value
-        state[STATE_KEY] = self._last_stored = stored
+        state[_STATE_KEY] = self._last_stored = stored
         if write:
             self.camera._schedule_save("camera")
 
@@ -1325,7 +1314,7 @@ class BufferController:
             # A hub writes what the camera holds again and again.
             return
         try:
-            certificate = ClientCertificate.decode(data)
+            certificate = _ClientCertificate.decode(data)
             if held.client_key is None:
                 raise ValueError("No certificate request was answered")  # noqa: TRY301
             not_valid_after = _check_certificate(certificate, held.client_key)
@@ -1351,7 +1340,7 @@ class BufferController:
                 self._save()
         else:
             try:
-                key = CameraKey.decode(data)
+                key = _CameraKey.decode(data)
             except ValueError:
                 # Never the value, it is the key.
                 logger.warning("Ignoring a malformed Camera Key write")
@@ -1396,7 +1385,7 @@ class BufferController:
         # Write only, nothing reads the verdict back.
         self._activity_char.value = ""
         try:
-            activity = BufferActivity.decode(_decode_value(value))
+            activity = BufferActivity._decode(_decode_value(value))
         except ValueError:
             logger.warning("Ignoring a malformed Buffer Activity Command write")
             raise _invalid() from None
@@ -1410,15 +1399,15 @@ class BufferController:
     async def _set_upload(self, value: Any) -> str:
         """Start or stop a clip and answer its Clip ID."""
         try:
-            command = BufferUploadCommand.decode(_decode_value(value))
+            command = _BufferUploadCommand.decode(_decode_value(value))
         except ValueError:
             logger.warning("Ignoring a malformed Buffer Upload Command write")
             raise _invalid() from None
-        if command.command == BufferUploadCommandType.STOP:
+        if command.command == _BufferUploadCommandType.STOP:
             return to_base64_str(_encode_clip_id(await self._stop_upload(command)))
         if command.command not in (
-            BufferUploadCommandType.START,
-            BufferUploadCommandType.START_AND_STOP,
+            _BufferUploadCommandType.START,
+            _BufferUploadCommandType.START_AND_STOP,
         ):
             logger.warning("Ignoring an unknown Buffer Upload Command")
             raise _invalid()
@@ -1429,7 +1418,7 @@ class BufferController:
             if (starting := self._starting.get(command.session_id)) is not None:
                 await asyncio.shield(starting)
             number = known.number
-            if command.command == BufferUploadCommandType.START_AND_STOP:
+            if command.command == _BufferUploadCommandType.START_AND_STOP:
                 number = await self._stop_upload(command)
             return to_base64_str(_encode_clip_id(number))
         if (joined := self._join(command.start)) is not None:
@@ -1437,7 +1426,7 @@ class BufferController:
             self._uploads[command.session_id] = joined
             self._named[command.session_id] = joined
             self._trim_uploads()
-            if command.command == BufferUploadCommandType.START_AND_STOP:
+            if command.command == _BufferUploadCommandType.START_AND_STOP:
                 await self._stop(joined, command)
             return to_base64_str(_encode_clip_id(joined.number))
         credentials = self.credentials
@@ -1449,7 +1438,7 @@ class BufferController:
             raise HapStatusError(HAP_SERVER_STATUS.RESOURCE_DOES_NOT_EXIST)
         number = self.next_session_number()
         upload = BufferUpload(command.session_id, number, command.start, credentials)
-        if command.command == BufferUploadCommandType.START_AND_STOP:
+        if command.command == _BufferUploadCommandType.START_AND_STOP:
             upload.stop = command.stop
             upload.stop_action = command.stop_action
             upload._stopped = True
@@ -1488,7 +1477,7 @@ class BufferController:
             del self._uploads[session_id]
             self._named.pop(session_id, None)
 
-    async def _stop_upload(self, command: BufferUploadCommand) -> int:
+    async def _stop_upload(self, command: _BufferUploadCommand) -> int:
         """Stop a clip and return its Clip ID, 0 for a clip not known."""
         upload = self._uploads.get(command.session_id)
         if upload is None or self.delegate is None:
@@ -1524,7 +1513,7 @@ class BufferController:
         await self._stop(upload, command)
         return upload.number
 
-    async def _stop_unless_joined(self, command: BufferUploadCommand) -> None:
+    async def _stop_unless_joined(self, command: _BufferUploadCommand) -> None:
         """Stop the clip the camera carried on if the hub has let go of it.
 
         A Stop at the camera's cut is the hub's own cut if its Start follows.
@@ -1536,7 +1525,7 @@ class BufferController:
         if upload is not None and upload in self._continued:
             await self._stop(upload, command)
 
-    async def _stop(self, upload: BufferUpload, command: BufferUploadCommand) -> None:
+    async def _stop(self, upload: BufferUpload, command: _BufferUploadCommand) -> None:
         """Stop ``upload`` as ``command`` says. A repeated Stop changes nothing."""
         if upload._stopped or upload._cut or self.delegate is None:
             return
@@ -1583,30 +1572,37 @@ class BufferController:
         active = bool(active)
         if active != self._motion:
             self._motion = active
-            self._push_event(BufferEventType.MOTION, active=active)
+            self._push_event(_BufferEventType.MOTION, active=active)
 
     def session_started(self, number: int) -> None:
         """Queue the event that the upload of session ``number`` started."""
-        self._push_event(BufferEventType.SESSION_START, session=number)
+        self._push_event(_BufferEventType.SESSION_START, session=number)
 
     def session_stopped(self, number: int) -> None:
         """Queue the event that the upload of session ``number`` is complete."""
         self._ended(number)
-        self._push_event(BufferEventType.SESSION_STOP, session=number)
+        self._push_event(_BufferEventType.SESSION_STOP, session=number)
 
     def session_failed(self, number: int, error: int) -> None:
-        """Queue the event that session ``number`` failed with ``error``."""
+        """Queue the event that session ``number`` failed with ``error``.
+
+        The hub's clip is over then: a repeated Start begins another one.
+
+        :param error: The code of the event, one byte. The camera's own
+            uploads give 1, no hub was seen to read it.
+        :raises ValueError: ``error`` does not fit one byte.
+        """
         if not 0 <= error <= 255:
             raise ValueError("The error code must fit one byte")
         self._ended(number)
         for upload in self._uploads.values():
             if upload.number == number:
                 upload._failed = True
-        self._push_event(BufferEventType.SESSION_ERROR, session=number, error=error)
+        self._push_event(_BufferEventType.SESSION_ERROR, session=number, error=error)
 
     def _push_event(
         self,
-        kind: BufferEventType,
+        kind: _BufferEventType,
         session: int | None = None,
         active: bool | None = None,
         error: int | None = None,
@@ -1618,23 +1614,23 @@ class BufferController:
         held = self._provisioned
         held.event_sequence += 1
         held.events.append(
-            BufferEvent(held.event_sequence, kind, session, active, error)
+            _BufferEvent(held.event_sequence, kind, session, active, error)
         )
         del held.events[:-_MAX_EVENTS]
         # A busy scene must not write the state file with every motion edge.
-        self._save(write=kind != BufferEventType.MOTION)
+        self._save(write=kind != _BufferEventType.MOTION)
         self._sequence_char.set_value(held.event_sequence & 0xFFFFFFFF)
 
     async def _set_event_command(self, value: Any) -> str:
         """Answer the queued events, or drop the acknowledged ones."""
         try:
-            command = BufferEventCommand.decode(_decode_value(value))
+            command = _BufferEventCommand.decode(_decode_value(value))
         except ValueError:
             logger.warning("Ignoring a malformed Buffer Event Command write")
             raise _invalid() from None
         held = self._provisioned
-        answer: list[BufferEvent] = []
-        if command.command == BufferEventCommandType.ACKNOWLEDGE:
+        answer: list[_BufferEvent] = []
+        if command.command == _BufferEventCommandType.ACKNOWLEDGE:
             acknowledged = command.sequence_number
             if acknowledged is None:
                 acknowledged = held.event_sequence
@@ -1642,7 +1638,7 @@ class BufferController:
             if len(kept) != len(held.events):
                 held.events = kept
                 self._save()
-        elif command.command == BufferEventCommandType.QUERY:
+        elif command.command == _BufferEventCommandType.QUERY:
             first = command.sequence_number or 0
             answer = [e for e in held.events if e.sequence_number >= first]
             if command.limit:
@@ -1654,7 +1650,7 @@ class BufferController:
 
 
 def _check_certificate(
-    certificate: ClientCertificate, key: ec.EllipticCurvePrivateKey
+    certificate: _ClientCertificate, key: ec.EllipticCurvePrivateKey
 ) -> dt.datetime:
     """Make sure the certificate is the camera's, return when it runs out.
 
@@ -1683,12 +1679,12 @@ def _check_certificate(
     return _not_valid_after(leaf)
 
 
-def _check_publishing_point(data: bytes) -> PublishingPoint:
+def _check_publishing_point(data: bytes) -> _PublishingPoint:
     """Decode a publishing point and make sure its authorities decode.
 
     :raises ValueError: Otherwise. The message never has the address.
     """
-    publishing_point = PublishingPoint.decode(data)
+    publishing_point = _PublishingPoint.decode(data)
     for authority in publishing_point.server_authorities:
         try:
             x509.load_der_x509_certificate(authority)

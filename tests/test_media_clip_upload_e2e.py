@@ -7,9 +7,9 @@ from typing import cast
 import pytest
 
 from pyhap.camera_buffer import BufferController, UploadCredentials
-from pyhap.media import ClipUploader, cmaf
-from pyhap.media.clip_upload import TARGET_DURATION
-from pyhap.media.ingest import user_agent
+from pyhap.media import ClipUploader, _cmaf as cmaf
+from pyhap.media._ingest import user_agent
+from pyhap.media.clip_upload import _TARGET_DURATION
 
 from .clip_media import INIT, T0
 from .media_peer import wait_until
@@ -113,7 +113,7 @@ async def test_clips_reach_the_publishing_point(
         payload(2),
     ]
     assert requests[6].body == (
-        cmaf.media_playlist("video", KEY, TARGET_DURATION, [2.0, 2.0, 2.0]).encode()
+        cmaf.media_playlist("video", KEY, _TARGET_DURATION, [2.0, 2.0, 2.0]).encode()
     )
     for secret in (PATH_SECRET, QUERY_SECRET, CAMERA_KEY.hex(), KEY.key.hex()):
         assert secret not in caplog.text
@@ -138,7 +138,7 @@ async def test_refused_segment_fails_the_clip(
     # The clip ends with the segment before it.
     assert last.path.startswith(f"/v1/{PATH_SECRET}/session_7/video/index.m3u8")
     assert (
-        last.body == cmaf.media_playlist("video", KEY, TARGET_DURATION, [2.0]).encode()
+        last.body == cmaf.media_playlist("video", KEY, _TARGET_DURATION, [2.0]).encode()
     )
     assert clip.ended
     assert "video/segment_1002.m4s (2032 bytes) was answered 403" in caplog.text
@@ -166,7 +166,7 @@ async def test_close_while_a_segment_is_on_its_way(
     last = server.requests[-1]
     assert last.path.startswith(f"/v1/{PATH_SECRET}/session_7/video/index.m3u8")
     assert (
-        last.body == cmaf.media_playlist("video", KEY, TARGET_DURATION, [2.0]).encode()
+        last.body == cmaf.media_playlist("video", KEY, _TARGET_DURATION, [2.0]).encode()
     )
     # Its connection was not used again.
     assert server.connections == 2

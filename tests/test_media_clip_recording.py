@@ -21,14 +21,20 @@ from pyhap.camera_buffer import (
     UploadCredentials,
 )
 from pyhap.hds_recording import RecordingPacket
-from pyhap.media import clip_buffer, clip_recording, cmaf, mpegts, recording
+from pyhap.media import (
+    _cmaf as cmaf,
+    clip_buffer,
+    clip_recording,
+    mpegts,
+    recording,
+)
+from pyhap.media._cmaf import CmafError
 from pyhap.media.clip_buffer import Clip, ClipBuffer
 from pyhap.media.clip_recording import (
     ClipBufferDelegate,
     ClipRecordingMediaDelegate,
-    FragmentDater,
+    _FragmentDater,
 )
-from pyhap.media.cmaf import CmafError
 from pyhap.media.pool import ChannelPull, SourcePool
 from pyhap.media.recording_delegate import (
     MAX_PENDING_OUTPUT,
@@ -92,7 +98,7 @@ def test_dater_counts_from_the_origin() -> None:
         asked.append(1)
         return ORIGIN
 
-    dater = FragmentDater(INFO, origin, clock=lambda: 0.0)
+    dater = _FragmentDater(INFO, origin, clock=lambda: 0.0)
     # ffmpeg starts the video a little after zero when the sound is first.
     plain = [fragment(205), fragment(205 + TIMESCALE, 2 * TIMESCALE), fragment(30925)]
     dated = [dater.date(item) for item in plain]
@@ -109,7 +115,7 @@ def test_dater_counts_from_the_origin() -> None:
 
 def test_dater_keeps_the_resolution_of_the_timescale() -> None:
     """Verify times are exact to the tick, without drift over a recording."""
-    dater = FragmentDater(INFO, lambda: ORIGIN)
+    dater = _FragmentDater(INFO, lambda: ORIGIN)
     dater.date(fragment(0, 341))
     late = dater.date(fragment(3600 * TIMESCALE + 341))
     assert late.start == T0 + 3600 * NTP_SECOND + 341 * NTP_SECOND // TIMESCALE
@@ -118,7 +124,7 @@ def test_dater_keeps_the_resolution_of_the_timescale() -> None:
 def test_dater_dates_buffered_media_in_the_past() -> None:
     """Verify a recording that starts with its buffer is dated when that arrived."""
     now = ORIGIN + 4.0
-    dater = FragmentDater(INFO, lambda: now - 4.0, clock=lambda: now)
+    dater = _FragmentDater(INFO, lambda: now - 4.0, clock=lambda: now)
     dated = [dater.date(fragment(index * TIMESCALE)) for index in range(6)]
     starts = [cmaf.unix_time(item.start) for item in dated]
     assert starts == [ORIGIN + index for index in range(6)]
@@ -128,7 +134,7 @@ def test_dater_dates_buffered_media_in_the_past() -> None:
 
 def test_dater_without_an_origin(caplog: pytest.LogCaptureFixture) -> None:
     """Verify a recording without an origin is dated by its first fragment's end."""
-    dater = FragmentDater(INFO, lambda: None, clock=lambda: ORIGIN + 2.0)
+    dater = _FragmentDater(INFO, lambda: None, clock=lambda: ORIGIN + 2.0)
     with caplog.at_level(logging.DEBUG, logger=clip_recording.__name__):
         first = dater.date(fragment(0, 2 * TIMESCALE))
         second = dater.date(fragment(2 * TIMESCALE))
@@ -138,7 +144,7 @@ def test_dater_without_an_origin(caplog: pytest.LogCaptureFixture) -> None:
 
 def test_dater_without_decode_times() -> None:
     """Verify fragments without a tfdt box follow one another."""
-    dater = FragmentDater(INFO, lambda: ORIGIN)
+    dater = _FragmentDater(INFO, lambda: ORIGIN)
     dated = [dater.date(fragment(None, 2 * TIMESCALE)) for _ in range(3)]
     assert [item.start - T0 for item in dated] == [0, seconds(2.0), seconds(4.0)]
     assert [cmaf.parse_fragment(item.data, INFO).ntp for item in dated] == [
@@ -150,7 +156,7 @@ def test_dater_without_decode_times() -> None:
 def test_dater_counts_across_the_end_of_the_ntp_era() -> None:
     """Verify fragments are dated past 2036-02-07, where the timestamp wraps."""
     era_end = calendar.timegm((2036, 2, 7, 6, 28, 16))
-    dater = FragmentDater(INFO, lambda: era_end - 1.0)
+    dater = _FragmentDater(INFO, lambda: era_end - 1.0)
     dated = [dater.date(fragment(index * TIMESCALE)) for index in range(3)]
     assert [item.start for item in dated] == [(1 << 64) - NTP_SECOND, 0, NTP_SECOND]
     assert [cmaf.unix_time(item.start) for item in dated] == [
@@ -165,7 +171,7 @@ def test_dater_counts_across_the_end_of_the_ntp_era() -> None:
 
 def test_dater_refuses_a_fragment_without_video() -> None:
     """Verify a fragment of the audio track alone is not dated."""
-    dater = FragmentDater(INFO, lambda: ORIGIN)
+    dater = _FragmentDater(INFO, lambda: ORIGIN)
     with pytest.raises(CmafError, match="without video"):
         dater.date(fragment(0, track=2))
     # The recording's first video fragment still starts at the origin.
@@ -301,7 +307,7 @@ async def test_running_recording_does_not_expire(
     delegate.clips.expire()
     assert len(delegate.clips.fragments) == 1
     await stream.aclose()
-    assert [timer.delay for timer in timers] == [clip_recording.CLIP_RETENTION]
+    assert [timer.delay for timer in timers] == [clip_recording._CLIP_RETENTION]
     assert len(delegate.clips.fragments) == 1
     # Closing the delegate leaves no timer behind.
     await delegate.close()
@@ -474,7 +480,7 @@ async def test_recording_nobody_reads_is_bounded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify unread output beyond the delegate's limit ends the recording."""
-    monkeypatch.setattr(clip_recording, "MAX_PENDING_CLIP_OUTPUT", 2 << 20)
+    monkeypatch.setattr(clip_recording, "_MAX_PENDING_CLIP_OUTPUT", 2 << 20)
     output = INIT + fragment(0, payload=bytes(3 << 20))
     delegate = ClipRecordingMediaDelegate(cast(Any, BurstProvider(output)), MEDIUM)
     with pytest.raises(RecordingError) as error:
@@ -536,7 +542,7 @@ def fake_passthrough(monkeypatch: pytest.MonkeyPatch) -> list[float | None]:
     """Run the fake transcoder; collect the origins the recordings are dated by."""
     origins: list[float | None] = []
 
-    class Dater(FragmentDater):
+    class Dater(_FragmentDater):
         def __init__(self, init: cmaf.InitInfo, origin: Any) -> None:
             def spy() -> float | None:
                 origins.append(origin())
@@ -547,7 +553,7 @@ def fake_passthrough(monkeypatch: pytest.MonkeyPatch) -> list[float | None]:
     monkeypatch.setattr(
         clip_recording, "passthrough_ffmpeg_args", lambda *_a, **_k: FAKE_TRANSCODER
     )
-    monkeypatch.setattr(clip_recording, "FragmentDater", Dater)
+    monkeypatch.setattr(clip_recording, "_FragmentDater", Dater)
     return origins
 
 
