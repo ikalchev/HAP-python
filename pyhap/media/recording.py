@@ -605,6 +605,9 @@ class Recorder:
     async def close(self) -> None:
         """Stop recording and buffering."""
         if self._closed:
+            if self._stops:
+                # The source ended, its transcoder may not have yet.
+                await asyncio.wait(self._stops)
             return
         self._closed = True
         await self.stop()

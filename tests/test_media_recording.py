@@ -759,6 +759,8 @@ async def test_recorder_ends_with_its_source() -> None:
     recorder.on_ended = ended.append
     recorder.on_closed = closed.append
     await recorder.start(CAT, 4.0)
+    process = recorder._process
+    assert process is not None
     source.close("gone")
     assert ended == ["media source ended: gone"]
     assert closed == ["gone"]
@@ -766,6 +768,8 @@ async def test_recorder_ends_with_its_source() -> None:
     with pytest.raises(RuntimeError):
         await recorder.start(CAT, 4.0)
     await recorder.close()
+    # The transcoder that ends with the source has ended.
+    assert process.returncode is not None
 
 
 async def test_one_recording_at_a_time() -> None:
