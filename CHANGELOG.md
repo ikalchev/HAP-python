@@ -43,11 +43,15 @@ Sections
   Before, such a request was refused.
 - `Camera.stop()` closes the recording listener also when a stream cannot be
   closed.
+- `Bridge.stop()` stops its accessories side by side, as `Bridge.run()` runs
+  them. One that takes its time or fails no longer keeps the others running.
 
 ### Fixed
 - Reset the accessories also when an application removes the last pairing with
   `State.remove_paired_client`, as Home Assistant does. Only
   `AccessoryDriver.unpair` did.
+- Do not let an older write of the state file replace a newer one, which could
+  bring back a removed pairing.
 - Do not end an HDS recording whose prebuffer is larger than 32 MiB as one
   whose transcoder fell behind.
 - Keep what a stopped recording transcoder still writes, and its end, out of

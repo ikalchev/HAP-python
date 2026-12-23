@@ -458,6 +458,7 @@ class AccessoryDriver:
         self.encoder = encoder or AccessoryEncoder()
         # In-flight background state writes, drained by async_stop.
         self._persist_tasks: set[asyncio.Task[None]] = set()
+        self._persist_lock = threading.Lock()
         # Topics ("aid.iid") with the connections subscribed to them, see
         # HAPConnectionHandle.
         self.topics: dict[str, set[HAPConnectionHandle]] = {}
@@ -1075,8 +1076,13 @@ class AccessoryDriver:
 
         Must run in executor. Writes to a temporary file first and then
         atomically replaces the persist file, so a crash mid-write cannot
-        corrupt the stored state.
+        corrupt the stored state. Writes from several threads run one after
+        another, so none that was overtaken puts an older state back.
         """
+        with self._persist_lock:
+            self._write_state()
+
+    def _write_state(self) -> None:
         logger.debug("Writing of accessory state to disk")
         tmp_filename = None
         try:
@@ -1188,6 +1194,9 @@ class AccessoryDriver:
         logger.info("Unpairing client %s.", client_uuid)
         self.state.remove_paired_client(client_uuid)
         if not self.state.paired and self.accessory is not None:
+            if self.state.on_unpaired != self._reset_accessory_state:
+                # The state, or its hook, is one of the application's.
+                self._reset_accessory_state()
             self.accessory.setup_message()
         self.async_persist()
 

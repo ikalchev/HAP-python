@@ -4,7 +4,9 @@ import asyncio
 from functools import partial
 import inspect
 import os
+from pathlib import Path
 import tempfile
+import threading
 import time
 from typing import Any, NoReturn
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
@@ -654,6 +656,56 @@ def test_persist_cannot_write(async_zeroconf: Any) -> None:
             driver.persist_file = "/file/that/will/not/exist"
             with pytest.raises(OSError):
                 driver.persist()
+
+
+def test_older_write_does_not_replace_a_newer_one(
+    async_zeroconf: Any, tmp_path: Path
+) -> None:
+    """Verify a write that is overtaken cannot bring back a removed pairing."""
+    with patch("pyhap.accessory_driver.HAPServer"):
+        driver = AccessoryDriver(port=51234, persist_file=str(tmp_path / "state"))
+    client = uuid1()
+    driver.state.add_paired_client(str(client).encode(), b"key", b"\x01")
+    encoder_persist = driver.encoder.persist
+    written, overtaken = threading.Event(), threading.Event()
+
+    def persist(file: Any, state: State) -> None:
+        encoder_persist(file, state)
+        if not written.is_set():
+            written.set()
+            overtaken.wait(0.2)
+
+    with patch.object(driver.encoder, "persist", side_effect=persist):
+        first = threading.Thread(target=driver.persist)
+        first.start()
+        assert written.wait(5)
+        driver.state.remove_paired_client(client)
+        driver.persist()
+        overtaken.set()
+        first.join(5)
+    driver.load()
+    assert not driver.state.paired
+
+
+@pytest.mark.parametrize("own", ["state", "hook"])
+async def test_unpair_resets_the_accessory(async_zeroconf: Any, own: str) -> None:
+    """Verify it does for an application with its own state or its own hook."""
+    with (
+        patch("pyhap.accessory_driver.HAPServer"),
+        patch("pyhap.accessory_driver.AccessoryDriver.persist"),
+    ):
+        driver = AccessoryDriver(loop=asyncio.get_running_loop())
+        acc = Accessory(driver, "Test Accessory")
+        driver.add_accessory(acc)
+        if own == "state":
+            driver.state = State(address="127.0.0.1", mac=driver.state.mac)
+        else:
+            driver.state.on_unpaired = lambda: None
+        client = uuid1()
+        driver.state.add_paired_client(str(client).encode(), b"key", b"\x01")
+        with patch.object(acc, "reset_accessory_state") as reset:
+            driver.unpair(client)
+        reset.assert_called_once_with()
 
 
 def test_external_zeroconf() -> None:

@@ -1,6 +1,7 @@
 """Tests for pyhap.accessory."""
 
 import asyncio
+from functools import partial
 from io import StringIO
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -22,6 +23,7 @@ from pyhap.const import (
 from pyhap.iid_manager import IIDManager
 from pyhap.service import Service
 from pyhap.state import State
+from pyhap.util import callback
 
 # #### Accessory ######
 # execute with `-k acc`
@@ -602,6 +604,45 @@ async def test_bridge_run_stop() -> None:
         await bridge.stop()
     assert acc.stopped is True
     assert acc2.stopped is True
+
+
+async def test_bridge_stops_its_accessories_side_by_side(
+    mock_driver: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """One that takes its time or fails does not keep the others running."""
+    mock_driver.async_add_job = partial(AccessoryDriver.async_add_job, mock_driver)
+    mock_driver.loop = asyncio.get_running_loop()
+    bridge = Bridge(mock_driver, "Test Bridge")
+    others_stopped = asyncio.Event()
+    stopped: list[str] = []
+
+    async def slow() -> None:
+        await others_stopped.wait()
+        stopped.append("slow")
+
+    async def first_error() -> None:
+        raise ValueError("first")
+
+    async def second_error() -> None:
+        raise ValueError("second")
+
+    @callback
+    def in_loop() -> None:
+        stopped.append("callback")
+
+    async def last() -> None:
+        stopped.append("last")
+        others_stopped.set()
+
+    for aid, stop in enumerate((slow, first_error, second_error, in_loop, last), 2):
+        acc = Accessory(mock_driver, f"Accessory {aid}", aid=aid)
+        acc.stop = stop
+        bridge.add_accessory(acc)
+    with pytest.raises(ValueError, match="first"):
+        await asyncio.wait_for(bridge.stop(), 2)
+    assert sorted(stopped) == ["callback", "last", "slow"]
+    # Only one error can be raised.
+    assert "second" in caplog.text
 
 
 def test_acc_with_(mock_driver: Any) -> None:
