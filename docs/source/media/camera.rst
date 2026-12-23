@@ -99,10 +99,11 @@ When it turns recording on, your camera produces the fragments:
 
     async def handle_recording_stream(self, stream_id):
         # the first packet is the MP4 init segment
-        yield RecordingPacket(metadata=..., data=...)
+        yield RecordingPacket(init_segment)
         while ...:
-            fragment = await read_fragment()
-            yield RecordingPacket(metadata=..., data=fragment)
+            yield RecordingPacket(await read_fragment())
+        # without this one the hub is told that the recording failed
+        yield RecordingPacket(b"", is_last=True)
 
 The async generator yields fragmented-MP4 packets
 (:class:`pyhap.hds_recording.RecordingPacket`); HAP-python sets up the HomeKit
