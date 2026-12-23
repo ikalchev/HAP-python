@@ -19,7 +19,7 @@ import pytest
 from pyhap.media import _cmaf as cmaf
 from pyhap.media._cmaf import CmafError, Rendition
 
-from .clip_media import box, unseal, unseal_text
+from .clip_media import INIT, box, unseal, unseal_text
 from .webrtc_helpers import load_vectors
 
 MEDIA = load_vectors("cmaf_fragments.json")
@@ -220,6 +220,12 @@ def test_parse_init_hevc_aac() -> None:
     assert info.video.codecs == "hvc1.1.6.L30.90"
     assert (info.video.width, info.video.height) == (64, 64)
     assert info.codecs == "hvc1.1.6.L30.90,mp4a.40.2"
+
+
+def test_parse_init_picture_size() -> None:
+    """Test the width of the picture comes before its height."""
+    video = cmaf.parse_init(INIT).video
+    assert (video.width, video.height) == (128, 64)
 
 
 def test_parse_init_h264_opus() -> None:

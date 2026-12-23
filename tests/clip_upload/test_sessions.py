@@ -92,6 +92,9 @@ async def cut_fixture(hub: Hub) -> Hub:
 async def test_repeated_commands(hub: Hub) -> None:
     assert [hub.start(name) for name in ("a", "a", "b", "a")] == [1, 1, 2, 1]
     assert [hub.stop("a", 20), hub.stop("a", 20), hub.stop("a", 30)] == [1, 1, 1]
+    # Also once the clip is complete.
+    hub.clips[1].ended = True
+    assert hub.start("a") == 1
     # Right at the start of a clip nobody cut.
     assert hub.stop("b", 0) == 2
     assert hub.stop("unknown", 20) == 0

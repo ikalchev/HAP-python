@@ -140,6 +140,9 @@ def test_overflow_by_bytes() -> None:
     # One fragment larger than the limit is still kept, alone.
     add(buffer, 4, size=100)
     assert [fragment.index for fragment in buffer.fragments] == [5]
+    # The next recording has all the room again.
+    next_recording(buffer, count=2)
+    assert [fragment.index for fragment in buffer.fragments] == [1, 2]
 
 
 def test_overflow_by_duration() -> None:
@@ -191,7 +194,8 @@ async def test_stop_after_a_fragment() -> None:
     assert await reading == [2, 3]
     assert clip.reason == "stopped"
     assert clip.ended
-    assert buffer.clips == ()
+    # Nor does the buffer keep it.
+    assert not buffer._clips
 
 
 async def test_stop_releases_the_held_fragment() -> None:
@@ -440,8 +444,9 @@ async def test_start_ahead_of_the_recording() -> None:
 async def test_short_clip_keeps_its_first_fragment() -> None:
     """Verify the fragment that holds the start is delivered for any later stop."""
     buffer = filled(2)
-    clip = buffer.clip(at(0.5))
-    clip.stop(at(0.6))
+    # Shorter than the tolerance of a stop.
+    clip = buffer.clip(at(0.0))
+    clip.stop(at(0.1))
     assert await read(clip) == [1]
     # A stop before the clip's first fragment leaves nothing.
     empty = buffer.clip(at(2.5))

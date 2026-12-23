@@ -368,7 +368,7 @@ async def test_renewal_check_is_soon_when_due(
 
 
 async def test_refused_credentials_raise_needs_update(
-    controller: cb.ClipUploadController, hub: Hub
+    controller: cb.ClipUploadController, hub: Hub, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Verify a hub is asked for new credentials once, until it writes them."""
     await hub.provision(controller)
@@ -385,6 +385,7 @@ async def test_refused_credentials_raise_needs_update(
         assert controller._renewal_timer is not None
         controller.credentials_refused(refused)
     assert notified(notify) == [Char.STATUS] * 2
+    assert caplog.text.count("refused the camera's credentials") == 1
 
 
 async def test_stop_ends_the_renewal_check(

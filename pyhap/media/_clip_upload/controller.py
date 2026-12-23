@@ -378,8 +378,7 @@ class ClipUploadController:
                 to_base64_str(tlv.encode_certificate_status(needs_update=not due)),
             ),
         ):
-            if char.value != value:
-                char.set_value(value, should_notify=notify)
+            char.set_value(value, should_notify=notify)
         self._cancel_renewal_check()
         if due and not self._closed:
             # In steps: the loop's clock stands still while the host sleeps.

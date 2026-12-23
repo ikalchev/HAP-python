@@ -201,7 +201,7 @@ async def test_no_event_without_a_pairing(
         controller.session_stopped(reported_upload(2))
         camera.set_motion_detected(True)
         controller.motion_changed(False)
-        assert Char.SEQUENCE not in notified(notify)
+    assert notified(notify) == []
     await drain()
     assert controller._credentials.store() == {}
     assert not controller._events.events
@@ -521,7 +521,7 @@ async def test_last_unpair_forgets_everything(
 
     with patch.object(Characteristic, "notify", autospec=True) as notify:
         driver.unpair(clients[1])
-        assert Char.SEQUENCE not in notified(notify)
+    assert notified(notify) == []
     assert controller._credentials.for_upload is None
     # The numbers count on: the ones used are the camera's, not the home's.
     assert controller._credentials.store() == {}
@@ -540,6 +540,9 @@ async def test_last_unpair_forgets_everything(
     credentials = controller._credentials.for_upload
     assert credentials is not None
     assert credentials.camera_key != former
+    # It hears of motion that began before it.
+    controller.motion_changed(True)
+    assert [event.type for event in controller._events.events] == [EventType.MOTION]
     assert controller._take_number() == 2
 
 
@@ -715,7 +718,7 @@ async def test_camera_added_to_a_bridge_that_is_on_its_driver(
     await restored.close()
 
 
-@pytest.mark.parametrize("first", ["read", "write", "event"])
+@pytest.mark.parametrize("first", ["read", "secret", "write", "event"])
 async def test_late_bridged_camera_loads_before_anything_else(
     tmp_path: pathlib.Path, driver: AccessoryDriver, hub: Hub, first: str
 ) -> None:
@@ -731,6 +734,9 @@ async def test_late_bridged_camera_loads_before_anything_else(
     camera, restored = _bridged(driver, camera_first=False)
     if first == "read":
         assert await read(restored, Char.STATUS) == UP_TO_DATE
+    elif first == "secret":
+        written = to_base64_str(hub.publishing_point_value())
+        assert await read(restored, Char.PUBLISHING_POINT) == written
     elif first == "write":
         value = upload_value(b"session", 1)
         status, answer = await write(restored, Char.UPLOAD, value)

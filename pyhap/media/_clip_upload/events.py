@@ -11,11 +11,10 @@ from pyhap.hksv3 import (
     _optional_int,
     _required,
     _to_int,
+    _uint,
     encode_item,
     encode_list,
 )
-
-from .tlv import encode_uint64
 
 _MAX_EVENTS = 256
 # The error code of a failed session. No hub was seen to read it.
@@ -83,11 +82,11 @@ class Event:
         if self.type == EventType.MOTION:
             body = encode_item(1, bytes((self.value,)))
         else:
-            body = encode_item(1, encode_uint64(self.value))
+            body = encode_item(1, _uint(self.value, 8))
         if self.type == EventType.SESSION_ERROR:
             body += encode_item(2, bytes((_UPLOAD_ERROR,)))
         return (
-            encode_item(1, encode_uint64(self.number))
+            encode_item(1, _uint(self.number, 8))
             + encode_item(2, bytes((self.type,)))
             + encode_item(_BODY[self.type], body)
         )

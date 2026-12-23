@@ -294,3 +294,4 @@ def test_damaged_state(
     logged = {name for name in lost if name.replace("_", " ") in caplog.text}
     assert logged == lost
     assert caplog.text.count("of aid 1") == len(lost)
+    assert str(value) not in "".join(caplog.messages)

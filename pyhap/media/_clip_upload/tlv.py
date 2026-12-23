@@ -15,6 +15,7 @@ from pyhap.hksv3 import (
     _optional_int,
     _required,
     _to_int,
+    _uint,
     encode_item,
 )
 
@@ -24,11 +25,6 @@ _MAX_KEY_NUMBER = (1 << 48) - 1
 # camera signs it with its client key, so nothing longer is taken: a longer
 # value could be a message of another protocol that key is used in.
 _NONCE_SIZE = 32
-
-
-def encode_uint64(value: int) -> bytes:
-    """A number as the value of a TLV."""
-    return value.to_bytes(8, "little")
 
 
 def decode_csr_request(data: bytes) -> bytes:
@@ -76,7 +72,7 @@ def decode_camera_key(data: bytes) -> tuple[bytes, int]:
 
 def encode_key_id(number: int) -> bytes:
     """The value of Camera Key ID."""
-    return encode_item(1, encode_uint64(number))
+    return encode_item(1, _uint(number, 8))
 
 
 def decode_publishing_point(data: bytes) -> tuple[str, tuple[bytes, ...]]:
@@ -99,7 +95,6 @@ def _https_url(data: bytes) -> str:
             parts.scheme == "https"
             and parts.hostname
             and parts.username is None
-            and parts.password is None
             and not parts.fragment
             and (parts.port is None or parts.port >= 0)
         ):
@@ -157,4 +152,4 @@ class UploadCommand:
 
 def encode_clip_id(clip_id: int) -> bytes:
     """The answer to a Buffer Upload Command."""
-    return encode_item(1, encode_uint64(clip_id))
+    return encode_item(1, _uint(clip_id, 8))

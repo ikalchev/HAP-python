@@ -20,7 +20,10 @@ from pyhap.media._cmaf import ContentKey
 from .webrtc_helpers import load_vectors
 
 # ffmpeg's H.265 and AAC initialization segment; video is track 1.
-INIT = base64.b64decode(load_vectors("cmaf_fragments.json")["hevc_aac"]["init"])
+INIT = base64.b64decode(
+    load_vectors("cmaf_fragments.json")["hevc_aac"]["init"]
+    # Its picture is 64x64: twice as wide, the two sides cannot be mistaken.
+).replace(b"\x00\x40\x00\x40", b"\x00\x80\x00\x40")
 TIMESCALE = 10240
 NTP_SECOND = 1 << 32
 # 2026-12-05 08:00:00 UTC as a 64-bit NTP timestamp.

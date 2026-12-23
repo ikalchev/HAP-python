@@ -472,6 +472,8 @@ async def test_client_key_file(
         assert (mode, folder_mode) == (0o600, 0o700)
     assert b"BEGIN ENCRYPTED PRIVATE KEY" in content
     assert b"BEGIN PRIVATE KEY" not in content
+    # The certificate and its authority.
+    assert content.count(b"BEGIN CERTIFICATE") == 2
     assert not list(tmp_path.iterdir())
 
 
@@ -636,11 +638,12 @@ async def test_temporary_directory_that_cannot_be_used(
         assert (await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)).ok
 
 
+@pytest.mark.parametrize("module", ["httpx", "h2"])
 async def test_missing_extra(
-    pki: Pki, server: IngestServer, monkeypatch: pytest.MonkeyPatch
+    pki: Pki, server: IngestServer, monkeypatch: pytest.MonkeyPatch, module: str
 ) -> None:
     """Test the missing extra is named when the first object is sent."""
-    monkeypatch.setitem(sys.modules, "httpx", None)
+    monkeypatch.setitem(sys.modules, module, None)
     async with pki.client(server.url()) as client:
         with pytest.raises(ImportError, match=r"HAP-python\[Recording\]"):
             await client.put("s/index.m3u8", b"#EXTM3U\n", PLAYLIST)
