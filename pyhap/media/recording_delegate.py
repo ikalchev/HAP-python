@@ -282,13 +282,14 @@ class RecordingMediaDelegate:
             reopening.cancel()
         recorder, self._recorder = self._recorder, None
         lease, self._lease = self._lease, None
+        ended = recorder.on_ended if recorder and recorder.recording else None
         try:
             if recorder is not None:
-                ended = recorder.on_ended if recorder.recording else None
                 await recorder.close()
-                if ended is not None:
-                    ended("recording channel released")
         finally:
+            # Also when that was cancelled: a recording waits for its end.
+            if ended is not None:
+                ended("recording channel released")
             if lease is not None:
                 await lease.release()
 

@@ -459,6 +459,7 @@ class AccessoryDriver:
         # In-flight background state writes, drained by async_stop.
         self._persist_tasks: set[asyncio.Task[None]] = set()
         self._persist_lock = threading.Lock()
+        self._accessory_reset = False
         # Topics ("aid.iid") with the connections subscribed to them, see
         # HAPConnectionHandle.
         self.topics: dict[str, set[HAPConnectionHandle]] = {}
@@ -1192,9 +1193,10 @@ class AccessoryDriver:
         :type client_uuid: uuid.UUID
         """
         logger.info("Unpairing client %s.", client_uuid)
+        self._accessory_reset = False
         self.state.remove_paired_client(client_uuid)
         if not self.state.paired and self.accessory is not None:
-            if self.state.on_unpaired != self._reset_accessory_state:
+            if not self._accessory_reset:
                 # The state, or its hook, is one of the application's.
                 self._reset_accessory_state()
             self.accessory.setup_message()
@@ -1207,6 +1209,7 @@ class AccessoryDriver:
         The state calls this, so also for an application that removes the
         pairings from ``driver.state`` itself.
         """
+        self._accessory_reset = True
         if self.accessory is None:
             return
         try:

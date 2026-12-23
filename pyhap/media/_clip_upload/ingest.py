@@ -73,6 +73,8 @@ PIECE = 65536
 MAX_ANSWER = 65536
 _HTTP_2 = b"HTTP/2"
 _SERVER_ERROR = 500
+# Waiting for data over TLS raises the last two every time.
+_SAY_NOTHING = (OSError, ssl.SSLWantReadError, ssl.SSLWantWriteError)
 
 _SOFTWARE = re.compile(r"[^A-Za-z0-9_.\-/]")
 
@@ -296,7 +298,7 @@ class IngestClient:
                 "PUT",
                 url,
                 headers=headers,
-                content=_pieces(body),
+                content=_Body(body),
                 extensions={
                     "timeout": httpx.Timeout(
                         self._timeout, connect=DEFAULT_CONNECT_TIMEOUT
@@ -366,9 +368,19 @@ class IngestClient:
         return self._transport
 
 
-async def _pieces(body: bytes) -> AsyncIterator[bytes]:
-    for start in range(0, len(body), PIECE):
-        yield body[start : start + PIECE]
+class _Body:
+    """A request body in pieces.
+
+    No generator: httpcore reads the body again when the connection it chose
+    takes no more requests, and a generator can be read only once.
+    """
+
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for start in range(0, len(self._data), PIECE):
+            yield self._data[start : start + PIECE]
 
 
 def _describe(err: BaseException) -> tuple[str, bool]:
@@ -382,13 +394,15 @@ def _describe(err: BaseException) -> tuple[str, bool]:
     chain = [err]
     while len(chain) < 8:
         cause = chain[-1].__cause__ or chain[-1].__context__
+        if isinstance(cause, BaseExceptionGroup):
+            # One for each address of the host.
+            cause = cause.exceptions[0]
         if cause is None:
             break
         chain.append(cause)
     name = type(err).__name__
     for cause in reversed(chain):
-        # A plain OSError says nothing.
-        if isinstance(cause, OSError) and type(cause) not in (OSError, type(err)):
+        if isinstance(cause, OSError) and type(cause) not in (*_SAY_NOTHING, type(err)):
             name += f" ({type(cause).__name__})"
             break
     refused = any(isinstance(cause, ssl.SSLCertVerificationError) for cause in chain)

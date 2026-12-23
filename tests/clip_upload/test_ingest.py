@@ -54,7 +54,16 @@ from .bench import (
     upload_of,
 )
 from .pki import Authority, der
-from .server import DROP, HANG, PATH_SECRET, QUERY_SECRET, IngestServer, Pki, serve
+from .server import (
+    DROP,
+    GOAWAY,
+    HANG,
+    PATH_SECRET,
+    QUERY_SECRET,
+    IngestServer,
+    Pki,
+    serve,
+)
 
 anyio = pytest.importorskip("anyio")
 httpx = pytest.importorskip("httpx")
@@ -178,6 +187,21 @@ async def test_server_error_is_retried_on_new_connection(
     assert server.connections == 2
     # The next object stays on the second connection.
     assert (await client.put("s/segment_1002.m4s", b"data", "video/mp4")).ok
+    assert server.connections == 2
+
+
+async def test_connection_the_server_gives_up_costs_no_attempt(
+    server: IngestServer, client: IngestClient
+) -> None:
+    """Test an object on its way as the server ends an idle connection.
+
+    httpcore sends it again on a new one itself, and reads the body again.
+    """
+    server.statuses["segment_1002"] = [GOAWAY, 201]
+    assert (await client.put("s/segment_1001.m4s", b"one", "video/mp4")).ok
+    result = await client.put("s/segment_1002.m4s", b"two", "video/mp4")
+    assert result == PutResult(201, 1, None)
+    assert [request.body for request in server.requests] == [b"one", b"two", b"two"]
     assert server.connections == 2
 
 
@@ -403,6 +427,8 @@ async def test_no_answer_in_time(pki: Pki, server: IngestServer) -> None:
     assert (result.status, result.attempts) == (0, MIN_RETRIES + 1)
     assert result.error is not None
     assert "Timeout" in result.error
+    # Which waiting for data over TLS always raises.
+    assert "SSL" not in result.error
 
 
 async def test_cancelled_object_takes_its_connection_along(
@@ -591,6 +617,13 @@ def test_causes_end_in_a_loop_of_errors() -> None:
         "OSError (SSLCertVerificationError)",
         True,
     )
+
+
+def test_cause_of_a_host_with_several_addresses() -> None:
+    """Test the cause is found when every address failed."""
+    error = OSError("All connection attempts failed")
+    error.__cause__ = ExceptionGroup("", [ConnectionRefusedError(), OSError()])
+    assert ingest_module._describe(error) == ("OSError (ConnectionRefusedError)", False)
 
 
 async def test_client_certificate_is_required(pki: Pki, server: IngestServer) -> None:

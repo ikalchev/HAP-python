@@ -46,6 +46,10 @@ HANG = 0
 DROP = -1
 
 
+# The connection takes no more requests, this one included.
+GOAWAY = -2
+
+
 @dataclass
 class Received:
     """One request the server got."""
@@ -68,6 +72,7 @@ class _Protocol(asyncio.Protocol):
         self.alpn: str | None = None
         self.peer: bytes | None = None
         self.streams: dict[int, tuple[dict[str, str], bytearray]] = {}
+        self.gone = False
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         assert isinstance(transport, asyncio.Transport)
@@ -86,6 +91,8 @@ class _Protocol(asyncio.Protocol):
 
     def data_received(self, data: bytes) -> None:
         assert self.transport is not None
+        if self.gone:
+            return
         for event in self.h2.receive_data(data):
             if isinstance(event, h2_events.RequestReceived):
                 headers = {
@@ -124,6 +131,10 @@ class _Protocol(asyncio.Protocol):
             return
         if status == DROP:
             self.transport.abort()
+            return
+        if status == GOAWAY:
+            self.h2.close_connection(last_stream_id=stream_id - 2)
+            self.gone = True
             return
         answer = b"" if status < 400 else b'{"error": "test"}'
         response = [(":status", str(status)), ("content-length", str(len(answer)))]

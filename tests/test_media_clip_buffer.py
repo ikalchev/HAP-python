@@ -582,6 +582,22 @@ async def test_no_fragment_in_time_for_the_stop() -> None:
     assert clip.reason == "no fragment in time"
 
 
+@pytest.mark.parametrize(
+    ("stop", "reason"),
+    [(at(4.0), "stopped"), (None, "stopped"), (at(20.0), "no fragment in time")],
+)
+async def test_stop_after_no_fragment_came_in_time(
+    stop: int | None, reason: str
+) -> None:
+    """Verify a stop counts that comes while the last fragment is uploaded."""
+    buffer = filled(2, fragment_timeout=0.05)
+    clip = buffer.clip(at(0.0))
+    async for fragment in clip:
+        if fragment.index == 2:
+            clip.stop(stop)
+    assert clip.reason == reason
+
+
 async def test_clip_nobody_reads_is_bounded() -> None:
     """Verify an unread clip stops taking fragments at the byte limit."""
     buffer = filled(0, max_bytes=35)

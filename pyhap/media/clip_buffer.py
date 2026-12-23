@@ -306,6 +306,16 @@ class Clip:
             return False
         return fragment.end >= self._stop - _edge(fragment, self._buffer.tolerance)
 
+    def _end_reason(self, reason: ClipEnd, newest: ClipFragment | None) -> ClipEnd:
+        """Why the clip ends when its input ended with ``reason``."""
+        if not self._stopped:
+            return reason
+        if reason != ClipEnd.TIMEOUT or self._stop is None:
+            return ClipEnd.STOPPED
+        # Short of its stop is not what the hub asked for.
+        whole = newest is not None and self._reaches_stop(newest)
+        return ClipEnd.STOPPED if whole else reason
+
     def _pass(self, fragment: ClipFragment, first: bool) -> None:
         """Note a fragment that goes out before the stop is known."""
         if not self._stopped and not first:
@@ -378,11 +388,7 @@ class Clip:
                     ):
                         self._pass(held, first=last is None)
                         yield held
-                    # Short of its stop is not what the hub asked for.
-                    short = item.reason == ClipEnd.TIMEOUT
-                    self._finish(
-                        ClipEnd.STOPPED if self._stopped and not short else item.reason
-                    )
+                    self._finish(self._end_reason(item.reason, held or last))
                     return
                 if held is not None:
                     self._pass(held, first=last is None)

@@ -25,6 +25,7 @@ from pyhap.media._clip_upload.credentials import (
 from pyhap.util import to_base64_str
 
 from .hub import TOKEN, URL, Hub, item
+from .pki import Authority, der
 
 NONCE = bytes(range(32))
 VALUES = (CERTIFICATE, CAMERA_KEY, PUBLISHING_POINT)
@@ -175,14 +176,21 @@ def test_certificate_of_another_authority_is_kept(
     assert "not issued by the authority" in caplog.text
 
 
-def test_authority_with_an_unknown_type_of_key(held: Credentials, hub: Hub) -> None:
-    """Verify it is refused: no TLS connection could be made with it."""
+@pytest.mark.parametrize("issuer", ["hub", "other"])
+def test_authority_with_an_unknown_type_of_key(
+    held: Credentials, hub: Hub, issuer: str
+) -> None:
+    """Verify it is refused, whoever issued the certificate."""
     assert held.client_key is not None
     before = held.store()
     ec_key = bytes.fromhex("06072a8648ce3d0201")
     assert ec_key in hub.authority
     authority = hub.authority.replace(ec_key, ec_key[:-1] + b"\x7f")
-    leaf = hub.issue(held.client_key.public_key())
+    leaf = (
+        hub.issue(held.client_key.public_key())
+        if issuer == "hub"
+        else der(Authority("Other Hub").issue(held.client_key.public_key()))
+    )
     with pytest.raises(ValueError, match="key of an unknown type"):
         held.write(CERTIFICATE, item(1, leaf) + item(2, authority))
     assert held.store() == before

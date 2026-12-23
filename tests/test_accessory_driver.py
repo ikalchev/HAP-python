@@ -687,9 +687,11 @@ def test_older_write_does_not_replace_a_newer_one(
     assert not driver.state.paired
 
 
-@pytest.mark.parametrize("own", ["state", "hook"])
-async def test_unpair_resets_the_accessory(async_zeroconf: Any, own: str) -> None:
-    """Verify it does for an application with its own state or its own hook."""
+@pytest.mark.parametrize("own", [None, "state", "hook", "wrapped hook"])
+async def test_unpair_resets_the_accessory(
+    async_zeroconf: Any, own: str | None
+) -> None:
+    """Verify it does once, also with a state or a hook of the application."""
     with (
         patch("pyhap.accessory_driver.HAPServer"),
         patch("pyhap.accessory_driver.AccessoryDriver.persist"),
@@ -697,15 +699,20 @@ async def test_unpair_resets_the_accessory(async_zeroconf: Any, own: str) -> Non
         driver = AccessoryDriver(loop=asyncio.get_running_loop())
         acc = Accessory(driver, "Test Accessory")
         driver.add_accessory(acc)
+        hook = driver.state.on_unpaired
+        assert hook is not None
         if own == "state":
             driver.state = State(address="127.0.0.1", mac=driver.state.mac)
-        else:
+        elif own == "hook":
             driver.state.on_unpaired = lambda: None
-        client = uuid1()
-        driver.state.add_paired_client(str(client).encode(), b"key", b"\x01")
-        with patch.object(acc, "reset_accessory_state") as reset:
-            driver.unpair(client)
-        reset.assert_called_once_with()
+        elif own == "wrapped hook":
+            driver.state.on_unpaired = lambda: hook()  # noqa: PLW0108
+        for _ in range(2):
+            client = uuid1()
+            driver.state.add_paired_client(str(client).encode(), b"key", b"\x01")
+            with patch.object(acc, "reset_accessory_state") as reset:
+                driver.unpair(client)
+            reset.assert_called_once_with()
 
 
 def test_external_zeroconf() -> None:
