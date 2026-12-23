@@ -76,12 +76,13 @@ async def test_we_can_connect() -> None:
     sock = server.server.sockets[0]
     assert not server.connections
     _, port = sock.getsockname()
-    _, writer = await asyncio.open_connection("127.0.0.1", port)
-    # flush out any call_soon
-    for _ in range(3):
-        await asyncio.sleep(0)
-    assert server.connections
-    server.async_stop()
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    # The server accepts when the loop next hears of it, which can take a while.
+    async with asyncio.timeout(5):
+        while not server.connections:
+            await asyncio.sleep(0.001)
+        server.async_stop()
+        assert await reader.read() == b""
     writer.close()
 
 
