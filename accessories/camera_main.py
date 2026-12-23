@@ -58,7 +58,8 @@ options = {
         camera.SRTP_CRYPTO_SUITES["AES_CM_128_HMAC_SHA1_80"],
     ],
 
-    # hard code the address if auto-detection does not work as desired: e.g. "192.168.1.226"
+    # Hard-code the address if auto-detection does not work as desired.
+    # Example: "192.168.1.226"
     "address": util.get_local_address(),
 }
 
