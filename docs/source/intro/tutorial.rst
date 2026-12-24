@@ -102,7 +102,7 @@ Pair with your iPhone
 ---------------------
 
 Run the script. The driver prints the setup code and, with the ``QRCode``
-extra installed (``pip install HAP-python[QRCode]``), a QR code:
+extra installed (``pip install 'HAP-python[QRCode]'``), a QR code:
 
 .. code-block:: text
 
