@@ -153,6 +153,22 @@ def test_override_properties_error() -> None:
         char.override_properties()
 
 
+@pytest.mark.parametrize(
+    ("step", "value", "expected"),
+    [
+        (1, 2**64 - 1, 2**64 - 1),
+        (4, 2**63 + 3, 2**63 + 4),
+        (4, 2**63 + 2, 2**63),
+        (4, 2**63 + 6, 2**63 + 8),
+    ],
+)
+def test_uint64_min_step(step: int, value: int, expected: int) -> None:
+    """Round large integers to the nearest step, with ties to even."""
+    char = get_char({**PROPERTIES, "Format": HAP_FORMAT_UINT64, "minStep": step})
+    char.set_value(value)
+    assert char.value == expected
+
+
 @pytest.mark.parametrize("int_format", HAP_FORMAT_INTS)
 def test_set_value_invalid_min_step(int_format: str) -> None:
     """Test setting the value of a characteristic that is outside the minStep."""

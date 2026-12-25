@@ -5,6 +5,7 @@ a temperature measuring or a device status.
 """
 
 from collections.abc import Awaitable, Callable
+from fractions import Fraction
 import inspect
 import logging
 from typing import TYPE_CHECKING, Any, TypedDict
@@ -507,7 +508,16 @@ class Characteristic:
                 raise ValueError(error_msg)
             min_step = properties.get(PROP_MIN_STEP)
             if value and min_step:
-                value = round(min_step * round(value / min_step), 14)
+                if (
+                    prop_format == HAP_FORMAT_UINT64
+                    and isinstance(value, int)
+                    and min_step == int(min_step)
+                ):
+                    # A float quotient loses low bits above 2**53.
+                    step = int(min_step)
+                    value = round(Fraction(value, step)) * step
+                else:
+                    value = round(min_step * round(value / min_step), 14)
             value = min(properties.get(PROP_MAX_VALUE, value), value)
             value = max(properties.get(PROP_MIN_VALUE, value), value)
             if prop_format != HAP_FORMAT_FLOAT:
