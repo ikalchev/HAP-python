@@ -15,6 +15,7 @@ from pyhap.characteristic import (
     _LegacyCallbackDelegateWrapper,
 )
 from pyhap.delegates import CharacteristicDelegate, ServiceDelegate
+from pyhap.loader import get_loader
 from pyhap.service import Service, _LegacySetterDelegateWrapper
 
 CHAR_PROPS = {
@@ -116,6 +117,24 @@ def test_configure_char() -> None:
     new_setter_callback = "Test callback"
     service.configure_char("Char 1", setter_callback=new_setter_callback)
     assert service.get_characteristic("Char 1").setter_callback == new_setter_callback
+
+
+@pytest.mark.parametrize(
+    ("name", "initial", "reset"),
+    [("On", True, False), ("Brightness", 75, 0), ("Name", "Desk", "")],
+)
+def test_configure_char_resets_value(
+    name: str, initial: bool | int | str, reset: bool | int | str
+) -> None:
+    """Explicit false, zero and empty string values replace the previous value."""
+    service = Service(uuid1(), "Test Service")
+    char = get_loader().get_char(name)
+    service.add_characteristic(char)
+    char.set_value(initial)
+
+    service.configure_char(name, value=reset)
+
+    assert char.value == reset
 
 
 def test_is_primary_service() -> None:
