@@ -270,7 +270,7 @@ class Service:
         char = self.get_characteristic(char_name)
         if properties or valid_values:
             char.override_properties(properties, valid_values)
-        if value:
+        if value is not None:
             char.set_value(value, should_notify=False)
         if setter_callback is not None:
             char._assign_legacy_callback("setter_callback", setter_callback)
