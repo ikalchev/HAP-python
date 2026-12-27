@@ -3352,6 +3352,24 @@ def test_hash_ignores_values(driver: AccessoryDriver) -> None:
     assert driver.accessories_hash == new_hash
 
 
+def test_hash_ignores_accessory_order(driver: AccessoryDriver) -> None:
+    """The hash should not change when the accessories are added in another order."""
+
+    def hash_of(order: tuple[int, ...]) -> str:
+        bridge = Bridge(driver, "mybridge")
+        accessories = {
+            2: Accessory(driver, "TestAcc", aid=2),
+            3: Accessory(driver, "TestAcc2", aid=3),
+            4: Accessory(driver, "TestAcc3", aid=4),
+        }
+        for aid in order:
+            bridge.add_accessory(accessories[aid])
+        driver.accessory = bridge
+        return driver.accessories_hash
+
+    assert hash_of((2, 3, 4)) == hash_of((4, 2, 3)) == hash_of((3, 4, 2))
+
+
 def _hap_connection(
     driver: AccessoryDriver, client: Any, shared_key: bytes | None = None
 ) -> HAPServerProtocol:

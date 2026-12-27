@@ -528,12 +528,14 @@ class Bridge(Accessory):
     ) -> list[dict[str, Any]]:
         """Returns a HAP representation of itself and all contained accessories.
 
+        The bridged accessories are serialized ordered by AID, so that the
+        representation - and the configuration hash taken over it - does not
+        depend on the order :meth:`add_accessory` was called in.
+
         .. seealso:: Accessory.to_HAP
         """
-        return [
-            acc.to_HAP(include_value=include_value)
-            for acc in (super(), *self.accessories.values())
-        ]
+        bridged = [self.accessories[aid] for aid in sorted(self.accessories)]
+        return [acc.to_HAP(include_value=include_value) for acc in (super(), *bridged)]
 
     def get_characteristic(self, aid: int, iid: int) -> "Characteristic | None":
         """.. seealso:: Accessory.to_HAP"""
