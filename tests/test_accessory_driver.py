@@ -3089,6 +3089,45 @@ def test_mdns_name_sanity(
     assert mdns_info.server == mdns_server
 
 
+async def test_stop_with_finished_write_still_tracked(
+    async_zeroconf: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stop returns when a write is done but its done callback has not run."""
+    with (
+        patch("pyhap.accessory_driver.HAPServer.async_stop", new_callable=MagicMock),
+        patch("pyhap.accessory_driver.HAPServer.async_start", new_callable=AsyncMock),
+        patch("pyhap.accessory_driver.AccessoryDriver.persist"),
+    ):
+        driver = AccessoryDriver(loop=asyncio.get_running_loop())
+        driver.add_accessory(Accessory(driver, "TestAcc"))
+        await driver.async_start()
+
+        write: Any = driver.loop.create_future()
+        write.add_done_callback(driver._persist_tasks.discard)
+
+        async def finish_write(target: Any, *args: Any) -> None:
+            driver._persist_tasks.add(write)
+            write.set_result(None)
+
+        # Awaited without a task, so async_stop goes on before the callback runs.
+        monkeypatch.setattr(driver, "async_add_job", finish_write)
+
+        real_gather = asyncio.gather
+        calls = 0
+
+        def gather(*args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            # A stop that never yields cannot be timed out from the loop.
+            assert calls < 10, "async_stop blocks the event loop"
+            return real_gather(*args, **kwargs)
+
+        monkeypatch.setattr(asyncio, "gather", gather)
+        await driver.async_stop()
+
+    assert not driver._persist_tasks
+
+
 async def test_start_service_and_update_config(async_zeroconf: Any) -> None:
     """Test starting service and updating the config."""
     with (
