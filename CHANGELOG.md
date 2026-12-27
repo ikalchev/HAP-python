@@ -22,6 +22,8 @@ Sections
 - Enable TCP keepalive on controller connections, so that connections whose
   close never reached the accessory are dropped after about 20 minutes instead
   of accumulating until the 90 hour idle timeout.
+- Fix `AccessoryDriver.async_stop` blocking the event loop forever when a state
+  write finished just before the stop waited for it.
 
 ## [6.0.1] - 2026-12-14
 
