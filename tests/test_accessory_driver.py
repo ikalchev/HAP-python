@@ -150,6 +150,51 @@ async def test_get_characteristics_honors_availability(
         getter.assert_called_once_with()
 
 
+@pytest.mark.parametrize("bridged", [False, True], ids=["standalone", "bridged"])
+@pytest.mark.parametrize("available", [False, True], ids=["unavailable", "available"])
+async def test_set_characteristics_honors_availability(
+    driver: AccessoryDriver, bridged: bool, available: bool
+) -> None:
+    """Refuse writes to an unavailable standalone or bridged accessory."""
+    accessory_type = Accessory if available else UnavailableAccessory
+    acc = accessory_type(driver, "Test Accessory", aid=2 if bridged else STANDALONE_AID)
+    service = Service(uuid1(), "Test Service")
+    char = Characteristic("Value", uuid1(), CHAR_PROPS)
+    setter = MagicMock()
+    char.setter_callback = setter
+    service.add_characteristic(char)
+    acc.add_service(service)
+    if bridged:
+        bridge = Bridge(driver, "Test Bridge")
+        bridge.add_accessory(acc)
+        driver.add_accessory(bridge)
+    else:
+        driver.add_accessory(acc)
+    iid = acc.iid_manager.get_iid(char)
+    query = {
+        HAP_REPR_CHARS: [{HAP_REPR_AID: acc.aid, HAP_REPR_IID: iid, HAP_REPR_VALUE: 7}]
+    }
+
+    result = await driver.async_set_characteristics(query, ("1.2.3.4", 5))
+
+    if available:
+        assert result is None
+        setter.assert_called_once_with(7)
+        assert char.value == 7
+    else:
+        assert result == {
+            HAP_REPR_CHARS: [
+                {
+                    HAP_REPR_AID: acc.aid,
+                    HAP_REPR_IID: iid,
+                    HAP_REPR_STATUS: HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE,
+                }
+            ]
+        }
+        setter.assert_not_called()
+        assert char.value != 7
+
+
 def _add_bridged_or_standalone(
     driver: AccessoryDriver, permissions: list[str], bridged: bool
 ) -> tuple[Accessory, Characteristic, MagicMock]:
@@ -2261,6 +2306,8 @@ async def test_service_callbacks(driver: AccessoryDriver) -> None:
 
     driver.add_accessory(bridge)
 
+    available = patch.object(UnavailableAccessory, "available", True)
+    available.start()
     response = await driver._set_characteristics_for_controller(
         {
             HAP_REPR_CHARS: [
@@ -2289,6 +2336,7 @@ async def test_service_callbacks(driver: AccessoryDriver) -> None:
         "mock_addr",  # ty: ignore[invalid-argument-type]
         ASYNC_TIMEOUT,
     )
+    available.stop()
     assert response is None
 
     mock_callback2.assert_called_with({"On": True, "Brightness": 12})
@@ -2333,7 +2381,7 @@ async def test_service_callbacks(driver: AccessoryDriver) -> None:
 async def test_service_callbacks_partial_failure(driver: AccessoryDriver) -> None:
     bridge = Bridge(driver, "mybridge")
     acc = Accessory(driver, "TestAcc", aid=2)
-    acc2 = UnavailableAccessory(driver, "TestAcc2", aid=3)
+    acc2 = Accessory(driver, "TestAcc2", aid=3)
 
     service = Service(uuid1(), "Lightbulb")
     char_on = Characteristic("On", uuid1(), CHAR_PROPS)
@@ -2431,7 +2479,7 @@ async def test_mixing_service_char_callbacks_partial_failure(
 ) -> None:
     bridge = Bridge(driver, "mybridge")
     acc = Accessory(driver, "TestAcc", aid=2)
-    acc2 = UnavailableAccessory(driver, "TestAcc2", aid=3)
+    acc2 = Accessory(driver, "TestAcc2", aid=3)
 
     service = Service(uuid1(), "Lightbulb")
     char_on = Characteristic("On", uuid1(), CHAR_PROPS)
@@ -2553,7 +2601,7 @@ def test_start_from_sync(async_zeroconf: Any) -> None:
 async def test_accessory_level_callbacks(driver: AccessoryDriver) -> None:
     bridge = Bridge(driver, "mybridge")
     acc = Accessory(driver, "TestAcc", aid=2)
-    acc2 = UnavailableAccessory(driver, "TestAcc2", aid=3)
+    acc2 = Accessory(driver, "TestAcc2", aid=3)
 
     service = Service(uuid1(), "Lightbulb")
     char_on = Characteristic("On", uuid1(), CHAR_PROPS)
@@ -2645,7 +2693,7 @@ async def test_accessory_level_callbacks_with_a_failure(
 ) -> None:
     bridge = Bridge(driver, "mybridge")
     acc = Accessory(driver, "TestAcc", aid=2)
-    acc2 = UnavailableAccessory(driver, "TestAcc2", aid=3)
+    acc2 = Accessory(driver, "TestAcc2", aid=3)
 
     service = Service(uuid1(), "Lightbulb")
     char_on = Characteristic("On", uuid1(), CHAR_PROPS)
