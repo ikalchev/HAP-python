@@ -21,7 +21,7 @@ Full API documentation is available on [readthedocs](http://hap-python.readthedo
 
 You can install with e.g. `pip`:
 ```sh
-$ pip install HAP-python[QRCode]
+$ pip install 'HAP-python[QRCode]'
 ```
 
 This will install HAP-python in your Python packages, so that you can import it as
