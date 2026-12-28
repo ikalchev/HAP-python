@@ -647,14 +647,14 @@ class Camera(Accessory):
 
             - srtp - sequence of values from :data:`SRTP_CRYPTO_SUITES`,
               defaults to ``[SRTP_CRYPTO_SUITES["NONE"]]``. Legacy booleans
-              map ``True`` to AES 128 and ``False`` to ``NONE``. For example,
-              ``[SRTP_CRYPTO_SUITES["AES_CM_128_HMAC_SHA1_80"],
+              map ``True`` to ``AES_CM_128_HMAC_SHA1_80`` and ``False`` to ``NONE``.
+              For example, ``[SRTP_CRYPTO_SUITES["AES_CM_128_HMAC_SHA1_80"],
               SRTP_CRYPTO_SUITES["AES_256_CM_HMAC_SHA1_80"],
               SRTP_CRYPTO_SUITES["NONE"]]`` advertises all three values.
               The default FFmpeg command and built-in TalkbackReceiver support
-              only AES_CM_128_HMAC_SHA1_80. When using other crypto suites with
+              only ``AES_CM_128_HMAC_SHA1_80``. When using other crypto suites with
               talkback enabled, override :meth:`create_talkback_receiver` to
-              provide a receiver that supports the negotiated audio crypto suite
+              provide a receiver that supports the negotiated audio crypto suite.
             - stream_count - integer, defaults to 1. The maximum number of
               simultaneous streams supported by the camera.
             - talkback - boolean, defaults to False. Whether the camera supports
