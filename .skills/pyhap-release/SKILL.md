@@ -66,7 +66,17 @@ Only after all pre-flight checks pass:
 
 7. **Create a tag `vx.x.x`** on master for the new release (and push it if the user wants).
 
-8. Run the release script: `scripts/release` (builds the distribution and uploads
+8. **Create a GitHub release** for the tag, similar to the existing releases
+   (the title equals the tag name):
+
+   ```sh
+   gh release create vx.x.x --title vx.x.x --verify-tag
+   ```
+
+   Recent releases (v6.0.0, v6.0.1) have an empty body; ask the user whether
+   this release should carry notes (e.g. the changelog entries) instead.
+
+9. Run the release script: `scripts/release` (builds the distribution and uploads
    it to PyPI).
 
 ## Notes
