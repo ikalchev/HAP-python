@@ -389,7 +389,13 @@ class HAPServerHandler:
         encrypted_data = tlv_objects[tags.ENCRYPTED_DATA]
 
         session_key = self.accessory_handler.srp_verifier.Kb
-        assert session_key is not None  # noqa: S101  # set in M3
+        if session_key is None:
+            # The SRP server holds a session key only after an M3 proof is
+            # verified, so an M5 that follows a refused proof has nothing to
+            # decrypt with. Refuse it with the same error a wrong key gets,
+            # so the response reveals nothing about any setup-code guess.
+            self._send_authentication_error_tlv_response(HAP_TLV_STATES.M6)
+            return
         hkdf_enc_key = hap_hkdf(session_key, self.PAIRING_3_SALT, self.PAIRING_3_INFO)
 
         try:
