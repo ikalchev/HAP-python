@@ -38,13 +38,12 @@ def test_srp_basic() -> None:
     verifier = Server(ctx, b"Pair-Setup", b"123-45-543", s=s, b=b)
     verifier.set_A(DUMMY_A)
 
+    # No session key is held before a proof is accepted.
+    assert verifier.K is None
+    assert verifier.Kb is None
     assert (
         verifier.k
         == 8891118944006259431156568541843809053371474718154946070525699599564743247786811275097952247025117806925219847643897478119979876683245412022290811230509536  # noqa: E501  # SRP test vector
-    )
-    assert (
-        verifier.K
-        == 7776966363435436003301596680621751479448170893927097125414524508260409807602643597201957531811064094375727460485526402929080964822225092649470633176208468  # noqa: E501  # SRP test vector
     )
     assert (
         verifier.M
@@ -77,7 +76,15 @@ def test_srp_basic() -> None:
         "1c2758dfa9779bb7ba40d9c6572c504aeb12fe1957fdec2ab639a5c486db50f2"
         "cf4abb9bb06aa74fe00a142125e24f618821f784649fe63d83e48a19768ef27d"
     )
+    # The accepted proof sets the session key...
+    assert (
+        verifier.K
+        == 7776966363435436003301596680621751479448170893927097125414524508260409807602643597201957531811064094375727460485526402929080964822225092649470633176208468  # noqa: E501  # SRP test vector
+    )
+    # ...and a refused proof clears it again.
     assert verifier.verify(b"wrong") is None
+    assert verifier.K is None
+    assert verifier.Kb is None
 
 
 # K, M and HAMK computed by Apple's HomeKit ADK (commit fb201f9): the
@@ -147,9 +154,12 @@ def test_srp_matches_adk(case: str, send_A: Callable[[bytes], bytes]) -> None:
     server = Server(CTX, USERNAME, PASSWORD, s=SALT, b=b)
     server.set_A(send_A(int_bytes(pow(CTX["g"], a, CTX["N"]))))
     K, M, HAMK = (bytes.fromhex(value) for value in ADK_VECTORS[case])
-    assert (server.Kb, server.M, server.HAMK) == (K, M, HAMK)
-    assert server.K == int.from_bytes(K, "big")
+    # The proofs are public and set by set_A; the session key is held only
+    # once the proof is verified.
+    assert (server.M, server.HAMK) == (M, HAMK)
+    assert server.Kb is None
     assert server.verify(M) == HAMK
+    assert (server.Kb, server.K) == (K, int.from_bytes(K, "big"))
 
 
 PAIRING_CASES = [
@@ -188,6 +198,30 @@ def test_srp_rejects_corrupted_proof(name: str, case: str) -> None:
         assert server.verify(bytes(corrupted)) is None
     assert server.verify(proof.M[:-1]) is None
     assert (server.M, server.Kb, server.HAMK) == before
+
+
+def test_srp_refused_proof_leaves_no_session_key() -> None:
+    """Verify no session key is held without an accepted proof.
+
+    GHSA-pf94-f6m7-88cc: ``set_A`` stored the session key before the proof
+    was checked and a refused proof kept it, so the pair-setup M5 step -
+    which only checks the key - completed pairing after a refused M3 and
+    served as an oracle for guessing the setup code, uncounted by the
+    pair-setup lockout.
+    """
+    server, proof = _server_and_proof("ADK", "A")
+    assert server.K is None
+    assert server.Kb is None
+    assert server.verify(proof.M) == proof.HAMK
+    assert server.Kb == proof.K
+    # A proof refused afterwards clears the key again.
+    assert server.verify(bytes(64)) is None
+    assert server.K is None
+    assert server.Kb is None
+    # A new A starts without a key as well.
+    server.set_A(proof.A)
+    assert server.K is None
+    assert server.Kb is None
 
 
 def test_srp_rejects_padding_a_sent_short() -> None:
