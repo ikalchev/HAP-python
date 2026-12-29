@@ -24,6 +24,9 @@ Sections
   of accumulating until the 90 hour idle timeout.
 - Fix `AccessoryDriver.async_stop` blocking the event loop forever when a state
   write finished just before the stop waited for it.
+- Serialize a `Bridge`'s accessories ordered by AID, so that the configuration
+  hash - and with it the advertised configuration version - no longer changes
+  when the accessories are added in another order.
 
 ## [6.0.1] - 2026-12-14
 
