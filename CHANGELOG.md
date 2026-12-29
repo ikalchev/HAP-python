@@ -16,6 +16,16 @@ Sections
 ### Developers
 -->
 
+## [6.0.3] - 2026-12-29
+
+### Fixed
+- Close a pair-setup weakness (GHSA-pf94-f6m7-88cc): the SRP server kept the
+  session key after a refused M3 proof, so the M5 step - which only checks
+  the key - completed pairing after a refused proof and served as an oracle
+  for guessing the setup code, uncounted by the pair-setup lockout. The
+  server now holds a session key only after a proof is accepted, and an M5
+  without one is refused with an authentication error.
+
 ## [6.0.2] - 2026-12-29
 
 ### Fixed
