@@ -6,6 +6,7 @@ connection.
 
 import asyncio
 import logging
+import socket
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -34,6 +35,12 @@ HIGH_WRITE_BUFFER_SIZE = 2**19
 # reopen homekit.
 IDLE_CONNECTION_TIMEOUT_SECONDS = 90 * 60 * 60
 
+# TCP keepalive reaps connections whose controller is gone without the close
+# reaching us, after about 20 minutes. Live idle controllers answer the probes.
+KEEPALIVE_IDLE_SECONDS = 600
+KEEPALIVE_INTERVAL_SECONDS = 60
+KEEPALIVE_PROBES = 10
+
 EVENT_COALESCE_TIME_WINDOW = 0.5
 
 # HAP request bodies are small - characteristics writes and pairings are a few
@@ -47,6 +54,28 @@ MAX_REQUEST_BODY_SIZE = 2**20
 
 H11_END_OF_MESSAGE = h11.EndOfMessage()
 H11_CONNECTION_CLOSED = h11.ConnectionClosed()
+
+
+def _enable_keepalive(transport: asyncio.BaseTransport) -> None:
+    """Enable TCP keepalive on the transport's socket, if it has one."""
+    sock = transport.get_extra_info("socket")
+    if not hasattr(sock, "setsockopt"):
+        return
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        # macOS calls the idle time TCP_KEEPALIVE, and not every platform
+        # allows the timers to be tuned.
+        for names, value in (
+            (("TCP_KEEPIDLE", "TCP_KEEPALIVE"), KEEPALIVE_IDLE_SECONDS),
+            (("TCP_KEEPINTVL",), KEEPALIVE_INTERVAL_SECONDS),
+            (("TCP_KEEPCNT",), KEEPALIVE_PROBES),
+        ):
+            for name in names:
+                if hasattr(socket, name):
+                    sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), value)
+                    break
+    except OSError as ex:
+        logger.debug("Could not enable TCP keepalive: %s", ex)
 
 
 class HAPServerProtocol(asyncio.Protocol):
@@ -130,6 +159,7 @@ class HAPServerProtocol(asyncio.Protocol):
             # TCP transports are always full asyncio transports.
             assert isinstance(transport, asyncio.Transport)  # noqa: S101
         transport.set_write_buffer_limits(high=HIGH_WRITE_BUFFER_SIZE)
+        _enable_keepalive(transport)
         self.transport = transport
         self.peername = peername
         # The stable identity of this connection, passed to the delegate

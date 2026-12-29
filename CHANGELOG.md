@@ -16,6 +16,30 @@ Sections
 ### Developers
 -->
 
+## [6.0.2] - 2026-12-29
+
+### Fixed
+- Enable TCP keepalive on controller connections, so that connections whose
+  close never reached the accessory are dropped after about 20 minutes instead
+  of accumulating until the 90 hour idle timeout.
+  [#611](https://github.com/ikalchev/HAP-python/pull/611)
+- Refuse writes to unavailable accessories.
+  [#612](https://github.com/ikalchev/HAP-python/pull/612)
+- Quote pip extras in the installation examples so that zsh passes them
+  literally.
+  [#614](https://github.com/ikalchev/HAP-python/pull/614)
+- Preserve uint64 precision when rounding to an integer minStep.
+  [#615](https://github.com/ikalchev/HAP-python/pull/615)
+- Apply false, zero and empty string values in `Service.configure_char`.
+  [#616](https://github.com/ikalchev/HAP-python/pull/616)
+- Fix `AccessoryDriver.async_stop` blocking the event loop forever when a state
+  write finished just before the stop waited for it.
+  [#617](https://github.com/ikalchev/HAP-python/pull/617)
+- Serialize a `Bridge`'s accessories ordered by AID, so that the configuration
+  hash - and with it the advertised configuration version - no longer changes
+  when the accessories are added in another order.
+  [#618](https://github.com/ikalchev/HAP-python/pull/618)
+
 ## [6.0.1] - 2026-12-14
 
 ### Fixed
