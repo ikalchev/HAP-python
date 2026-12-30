@@ -211,12 +211,14 @@ class Service:
         )
 
     def add_linked_service(self, service: "Service") -> None:
-        """Add the given service as "linked" to this Service."""
+        """Link a service once, even if it has not been assigned an IID yet."""
         assert self.broker is not None  # noqa: S101
         iid_manager = self.broker.iid_manager
+        iid = iid_manager.get_iid(service)
         if not any(
-            iid_manager.get_iid(service) == iid_manager.get_iid(original_service)
-            for original_service in self.linked_services
+            existing is service
+            or (iid is not None and iid_manager.get_iid(existing) == iid)
+            for existing in self.linked_services
         ):
             self.linked_services.append(service)
 
