@@ -16,6 +16,16 @@ Sections
 ### Developers
 -->
 
+## [Unreleased]
+
+### Changed
+- Camera RTP configuration can advertise an ordered list of SRTP suites,
+  including AES 128, AES 256, and disabled. The selected suite is preserved in
+  Setup Endpoints responses and exposed to stream and talkback implementations.
+  The ``srtp`` camera option accepts suite values while retaining boolean
+  compatibility; the default FFmpeg command remains AES 128 only.
+  [#613](https://github.com/ikalchev/HAP-python/pull/613)
+
 ## [6.0.3] - 2026-12-29
 
 ### Fixed
@@ -27,14 +37,6 @@ Sections
   without one is refused with an authentication error.
 
 ## [6.0.2] - 2026-12-29
-
-### Changed
-- Camera RTP configuration can advertise an ordered list of SRTP suites,
-  including AES 128, AES 256, and disabled. The selected suite is preserved in
-  Setup Endpoints responses and exposed to stream and talkback implementations.
-  The ``srtp`` camera option accepts suite values while retaining boolean
-  compatibility; the default FFmpeg command remains AES 128 only.
-  [#613](https://github.com/ikalchev/HAP-python/pull/613)
 
 ### Fixed
 - Enable TCP keepalive on controller connections, so that connections whose
