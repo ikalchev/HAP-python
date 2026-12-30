@@ -1304,6 +1304,80 @@ def test_pairing_lockout_after_failed_attempts(driver: AccessoryDriver) -> None:
     }
 
 
+def test_pair_setup_m5_after_refused_proof(driver: AccessoryDriver) -> None:
+    """Verify an M5 cannot use a session key whose M3 proof was refused.
+
+    GHSA-pf94-f6m7-88cc: the SRP server kept the session key after a refused
+    proof, and the M5 step - which only checks the key - then completed
+    pairing and served as an oracle for guessing the setup code, uncounted
+    by the pair-setup lockout. No key is held without an accepted proof, so
+    the M5 is refused like any wrong key, even one built from the right code.
+    """
+    tags, states = hap_handler.HAP_TLV_TAGS, hap_handler.HAP_TLV_STATES
+    handler = hap_handler.HAPServerHandler(driver, "peername")
+    request = h11.Request(method="POST", target="/pair-setup", headers=[("host", "t")])
+    a, b = LEADING_ZERO["A"]
+
+    server = Server(CTX, USERNAME, PASSWORD, s=SALT, b=b)
+    with patch("pyhap.accessory_driver.SrpServer", return_value=server):
+        m1 = tlv.encode(tags.SEQUENCE_NUM, states.M1, tags.REQUEST_TYPE, b"\x00")
+        m2 = tlv.decode(handler.dispatch(request, m1).body)
+    proof = prove(CONVENTIONS["ADK"], a, m2[tags.SALT], m2[tags.PUBLIC_KEY])
+
+    # An M3 with a wrong proof is refused and counted, and keeps no key.
+    m3 = tlv.encode(
+        tags.SEQUENCE_NUM,
+        states.M3,
+        tags.PUBLIC_KEY,
+        proof.A,
+        tags.PASSWORD_PROOF,
+        bytes(64),
+    )
+    assert tlv.decode(handler.dispatch(request, m3).body) == {
+        tags.SEQUENCE_NUM: states.M4,
+        tags.ERROR_CODE: hap_handler.HAP_TLV_ERRORS.AUTHENTICATION,
+    }
+    assert driver._failed_pairing_attempts == 1
+    assert server.Kb is None
+
+    def m5_blob(key: bytes) -> bytes:
+        """An M5 request whose encrypted data is built from a session key."""
+        encryption_key = hap_hkdf(key, handler.PAIRING_3_SALT, handler.PAIRING_3_INFO)
+        controller_key = hap_hkdf(key, handler.PAIRING_4_SALT, handler.PAIRING_4_INFO)
+        private_key = ed25519.Ed25519PrivateKey.generate()
+        public_key = private_key.public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        )
+        signature = private_key.sign(controller_key + CLIENT_UUID_BYTES + public_key)
+        sub_tlv = tlv.encode(
+            tags.USERNAME,
+            CLIENT_UUID_BYTES,
+            tags.PUBLIC_KEY,
+            public_key,
+            tags.PROOF,
+            signature,
+        )
+        encrypted = ChaCha20Poly1305(encryption_key).encrypt(
+            b"\x00\x00\x00\x00PS-Msg05", sub_tlv, b""
+        )
+        return tlv.encode(tags.SEQUENCE_NUM, states.M5, tags.ENCRYPTED_DATA, encrypted)
+
+    refused = {
+        tags.SEQUENCE_NUM: states.M6,
+        tags.ERROR_CODE: hap_handler.HAP_TLV_ERRORS.AUTHENTICATION,
+    }
+    # An M5 built from a wrong key and one built from the right key get the
+    # same refusal, so the response reveals nothing about any guess. Before
+    # the fix the right key completed the pairing after the refused M3.
+    for key in (bytes(64), proof.K):
+        response = handler.dispatch(request, m5_blob(key))
+        assert tlv.decode(response.body) == refused
+        assert not response.pairing_changed
+        assert not driver.state.paired
+        assert driver._failed_pairing_attempts == 1
+        assert not driver.pairing_locked_out
+
+
 def test_invalid_pairing_two(driver: AccessoryDriver) -> None:
     """Verify we respond with error with invalid request."""
     driver.add_accessory(Accessory(driver, "TestAcc"))

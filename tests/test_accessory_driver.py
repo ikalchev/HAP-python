@@ -150,6 +150,51 @@ async def test_get_characteristics_honors_availability(
         getter.assert_called_once_with()
 
 
+@pytest.mark.parametrize("bridged", [False, True], ids=["standalone", "bridged"])
+@pytest.mark.parametrize("available", [False, True], ids=["unavailable", "available"])
+async def test_set_characteristics_honors_availability(
+    driver: AccessoryDriver, bridged: bool, available: bool
+) -> None:
+    """Refuse writes to an unavailable standalone or bridged accessory."""
+    accessory_type = Accessory if available else UnavailableAccessory
+    acc = accessory_type(driver, "Test Accessory", aid=2 if bridged else STANDALONE_AID)
+    service = Service(uuid1(), "Test Service")
+    char = Characteristic("Value", uuid1(), CHAR_PROPS)
+    setter = MagicMock()
+    char.setter_callback = setter
+    service.add_characteristic(char)
+    acc.add_service(service)
+    if bridged:
+        bridge = Bridge(driver, "Test Bridge")
+        bridge.add_accessory(acc)
+        driver.add_accessory(bridge)
+    else:
+        driver.add_accessory(acc)
+    iid = acc.iid_manager.get_iid(char)
+    query = {
+        HAP_REPR_CHARS: [{HAP_REPR_AID: acc.aid, HAP_REPR_IID: iid, HAP_REPR_VALUE: 7}]
+    }
+
+    result = await driver.async_set_characteristics(query, ("1.2.3.4", 5))
+
+    if available:
+        assert result is None
+        setter.assert_called_once_with(7)
+        assert char.value == 7
+    else:
+        assert result == {
+            HAP_REPR_CHARS: [
+                {
+                    HAP_REPR_AID: acc.aid,
+                    HAP_REPR_IID: iid,
+                    HAP_REPR_STATUS: HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE,
+                }
+            ]
+        }
+        setter.assert_not_called()
+        assert char.value != 7
+
+
 def _add_bridged_or_standalone(
     driver: AccessoryDriver, permissions: list[str], bridged: bool
 ) -> tuple[Accessory, Characteristic, MagicMock]:
@@ -2261,6 +2306,8 @@ async def test_service_callbacks(driver: AccessoryDriver) -> None:
 
     driver.add_accessory(bridge)
 
+    available = patch.object(UnavailableAccessory, "available", True)
+    available.start()
     response = await driver._set_characteristics_for_controller(
         {
             HAP_REPR_CHARS: [
@@ -2289,6 +2336,7 @@ async def test_service_callbacks(driver: AccessoryDriver) -> None:
         "mock_addr",  # ty: ignore[invalid-argument-type]
         ASYNC_TIMEOUT,
     )
+    available.stop()
     assert response is None
 
     mock_callback2.assert_called_with({"On": True, "Brightness": 12})
@@ -2333,7 +2381,7 @@ async def test_service_callbacks(driver: AccessoryDriver) -> None:
 async def test_service_callbacks_partial_failure(driver: AccessoryDriver) -> None:
     bridge = Bridge(driver, "mybridge")
     acc = Accessory(driver, "TestAcc", aid=2)
-    acc2 = UnavailableAccessory(driver, "TestAcc2", aid=3)
+    acc2 = Accessory(driver, "TestAcc2", aid=3)
 
     service = Service(uuid1(), "Lightbulb")
     char_on = Characteristic("On", uuid1(), CHAR_PROPS)
@@ -2431,7 +2479,7 @@ async def test_mixing_service_char_callbacks_partial_failure(
 ) -> None:
     bridge = Bridge(driver, "mybridge")
     acc = Accessory(driver, "TestAcc", aid=2)
-    acc2 = UnavailableAccessory(driver, "TestAcc2", aid=3)
+    acc2 = Accessory(driver, "TestAcc2", aid=3)
 
     service = Service(uuid1(), "Lightbulb")
     char_on = Characteristic("On", uuid1(), CHAR_PROPS)
@@ -2553,7 +2601,7 @@ def test_start_from_sync(async_zeroconf: Any) -> None:
 async def test_accessory_level_callbacks(driver: AccessoryDriver) -> None:
     bridge = Bridge(driver, "mybridge")
     acc = Accessory(driver, "TestAcc", aid=2)
-    acc2 = UnavailableAccessory(driver, "TestAcc2", aid=3)
+    acc2 = Accessory(driver, "TestAcc2", aid=3)
 
     service = Service(uuid1(), "Lightbulb")
     char_on = Characteristic("On", uuid1(), CHAR_PROPS)
@@ -2645,7 +2693,7 @@ async def test_accessory_level_callbacks_with_a_failure(
 ) -> None:
     bridge = Bridge(driver, "mybridge")
     acc = Accessory(driver, "TestAcc", aid=2)
-    acc2 = UnavailableAccessory(driver, "TestAcc2", aid=3)
+    acc2 = Accessory(driver, "TestAcc2", aid=3)
 
     service = Service(uuid1(), "Lightbulb")
     char_on = Characteristic("On", uuid1(), CHAR_PROPS)
@@ -3041,6 +3089,45 @@ def test_mdns_name_sanity(
     assert mdns_info.server == mdns_server
 
 
+async def test_stop_with_finished_write_still_tracked(
+    async_zeroconf: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stop returns when a write is done but its done callback has not run."""
+    with (
+        patch("pyhap.accessory_driver.HAPServer.async_stop", new_callable=MagicMock),
+        patch("pyhap.accessory_driver.HAPServer.async_start", new_callable=AsyncMock),
+        patch("pyhap.accessory_driver.AccessoryDriver.persist"),
+    ):
+        driver = AccessoryDriver(loop=asyncio.get_running_loop())
+        driver.add_accessory(Accessory(driver, "TestAcc"))
+        await driver.async_start()
+
+        write: Any = driver.loop.create_future()
+        write.add_done_callback(driver._persist_tasks.discard)
+
+        async def finish_write(target: Any, *args: Any) -> None:
+            driver._persist_tasks.add(write)
+            write.set_result(None)
+
+        # Awaited without a task, so async_stop goes on before the callback runs.
+        monkeypatch.setattr(driver, "async_add_job", finish_write)
+
+        real_gather = asyncio.gather
+        calls = 0
+
+        def gather(*args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            # A stop that never yields cannot be timed out from the loop.
+            assert calls < 10, "async_stop blocks the event loop"
+            return real_gather(*args, **kwargs)
+
+        monkeypatch.setattr(asyncio, "gather", gather)
+        await driver.async_stop()
+
+    assert not driver._persist_tasks
+
+
 async def test_start_service_and_update_config(async_zeroconf: Any) -> None:
     """Test starting service and updating the config."""
     with (
@@ -3263,6 +3350,24 @@ def test_hash_ignores_values(driver: AccessoryDriver) -> None:
     char_brightness2.set_value(43)
 
     assert driver.accessories_hash == new_hash
+
+
+def test_hash_ignores_accessory_order(driver: AccessoryDriver) -> None:
+    """The hash should not change when the accessories are added in another order."""
+
+    def hash_of(order: tuple[int, ...]) -> str:
+        bridge = Bridge(driver, "mybridge")
+        accessories = {
+            2: Accessory(driver, "TestAcc", aid=2),
+            3: Accessory(driver, "TestAcc2", aid=3),
+            4: Accessory(driver, "TestAcc3", aid=4),
+        }
+        for aid in order:
+            bridge.add_accessory(accessories[aid])
+        driver.accessory = bridge
+        return driver.accessories_hash
+
+    assert hash_of((2, 3, 4)) == hash_of((4, 2, 3)) == hash_of((3, 4, 2))
 
 
 def _hap_connection(

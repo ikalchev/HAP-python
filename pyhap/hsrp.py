@@ -42,6 +42,12 @@ class Server:
     key bytes of the matched transcript; for the ADK transcript, the full
     64-byte digest, which can start with a zero byte. Callers derive the
     pair-setup keys from ``Kb``.
+
+    ``set_A()`` sets only the public proofs ``M`` and ``HAMK`` - both cross
+    the wire in clear during pairing. The session key ``K`` and ``Kb`` are
+    held only after ``verify()`` accepts a proof, and a refused proof clears
+    them, so no pair-setup step can use a key whose proof was not verified
+    (GHSA-pf94-f6m7-88cc).
     """
 
     def __init__(
@@ -118,6 +124,10 @@ class Server:
         return self._digest(hGroup + hU + self.s + A + B + K)
 
     def set_A(self, bytes_A: bytes) -> None:
+        # A new A starts without a session key, whatever the outcome below:
+        # the key is held only after verify() accepts a proof.
+        self.K = None
+        self.Kb = None
         if len(bytes_A) > self.N_len // 8:
             # A must be a single group element padded to the group length;
             # TLV fragments let a peer send arbitrarily large values whose
@@ -157,7 +167,9 @@ class Server:
             self._transcripts.append(
                 self._transcript(bytes_A, self.Bb, K_padded_S, bytes_A)
             )
-        self._use(self._transcripts[0])
+        # Only the public proofs are set here; the session key stays unset
+        # until verify() accepts a proof (see the class docstring).
+        self.M, _, self.HAMK = self._transcripts[0]
 
     def _transcript(
         self, A_in_M: bytes, B_in_M: bytes, K: bytes, A_in_HAMK: bytes
@@ -177,7 +189,8 @@ class Server:
 
         M is compared with the proof of every transcript. If it matches one
         other than Apple's HomeKit ADK one, M, K, Kb and HAMK switch to that
-        transcript's values.
+        transcript's values. When no proof matches, the session key K and Kb
+        are cleared: a refused proof leaves no key material behind.
         """
         match = None
         for transcript in self._transcripts:
@@ -185,6 +198,8 @@ class Server:
             if compare_digest(M, transcript[0]) and match is None:
                 match = transcript
         if match is None:
+            self.K = None
+            self.Kb = None
             return None
         self._use(match)
         return self.HAMK

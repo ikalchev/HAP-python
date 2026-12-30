@@ -16,7 +16,17 @@ Sections
 ### Developers
 -->
 
-## [Unreleased]
+## [6.0.3] - 2026-12-29
+
+### Fixed
+- Close a pair-setup weakness (GHSA-pf94-f6m7-88cc): the SRP server kept the
+  session key after a refused M3 proof, so the M5 step - which only checks
+  the key - completed pairing after a refused proof and served as an oracle
+  for guessing the setup code, uncounted by the pair-setup lockout. The
+  server now holds a session key only after a proof is accepted, and an M5
+  without one is refused with an authentication error.
+
+## [6.0.2] - 2026-12-29
 
 ### Changed
 - Camera RTP configuration can advertise an ordered list of SRTP suites,
@@ -30,6 +40,23 @@ Sections
 - Enable TCP keepalive on controller connections, so that connections whose
   close never reached the accessory are dropped after about 20 minutes instead
   of accumulating until the 90 hour idle timeout.
+  [#611](https://github.com/ikalchev/HAP-python/pull/611)
+- Refuse writes to unavailable accessories.
+  [#612](https://github.com/ikalchev/HAP-python/pull/612)
+- Quote pip extras in the installation examples so that zsh passes them
+  literally.
+  [#614](https://github.com/ikalchev/HAP-python/pull/614)
+- Preserve uint64 precision when rounding to an integer minStep.
+  [#615](https://github.com/ikalchev/HAP-python/pull/615)
+- Apply false, zero and empty string values in `Service.configure_char`.
+  [#616](https://github.com/ikalchev/HAP-python/pull/616)
+- Fix `AccessoryDriver.async_stop` blocking the event loop forever when a state
+  write finished just before the stop waited for it.
+  [#617](https://github.com/ikalchev/HAP-python/pull/617)
+- Serialize a `Bridge`'s accessories ordered by AID, so that the configuration
+  hash - and with it the advertised configuration version - no longer changes
+  when the accessories are added in another order.
+  [#618](https://github.com/ikalchev/HAP-python/pull/618)
 
 ## [6.0.1] - 2026-12-14
 

@@ -679,8 +679,11 @@ class AccessoryDriver:
         # Wait for pending state writes so that a stopped driver cannot
         # clobber the persist file afterwards (e.g. an offline edit made
         # after stop, see pyhap.client.state.add_client_pairing).
-        while self._persist_tasks:
-            await asyncio.gather(*self._persist_tasks, return_exceptions=True)
+        while pending := list(self._persist_tasks):
+            await asyncio.gather(*pending, return_exceptions=True)
+            # gather does not yield when all tasks are done, so their done
+            # callbacks may not have run yet.
+            self._persist_tasks.difference_update(pending)
 
         logger.debug(
             "AccessoryDriver for %s stopped successfully", accessory.display_name
@@ -1944,6 +1947,8 @@ class AccessoryDriver:
         status = self._write_permission_status(
             char, value, request.is_admin, timed_write, client_addr
         )
+        if status is None and not acc.available:
+            status = HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE
         if status is not None:
             results[aid][iid] = {HAP_REPR_STATUS: status}
             return
