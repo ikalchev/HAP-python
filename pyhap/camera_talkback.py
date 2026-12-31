@@ -142,9 +142,11 @@ class TalkbackReceiverProtocol(Protocol):
         """Start listening for incoming audio.
 
         :param audio_config: Audio configuration, as negotiated with the HAP client.
-            Implementations can only use part of these. Available key:
+            Implementations can only use part of these. Available keys:
 
             - a_codec - Audio codec
+            - a_crypto_suite - The selected audio SRTP suite value as one byte,
+              from :data:`pyhap.camera.SRTP_CRYPTO_SUITES`.
         """
 
     def stop(self) -> None:
