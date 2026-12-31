@@ -15,6 +15,7 @@ from pyhap.characteristic import (
     _LegacyCallbackDelegateWrapper,
 )
 from pyhap.delegates import CharacteristicDelegate, ServiceDelegate
+from pyhap.iid_manager import IIDManager
 from pyhap.loader import get_loader
 from pyhap.service import Service, _LegacySetterDelegateWrapper
 
@@ -161,6 +162,28 @@ def test_add_linked_service() -> None:
 
     assert len(service.linked_services) == 1
     assert service.linked_services[0] == linked_service
+
+
+def test_link_services_before_iid_assignment() -> None:
+    """Keep distinct pending links and serialize each one exactly once."""
+    manager = IIDManager()
+    broker = Mock(iid_manager=manager)
+    service = Service(uuid1(), "Parent")
+    service.broker = broker
+    manager.assign(service)
+    first = Service(uuid1(), "First")
+    second = Service(uuid1(), "Second")
+    service.add_linked_service(first)
+    service.add_linked_service(second)
+    service.add_linked_service(first)
+    for child in (first, second):
+        child.broker = broker
+        manager.assign(child)
+    service.add_linked_service(first)
+    assert service.to_HAP()["linked"] == [
+        manager.get_iid(first),
+        manager.get_iid(second),
+    ]
 
 
 def test_to_HAP() -> None:
