@@ -42,6 +42,13 @@ class CharacteristicDelegate:
     ``-70402`` when it raises :class:`~pyhap.errors.HapStatusError`.
     """
 
+    #: Whether an answer of :meth:`on_get` is stored on the characteristic.
+    #: Turn it off for a value not everybody may see: the stored value is in
+    #: the answer of a direct call such as
+    #: :meth:`~pyhap.accessory_driver.AccessoryDriver.get_accessories` and in
+    #: the debug log.
+    store_reads: bool = True
+
     async def on_get(self, context: CharReadContext) -> Any:
         """Answer a read of the characteristic with its value.
 
@@ -52,7 +59,8 @@ class CharacteristicDelegate:
         under the context's deadline and answers the read; return the
         value, which must fit the characteristic's format like any
         other value, or ``None`` for a null one. Like a legacy getter's
-        answer, the value is stored on the characteristic; subscribers
+        answer, the value is stored on the characteristic, unless
+        :attr:`store_reads` is off; subscribers
         are not told, a read is not a change. A read that misses the
         deadline, fails or raises
         :class:`~pyhap.errors.HapStatusError` answers its status

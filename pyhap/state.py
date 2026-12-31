@@ -1,5 +1,6 @@
 """Module for `State` class."""
 
+from collections.abc import Callable
 from typing import Any
 from uuid import UUID
 
@@ -57,6 +58,9 @@ class State:
         self.uuid_to_bytes: dict[UUID, bytes] = {}
         self.accessories_hash = None
         self.accessory_states: dict[int, dict[str, Any]] = {}
+        # Called once the last pairing is gone. The driver resets its
+        # accessories with it, whoever removed the pairing.
+        self.on_unpaired: Callable[[], None] | None = None
 
     @property
     def address(self) -> str:
@@ -96,6 +100,8 @@ class State:
     def remove_paired_client(self, client_uuid: UUID) -> None:
         """Remove a given client from dictionary of paired clients.
 
+        With the last admin all pairings go, and ``on_unpaired`` is called.
+
         :param client_uuid: The client's UUID.
         :type client_uuid: uuid.UUID
         """
@@ -109,6 +115,8 @@ class State:
             self.client_properties.clear()
             # A new home must not inherit the previous home's settings.
             self.accessory_states.clear()
+            if self.on_unpaired is not None:
+                self.on_unpaired()
 
     def set_accessories_hash(self, accessories_hash: Any) -> bool:
         """Set the accessories hash and increment the config version if needed."""

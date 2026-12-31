@@ -1,6 +1,6 @@
 """Test for pyhap.state."""
 
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import UUID
 
 from cryptography.hazmat.primitives.asymmetric import ed25519
@@ -91,9 +91,11 @@ def test_pairing_remove_last_admin() -> None:
     }
 
     # Removing the last admin should remove all non-admins
+    state.on_unpaired = Mock()
     state.remove_paired_client(CLIENT_UUID)
     assert not state.paired
     assert not state.paired_clients
+    state.on_unpaired.assert_called_once_with()
 
 
 def test_pairing_two_admins() -> None:
@@ -123,8 +125,10 @@ def test_pairing_two_admins() -> None:
     }
 
     # Removing the admin should leave the other admin
+    state.on_unpaired = Mock()
     state.remove_paired_client(CLIENT2_UUID)
     assert state.paired
     assert state.paired_clients == {CLIENT_UUID: b"public"}
     assert state.client_properties == {CLIENT_UUID: {CLIENT_PROP_PERMS: 1}}
     assert not state.is_admin(CLIENT2_UUID)
+    state.on_unpaired.assert_not_called()

@@ -3,26 +3,30 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
+import contextlib
 import os
 import shutil
 import sys
 import time
+from unittest.mock import Mock
 
 import pytest
 
 from pyhap import hksv_recording as hr
 from pyhap.hds_recording import fmp4_recording_packets
-from pyhap.media import mpegts, recording as recording_module, rtp
+from pyhap.media import _worker, mpegts, recording as recording_module, rtp
 from pyhap.media.hevc import AccessUnit
 from pyhap.media.recording import (
     PTS_START,
     PrebufferRing,
     Recorder,
     _Timestamps,
+    passthrough_ffmpeg_args,
     recording_ffmpeg_args,
 )
 from pyhap.media.source import MediaSource
+from pyhap.media.worker import MediaWorker, RemoteRecorder
 
 from .media_peer import KEYFRAME, TRAIL, Source, wait_until
 
@@ -358,6 +362,143 @@ def test_ffmpeg_args_silent_and_hardware() -> None:
     )
 
 
+def test_passthrough_args_copy_the_video() -> None:
+    """Verify H.265 is copied as hvc1 and only the sound follows the selection."""
+    args = passthrough_ffmpeg_args(selected(), audio=True, ffmpeg="ff")
+    joined = " ".join(args)
+    assert args[0] == "ff"
+    assert "-f mpegts -i pipe:0" in joined
+    assert "-map 0:v:0 -c:v copy -tag:v hvc1" in joined
+    assert "-map 0:a:0 -c:a aac -profile:a aac_low -ac 1 -ar 32000 -b:a 64k" in joined
+    assert "anullsrc" not in joined
+    assert "-shortest" not in joined
+    assert args[-5:] == [
+        "-f",
+        "mp4",
+        "-movflags",
+        "frag_keyframe+empty_moov+default_base_moof+skip_trailer",
+        "pipe:1",
+    ]
+    # Nothing of the video selection applies, and ffmpeg dates no fragment.
+    for option in ("-vf", "-r", "-b:v", "-g", "-profile:v", "-force_key_frames"):
+        assert option not in args
+    assert "-write_prft" not in args
+    # A camera that was away for a while does not make the rest earlier.
+    assert "-dts_delta_threshold 3600" in joined
+
+
+@pytest.mark.parametrize(
+    ("audio", "source_audio"), [(False, True), (True, False), (False, False)]
+)
+def test_passthrough_args_silent(audio: bool, source_audio: bool) -> None:
+    """Verify a silent track when the hub or the channel has no sound."""
+    args = passthrough_ffmpeg_args(
+        selected(sample_rate=hr.AudioSampleRate.KHZ_16),
+        audio=audio,
+        source_audio=source_audio,
+    )
+    joined = " ".join(args)
+    assert "-f lavfi -i anullsrc=r=16000:cl=mono" in joined
+    assert "-map 1:a:0 -c:a aac" in joined
+    assert "-ar 16000" in joined
+    assert args[-6] == "-shortest"
+
+
+def test_passthrough_and_transcode_share_the_container() -> None:
+    """Verify both commands read and fragment the same way."""
+    transcode = recording_ffmpeg_args(selected(), audio=True)
+    passthrough = passthrough_ffmpeg_args(selected(), audio=True)
+    assert (
+        passthrough[: passthrough.index("-map")]
+        == (transcode[: transcode.index("-map")])
+    )
+    assert (
+        passthrough[passthrough.index("0:a:0") - 1 :]
+        == (transcode[transcode.index("0:a:0") - 1 :])
+    )
+
+
+@pytest.mark.timeout(30)
+async def test_recorder_dates_a_recording_by_its_first_picture() -> None:
+    """Verify the origin is when the first buffered IRAP picture arrived."""
+    source = MediaSource()
+    ports = await source.start()
+    sender = Source(ports)
+    recorder = Recorder(source, prebuffer=4.0)
+    events: list[tuple[str, float]] = []
+    recorder.on_origin = lambda origin: events.append(("origin", origin))
+    recorder.on_data = lambda _chunk: events.append(("data", 0.0))
+    try:
+        sender.send_video([TRAIL])
+        before = time.time()
+        sender.send_video(KEYFRAME)
+        await wait_until(
+            lambda: sum(i.unit is not None for i in recorder.ring.snapshot(0)) == 1
+        )
+        after = time.time()
+        sender.send_video([TRAIL])
+        await wait_until(
+            lambda: sum(i.unit is not None for i in recorder.ring.snapshot(0)) == 2
+        )
+        # The recording starts later; its origin stays in the past.
+        await asyncio.sleep(0.3)
+        await recorder.start(CAT, 4.0)
+        started = time.time()
+        assert [name for name, _ in events] == ["origin"]
+        origin = events[0][1]
+        assert before - 0.05 <= origin <= after + 0.05
+        assert started - origin >= 0.3
+        sender.send_video(KEYFRAME)
+        await wait_until(lambda: len(events) >= 2)
+        # Told once, before the recording's first data.
+        assert [name for name, _ in events].count("origin") == 1
+        assert events[1][0] == "data"
+    finally:
+        await recorder.close()
+        sender.close()
+        source.close()
+
+
+@pytest.mark.timeout(30)
+async def test_recorder_dates_a_recording_without_buffer() -> None:
+    """Verify the origin of a recording without buffer is its first live IRAP."""
+    source = MediaSource()
+    ports = await source.start()
+    sender = Source(ports)
+    recorder = Recorder(source, prebuffer=0.0)
+    origins: list[float] = []
+
+    def failing(origin: float) -> None:
+        origins.append(origin)
+        raise RuntimeError("boom")
+
+    recorder.on_origin = failing
+    chunks: list[bytes] = []
+    recorder.on_data = chunks.append
+    try:
+        await recorder.start(CAT, 0.0)
+        started = time.time()
+        assert origins == []
+        sender.send_video([TRAIL])
+        await asyncio.sleep(0.2)
+        assert origins == []
+        sender.send_video(KEYFRAME)
+        await wait_until(lambda: len(origins) == 1)
+        assert started + 0.15 <= origins[0] <= time.time()
+        # A failing callback does not end the recording.
+        await wait_until(lambda: len(pes_payloads_safe(chunks)) >= 1)
+        assert recorder.recording
+        await recorder.stop()
+        # The next recording is told its origin anew.
+        await recorder.start(CAT, 0.0)
+        sender.send_video(KEYFRAME)
+        await wait_until(lambda: len(origins) == 2)
+    finally:
+        await recorder.close()
+        sender.close()
+        source.close()
+
+
 async def test_recorder_starts_with_buffered_media() -> None:
     """Verify a recording starts with the buffer, then the live media."""
     source = MediaSource()
@@ -449,6 +590,168 @@ async def test_recorder_reports_a_cut_recording(
         source.close()
 
 
+async def test_prebuffer_does_not_count_as_falling_behind(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify a recording may start with more than the transcoder may lag."""
+    source = MediaSource()
+    ports = await source.start()
+    sender = Source(ports)
+    recorder = Recorder(source, prebuffer=4.0)
+    chunks: list[bytes] = []
+    ended: list[str | None] = []
+    recorder.on_data = chunks.append
+    recorder.on_ended = ended.append
+    try:
+        sender.send_video(KEYFRAME)
+        await wait_until(lambda: bool(recorder.ring.snapshot(4.0)))
+        # Less than one buffered picture.
+        monkeypatch.setattr(recording_module, "MAX_PENDING_BYTES", 1)
+        await recorder.start(CAT, 4.0)
+        await wait_until(lambda: bool(chunks))
+        assert not ended
+        assert "fell behind" not in caplog.text
+        # The live media still counts, and the end is told once.
+        for _ in range(3):
+            sender.send_video([*KEYFRAME[:-1], KEYFRAME[-1] + bytes(2000)])
+        await wait_until(lambda: bool(ended))
+        assert ended == ["the transcoder fell behind, the recording was cut short"]
+        assert caplog.text.count("fell behind, ending it") == 1
+    finally:
+        await recorder.close()
+        sender.close()
+        source.close()
+
+
+@pytest.mark.parametrize("reads", [0, 10])
+async def test_only_live_media_counts_as_falling_behind(
+    monkeypatch: pytest.MonkeyPatch, reads: int
+) -> None:
+    """Verify what the transcoder may lag, with and without the buffer read."""
+    size = 1 << 20
+    monkeypatch.setattr(recording_module, "MAX_PENDING_BYTES", 3 * size)
+    source = MediaSource()
+    await source.start()
+    recorder = Recorder(source, prebuffer=60.0)
+    chunks: list[bytes] = []
+    recorder.on_data = chunks.append
+
+    def picture(index: int) -> AccessUnit:
+        return AccessUnit(index * 3000, [*KEYFRAME[:-1], KEYFRAME[-1] + bytes(size)])
+
+    # Reads the buffered pictures or none, then hangs.
+    script = (
+        "import os, sys, time\n"
+        "left = int(sys.argv[1])\n"
+        "while left > 0:\n"
+        "    left -= len(os.read(0, 1 << 20))\n"
+        "os.write(1, b'x')\n"
+        "time.sleep(60)\n"
+    )
+    try:
+        for index in range(10):
+            recorder.ring.on_source_video(picture(index), 1)
+        command = [sys.executable, "-c", script, str(reads * size)]
+        await recorder.start(command, 60.0)
+        await wait_until(lambda: bool(chunks))
+        live = 0
+        while not recorder._truncated:
+            recorder.ring.on_source_video(picture(10 + live), 1)
+            live += 1
+            await asyncio.sleep(0.01)
+        # One more can be in the pipe.
+        assert live in ((3, 4) if reads else (3,))
+    finally:
+        await recorder.close()
+        source.close()
+
+
+# Writes on SIGTERM, as ffmpeg does with its last fragment.
+WRITES_LATE = [
+    sys.executable,
+    "-c",
+    "import signal, sys, time\n"
+    "def end(*_):\n"
+    "    sys.stdout.write('late'); sys.stdout.flush(); sys.exit(0)\n"
+    "signal.signal(signal.SIGTERM, end)\n"
+    "sys.stdout.write('ready'); sys.stdout.flush()\n"
+    "time.sleep(20)\n",
+]
+
+
+@contextlib.asynccontextmanager
+async def open_recorder(where: str) -> AsyncGenerator[Recorder | RemoteRecorder]:
+    """A recorder without media, here or in a media worker."""
+    if where == "here":
+        source = MediaSource()
+        await source.start()
+        recorder = Recorder(source, prebuffer=4.0)
+        try:
+            yield recorder
+        finally:
+            await recorder.close()
+            source.close()
+        return
+    worker = MediaWorker(separate_process=where == "process")
+    try:
+        yield await worker.open_recorder(await worker.open_source(), prebuffer=4.0)
+    finally:
+        await worker.close()
+
+
+@pytest.mark.parametrize("where", ["here", "thread", "process"])
+async def test_output_after_the_stop_is_kept(where: str) -> None:
+    """Verify a recording has what its transcoder writes when it is stopped."""
+    async with open_recorder(where) as recorder:
+        chunks: list[bytes] = []
+        recorder.on_data = chunks.append
+        await recorder.start(WRITES_LATE, 4.0)
+        await wait_until(lambda: b"".join(chunks) == b"ready")
+        await recorder.stop()
+        assert b"".join(chunks) == b"readylate"
+
+
+@pytest.mark.parametrize("where", ["here", "thread", "process"])
+async def test_recording_gets_nothing_of_the_one_before(where: str) -> None:
+    """Verify one that starts while another is stopped has its own output only."""
+    async with open_recorder(where) as recorder:
+        first: list[bytes] = []
+        second: list[bytes] = []
+        ended: list[str | None] = []
+        recorder.on_data = first.append
+        # So much that some of it is on its way at any time.
+        flood = "import os\nwhile True:\n    os.write(1, bytes(4096))"
+        await recorder.start([sys.executable, "-c", flood], 4.0)
+        await wait_until(lambda: len(first) > 50)
+        stopping = asyncio.ensure_future(recorder.stop())
+        await asyncio.sleep(0)
+        assert not recorder.recording
+        recorder.on_data = second.append
+        recorder.on_ended = ended.append
+        await recorder.start([sys.executable, "-c", "print('own', end='')"], 4.0)
+        await stopping
+        await wait_until(lambda: bool(ended))
+        assert ended == [None]
+        assert b"".join(second) == b"own"
+
+
+async def test_end_of_a_stopped_recording_does_not_end_the_next() -> None:
+    """Verify an end on its way from the worker is for its own recording."""
+    async with open_recorder("thread") as recorder:
+        assert isinstance(recorder, RemoteRecorder)
+        ended: list[str | None] = []
+        recorder.on_ended = ended.append
+        await recorder.start(WRITES_LATE, 4.0)
+        await recorder.stop()
+        await recorder.start(WRITES_LATE, 4.0)
+        recorder._event("rec_ended", {"recording": 1, "error": "exited"}, b"")
+        assert recorder.recording
+        assert not ended
+        recorder._event("rec_ended", {"recording": 2, "error": "exited"}, b"")
+        assert not recorder.recording
+        assert ended == ["exited"]
+
+
 async def test_recorder_ends_with_its_source() -> None:
     """Verify a closed source ends the recording and the recorder."""
     source = MediaSource()
@@ -459,6 +762,8 @@ async def test_recorder_ends_with_its_source() -> None:
     recorder.on_ended = ended.append
     recorder.on_closed = closed.append
     await recorder.start(CAT, 4.0)
+    process = recorder._process
+    assert process is not None
     source.close("gone")
     assert ended == ["media source ended: gone"]
     assert closed == ["gone"]
@@ -466,6 +771,8 @@ async def test_recorder_ends_with_its_source() -> None:
     with pytest.raises(RuntimeError):
         await recorder.start(CAT, 4.0)
     await recorder.close()
+    # The transcoder that ends with the source has ended.
+    assert process.returncode is not None
 
 
 async def test_one_recording_at_a_time() -> None:
@@ -480,6 +787,21 @@ async def test_one_recording_at_a_time() -> None:
     finally:
         await recorder.close()
         source.close()
+
+
+async def test_worker_waits_for_a_recorder_that_ended() -> None:
+    """Verify the worker does not go before the transcoder of a closed source."""
+    server = _worker._Server(Mock(is_closing=lambda: True))
+    await server._op_open_source({"source": 1, "host": "127.0.0.1", "audio": False})
+    about = {"source": 1, "session": 2, "recording": 1}
+    await server._op_rec_open({**about, "prebuffer": 4.0, "audio": False})
+    await server._op_rec_start({**about, "command": CAT, "prebuffer": 4.0})
+    process = server._recorder(about)._process
+    assert process is not None
+    server._sources[1].close("gone")
+    assert not server._sessions
+    await server.close_all()
+    assert process.returncode is not None
 
 
 async def _stop(recorder: Recorder, _source: MediaSource) -> None:

@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 echo "=============================="
 echo "=   Installing dependencies  ="
 echo "=============================="
-pip install -e .[qrcode]
+pip install -e .[qrcode,webrtc,recording]
 
 echo "==================================="
 echo "=   Installing test dependencies  ="

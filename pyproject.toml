@@ -44,6 +44,10 @@ WebRTC = [
     "ifaddr>=0.2",
     "pyOpenSSL>=24.3",
 ]
+# Upload of recorded clips to a publishing point, HTTP/2 with mutual TLS.
+Recording = [
+    "httpx[http2]>=0.27,<1",
+]
 bench = [
     "psutil",
     "py-spy",

@@ -307,7 +307,7 @@ async def test_worker_follows_changed_log_levels(
     worker: MediaWorker, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Verify a running worker process takes the parent's level when told to."""
-    logging.getLogger("pyhap.media").setLevel(logging.WARNING)
+    caplog.set_level(logging.WARNING, logger="pyhap.media")
     await worker.close()
     await worker.start()
     caplog.set_level(logging.DEBUG, logger="pyhap.media")
@@ -589,6 +589,20 @@ async def test_cancelled_recording_start_leaves_no_transcoder(
     await recorder.stop()
     assert transcoders(tmp_path) == []
     await worker.close()
+
+
+async def test_origin_of_a_stopped_recording_is_dropped(
+    worker: MediaWorker, tmp_path: pathlib.Path
+) -> None:
+    """Verify an origin on its way at the stop does not date the next recording."""
+    recorder = await worker.open_recorder(await worker.open_source(), prebuffer=0)
+    origins: list[float] = []
+    recorder.on_origin = origins.append
+    await recorder.start([sys.executable, "-c", TRANSCODER, str(tmp_path)], 0)
+    recorder._event("rec_origin", {"origin": 5}, b"")
+    await recorder.stop()
+    recorder._event("rec_origin", {"origin": 6}, b"")
+    assert origins == [5.0]
 
 
 async def wait_for_line(path: pathlib.Path, text: str) -> str:
