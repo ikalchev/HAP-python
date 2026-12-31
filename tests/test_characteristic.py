@@ -138,6 +138,17 @@ def test_override_properties_exceed_max_length() -> None:
         char.override_properties(properties=new_properties)
 
 
+@pytest.mark.parametrize("length", [-1, 1.5, True, "4", None])
+def test_invalid_max_length_preserves_string(length: Any) -> None:
+    """Reject an invalid slice limit before changing the stored value."""
+    char = get_char({"Format": "string", "maxLen": 10})
+    char.value = "Desk"
+    with pytest.raises(ValueError, match="maxLen"):
+        char.override_properties({"maxLen": length})
+    assert char.value == "Desk"
+    assert char.properties["maxLen"] == 10
+
+
 def test_override_properties_valid_values() -> None:
     """Test if overriding the properties works for valid values."""
     new_valid_values = {"foo2": 2, "bar2": 3}

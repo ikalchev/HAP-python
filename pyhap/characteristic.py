@@ -144,10 +144,12 @@ class CharacteristicError(Exception):
 
 def _validate_properties(properties: dict[str, Any]) -> None:
     """Throw an exception on invalid properties."""
-    if (
-        HAP_REPR_MAX_LEN in properties
-        and properties[HAP_REPR_MAX_LEN] > ABSOLUTE_MAX_LENGTH
-    ):
+    if HAP_REPR_MAX_LEN not in properties:
+        return
+    length = properties[HAP_REPR_MAX_LEN]
+    if not isinstance(length, int) or isinstance(length, bool) or length < 0:
+        raise ValueError(f"{HAP_REPR_MAX_LEN} must be a non-negative integer")
+    if length > ABSOLUTE_MAX_LENGTH:
         raise ValueError(f"{HAP_REPR_MAX_LEN} may not exceed {ABSOLUTE_MAX_LENGTH}")
 
 
@@ -533,7 +535,8 @@ class Characteristic:
         """Override characteristic property values and valid values.
 
         :param properties: Dictionary with values to override the existing
-            properties. Only changed values are required.
+            properties. Only changed values are required. For strings,
+            ``maxLen`` must be an integer from 0 through 256.
         :type properties: dict
 
         :param valid_values: Dictionary with values to override the existing
